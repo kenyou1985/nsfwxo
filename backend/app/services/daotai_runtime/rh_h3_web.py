@@ -4369,7 +4369,7 @@ _NEUTRAL_FN = {}   # api_key -> 中性图平台 fileName（复用，避免重复
 # 本层把请求桥接为工作台内部 Workflow API（/task/openapi/create + 自杀链），实现免扣费。
 RH_OPENAPI = {}
 RH_OPENAPI_LIVE = {}          # taskId -> {'kind':'image'|'video','api_key','task_id','job_id'}
-RH_IMAGE_MODELS = ('qwen2.1', 'qwen-image-2.1', 'flux-dev', 'sdxl', 'qwen-image', 'qwen2.5')
+RH_IMAGE_MODELS = ('qwen2.1', 'qwen-image-2.1', 'flux-dev', 'sdxl', 'qwen-image', 'qwen2.5', 'moss')
 RH_VIDEO_MODELS = ('minimaxh3', 'cogvideox', 'animatediff', 'seedance', 'minimax')
 RH_IMG_WFID = '2104862502025711618'  # 老工作流（文生图+图生图合一；横屏画布默认16:9 Widescreen不注入，easy sleep链805免扣费+WS拿图）
 
@@ -4395,6 +4395,15 @@ IMG_WF_REGISTRY = {
         'batch_nodes': ['269'],                       # easy int value → RepeatLatentBatch.amount
         'batch_size_node': '183',                     # EmptyImage.batch_size
         'prompt_clean': {'291': 'prompt'},            # 清 291 CR Prompt Text 固定残留提示词
+    },
+    # MOSS Image 25步 高质量文生图（Spectrum 加速版，平台已内建自杀链 335→334→332）
+    # 提示词写 76 PrimitiveStringMultiline.value；比例由 19 ResolutionSelector 注入；
+    # 张数由 22 EmptyLatentImage.batch_size 注入；主图 295 SaveImage(prefix=ComfyUI)，332 为自杀保存。
+    '2132713107809484801': {
+        'name': 'moss文生图', 'key': 'moss',
+        'prompt_classes': ['PrimitiveStringMultiline'], 'prompt_node': '76',
+        'switch_class': None,
+        'has_ref': False,
     },
 }
 
@@ -4608,6 +4617,66 @@ def _neutral_fn(api_key):
         _emit(_em_now)
     return _NEUTRAL_FN[api_key]
 
+_MOSS_EXPLICIT_RE = re.compile(
+    r"\b(nude|naked|undress(?:ed|ing)?|topless|bare\s+breasts?|penetrat\w*|intercourse|"
+    r"blowjob|fellatio|cunnilingus|pussy|vagina|penis|cock|cum|semen|orgasm|masturbat\w*)\b",
+    re.IGNORECASE,
+)
+_MOSS_ANCHOR_RE = re.compile(r"\[ANCHOR:\s*(.*?)\]", re.IGNORECASE | re.DOTALL)
+_MOSS_SAFETY_RE = re.compile(
+    r"\b(?:no\s+nudity|no\s+cleavage|breasts?\s+covered|neckline\s+closed|robe\s+closed|"
+    r"nipples?\s+covered|no\s+explicit\s+\w+|no\s+genitals?)\b",
+    re.IGNORECASE,
+)
+_MOSS_CLOTH_RE = re.compile(
+    r"\b(?:blouse|skirt|t-shirt|shirt|dress|stockings|heels|lingerie|bra|panties|"
+    r"underwear|uniform|outfit|blazer|jacket|coat|pants|jeans|suit|robe|camisole|handbag|"
+    r"clothing|clothed|wearing|dressed\s+in)\b",
+    re.IGNORECASE,
+)
+
+
+def _adapt_moss_prompt(prompt):
+    """MOSS is a plain-text T2I model; Krea2's [ANCHOR] wardrobe lock and safety
+    clauses are counterproductive. Unwrap anchors and, when the scene explicitly
+    requests nudity/sex, drop contradictory clothing clauses and safety negations."""
+    text = prompt or ''
+    if not text:
+        return text
+    explicit = bool(_MOSS_EXPLICIT_RE.search(text))
+
+    def _unwrap(m):
+        inner = m.group(1).strip()
+        if not explicit:
+            return inner
+        parts = []
+        for part in re.split(r"[,;]\s*", inner):
+            part = _MOSS_SAFETY_RE.sub('', part).strip()
+            if not part:
+                continue
+            if _MOSS_CLOTH_RE.search(part) and not re.search(r"\b(undress|removed|off|discarded|nude|naked|topless|bare)\b", part, re.IGNORECASE):
+                continue
+            parts.append(part)
+        return ', '.join(parts)
+
+    text = _MOSS_ANCHOR_RE.sub(_unwrap, text)
+    if explicit:
+        parts = []
+        for part in re.split(r"[,;]\s*", text):
+            part = _MOSS_SAFETY_RE.sub('', part).strip()
+            if not part:
+                continue
+            if _MOSS_CLOTH_RE.search(part) and not re.search(r"\b(undress|removed|off|discarded|nude|naked|topless|bare)\b", part, re.IGNORECASE):
+                continue
+            parts.append(part)
+        text = ', '.join(parts)
+    else:
+        text = _MOSS_SAFETY_RE.sub('', text)
+    text = re.sub(r"\s{2,}", ' ', text)
+    text = re.sub(r",\s*,+", ', ', text)
+    return text.strip(' ,;')
+
+
 def img_submit(cfg):
     """提交图片生成任务（Qwen-Image-2.1 工作流）。
     cfg: workflow_id / api_key / instance / prompt / mode(t2i|i2i) /
@@ -4618,6 +4687,12 @@ def img_submit(cfg):
     def _em(m):
         _logs.append(m)
         _emit('[图片] ' + m)
+    prompt_text = cfg.get('prompt', '')
+    if _reg.get('key') == 'moss':
+        _adapted = _adapt_moss_prompt(prompt_text)
+        if _adapted != prompt_text:
+            _em('MOSS 提示词适配：移除 Krea2 安全锚点/冲突服装与否定约束')
+            prompt_text = _adapted
     wf = IMG_WF_CACHE.get(wid)
     if not wf:
         conn = _conn()
@@ -4637,8 +4712,8 @@ def img_submit(cfg):
     _text_injected = False
     for _kt, _ndt in wf.items():
         if _ndt.get('class_type') == 'Text' and 'text' in _ndt.get('inputs', {}):
-            push(_kt, 'text', cfg.get('prompt', ''))
-            _em('注入 Text(%s).text %d 字（widget 直通，绕过链接覆盖）' % (_kt, len(cfg.get('prompt', ''))))
+            push(_kt, 'text', prompt_text)
+            _em('注入 Text(%s).text %d 字（widget 直通，绕过链接覆盖）' % (_kt, len(prompt_text)))
             _text_injected = True
             break
     # 1) 提示词：注册的 prompt_node（按 id）优先；否则按 prompt_classes（1618=TextEncodeQwenImage21 / Krea2=CLIPTextEncode）
@@ -4662,8 +4737,8 @@ def img_submit(cfg):
             if isinstance(v, str) and len(v) < 5000:
                 tf = f; break
     if tf:
-        push(k, tf, cfg.get('prompt', ''))
-        _em('注入提示词(%s) %d 字' % (tf, len(cfg.get('prompt', ''))))
+        push(k, tf, prompt_text)
+        _em('注入提示词(%s) %d 字' % (tf, len(prompt_text)))
     for _c_nid, _c_field in (_reg.get('prompt_clean') or {}).items():
         _cn = wf.get(_c_nid)
         if _cn and _c_field in _cn.get('inputs', {}):
@@ -4673,8 +4748,8 @@ def img_submit(cfg):
     # JjkText 是纯静态文本入口，注入它保证提示词真正到达编码器
     for _kj, _ndj in wf.items():
         if _ndj.get('class_type') == 'JjkText' and 'text' in _ndj.get('inputs', {}):
-            push(_kj, 'text', cfg.get('prompt', ''))
-            _em('注入 JjkText(%s).text %d 字（绕过上游开关覆盖）' % (_kj, len(cfg.get('prompt', ''))))
+            push(_kj, 'text', prompt_text)
+            _em('注入 JjkText(%s).text %d 字（绕过上游开关覆盖）' % (_kj, len(prompt_text)))
             break
     # 2) 提示词自动优化开关：QwenPERewriteT8 无独立布尔开关，transparent_rgba 是透明背景参数，
     #    注入它会触发 121 失败（image references），故不再注入任何 QwenPE 布尔字段。

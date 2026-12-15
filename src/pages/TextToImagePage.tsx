@@ -424,13 +424,16 @@ export function TextToImagePage({
         return;
       }
       try {
-        const finalModel = daotaiModelKey === 'qwen-image-2.1' ? 'qwen-image-2.1' : 'krea2';
+        // model 原样透传给后端（后端按 IMG_WF_REGISTRY.key 匹配工作流），未知 key 回落 krea2
+        const KNOWN = ['krea2', 'krea2-muse', 'qwen-image-2.1', 'moss'];
+        const finalModel = (KNOWN.includes(daotaiModelKey) ? daotaiModelKey : 'krea2') as 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss';
         const finalPrompt = `${QUALITY_BOOST_PROMPT}, ${userText}`;
         await taskManager.addDaotaiImgTask(
           { model: finalModel, ratio: daotaiRatio, batch: 1, refs: [] },
           finalPrompt,
         );
-        onSuccess(`已提交导演台 ${finalModel === 'qwen-image-2.1' ? 'Qwen-Image-2.1' : 'Krea2'}`);
+        const MODEL_LABELS: Record<string, string> = { krea2: 'Krea2', 'qwen-image-2.1': 'Qwen-Image-2.1', moss: 'moss文生图' };
+        onSuccess(`已提交导演台 ${MODEL_LABELS[finalModel] || finalModel}`);
         setDaotaiPrompt('');
       } catch (err) {
         onError(err instanceof Error ? err.message : '提交失败');
@@ -464,7 +467,7 @@ export function TextToImagePage({
   const txt2imgTasks = taskManager.tasks.filter((t: QueuedTask) =>
     t.workflowType === 'txt2img' ||
     (t.workflowType === 'daotai-img' &&
-      (t.daotaiConfig?.model === 'krea2' || t.daotaiConfig?.model === 'qwen-image-2.1'))
+      (t.daotaiConfig?.model === 'krea2' || t.daotaiConfig?.model === 'qwen-image-2.1' || t.daotaiConfig?.model === 'moss'))
   );
   // 全量收集每个任务的图片（导演台后端固定返回 2 张图，前端不过滤不裁剪，全部展示）
   const allImages = txt2imgTasks.flatMap((t: QueuedTask) => t.images);

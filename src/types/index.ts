@@ -18,7 +18,7 @@ export type TaskStatus = 'PENDING' | 'QUEUEING' | 'RUNNING' | 'FINISHED' | 'FAIL
 
 /** 导演台 (daotai) 图片任务的参数：与 RunningHub 工作流无关 */
 export interface DaotaiImgConfig {
-  model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1';
+  model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss';
   ratio: string;
   batch: number;
   refs: string[];
@@ -154,7 +154,7 @@ export interface QueuedTask {
   /** 导演台 (daotai) 图片任务专用：调用 /api/daotai/image 所需的参数
    * （与 RunningHub 工作流无关，submitTask 会路由到 nsfwxo 后端 daotai 路由） */
   daotaiConfig?: {
-    model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1';
+    model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss';
     ratio: string;
     batch: number;
     refs: string[];

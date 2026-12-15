@@ -47,7 +47,9 @@ export function detectFramework(theme: string, hasMan: boolean): H3Framework {
   const t = String(theme || '');
   if (/(two women|two girls|lesbian|女女|百合|双女|两个女人|两名女性)/i.test(t)) return 'lesbian';
   if (!hasMan) return 'solo';
-  if (/(尾随|跟踪|胁迫|强迫|不情愿|强奸|强暴|迷奸|威胁|骚扰|猥亵|痴汉|凌辱|按在|拖进|锁喉|扒光|rape|coerc|stalk|choke|drag|grope|assault|squat|lick|tongue|under her skirt|against her will|holds her|forces|forced|public violation)/i.test(t)) return 'coercive';
+  // 只把明确的胁迫/非自愿语义判为 coercive；口交、舔、蹲下、抱住等普通性行为不能误判，
+  // 否则会被强制“前几镜穿衣”，与插入镜头冲突。
+  if (/(尾随|跟踪|胁迫|强迫|不情愿|强奸|强暴|迷奸|威胁|骚扰|猥亵|痴汉|凌辱|按在|拖进|锁喉|扒光|rape|coerc|stalk|choke|drag|grope|assault|under her skirt|against her will|forces|forced|public violation)/i.test(t)) return 'coercive';
   return 'consensual';
 }
 

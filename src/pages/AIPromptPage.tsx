@@ -496,7 +496,11 @@ function buildAnchoredH3(imagePrompt: string, variant = 0, malePicture = false, 
   const explicitTwoWomen = /(two women|two girls|lesbian|female partner|another woman|second woman|strap-on|女女|百合|双女|两个女人|两名女性)/i.test(themeText);
   const twoWomen = explicitTwoWomen || (/(^|\s)women(\s|$)/i.test(scene) && !/(男子|男人|男性|\bman\b)/i.test(themeText));
   const userHasMan = /(男子|男人|男性|男友|男主|一个强壮|跟踪|尾随|大叔|痴汉|猥琐|色狼|老汉|老头|叔叔|乘客|\bman\b|\bmale\b)/i.test(userHint);
-  const hasMan = !twoWomen && (userHasMan || /\b(man|male|boyfriend|guy|his |he )\b|男人|男性|男主|男友|男子|大叔|痴汉|猥琐|色狼|老汉|老头|叔叔/i.test(scene));
+  const hasMan = !twoWomen && (
+    userHasMan
+    || /\b(man|male|boyfriend|guy|his |he )\b|男人|男性|男主|男友|男子|大叔|痴汉|猥琐|色狼|老汉|老头|叔叔/i.test(scene)
+    || (!isExplicitSoloImagePrompt(scene) && !isExplicitSoloImagePrompt(themeText) && !isMasturbationImagePrompt(scene))
+  );
   // 骑行语义只从用户原始输入判断，不能从 LLM 扩写剧本里反推：
   // 模型偶尔会幻觉出 bicycle，导致普通巷子主题被改成骑行服/自行车。
   const cyclingIntent = userHint || '';
@@ -874,8 +878,9 @@ function buildAnchoredH3(imagePrompt: string, variant = 0, malePicture = false, 
   // 剧本没有明确写男性脱衣时，强制把脱衣点放到第 7 镜之前，避免 Subject 2 一出场就全裸。
   if (hasMan && coercive && maleUndressIdx < 0) maleUndressIdx = shots.length >= 7 ? 6 : Math.max(3, shots.length - 2);
   if (hasMan && coercive && maleUndressIdx > 0) {
+    const displaced = /(?:hand (?:slides|under|between)|fingers? (?:under|between)|hem|stocking|thigh|dress|skirt|grop|pulled aside|bunched|waist)/i;
     shots = shots.map((s, i) => i < maleUndressIdx
-      ? `${s} Fully clothed.`
+      ? `${s} ${displaced.test(s) ? 'Clothing is still worn but displaced where described; no nudity yet.' : 'Clothing remains on where not explicitly displaced; no nudity yet.'}`
       : s);
   }
   const nudeLine = 'She strips off the remaining clothing; from this shot onward she is completely nude, and no clothing returns.';
@@ -1258,18 +1263,47 @@ function isImageLikePrompt(t: string): boolean {
   return !/\[Shot\s+\d+\]/i.test(x) && x.length > 80 && /(?:camera|lens|photorealistic|depth of field|8K)/i.test(x);
 }
 
-function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan = true): string[] {
-  const src = String(imagePrompt || '').trim();
+/**
+ * 图片本身没有男性，但画面明显是成人向造型时，视频不能退化成单人自慰。
+ * 除非主题明确写了 solo / lesbian / no man，否则补一个男性主体进入剧情。
+ */
+function isSexualImagePrompt(t: string): boolean {
+  return /(?:fishnet|lingerie|stockings|garter|bodysuit|leotard|bikini|nude|naked|topless|sheer|lace|corset|thong|panties|bra\b|cleavage|breasts?|vulva|pussy|sex|penetrat|thrust|cock|penis)/i.test(String(t || ''));
+}
+
+function isExplicitSoloImagePrompt(t: string): boolean {
+  return /(?:only her own|solo female|no man|no male|masturbat|self[- ]touch|two women|lesbian|女同|百合|双女|两个女人)/i.test(String(t || ''));
+}
+
+/** 图片里已经明确在自慰时，才继续单人线；否则默认让男性进入。 */
+function isMasturbationImagePrompt(t: string): boolean {
+  return /(?:masturbat|self[- ]touch|fingers? (?:herself|between her)|hand (?:slides|between).{0,40}(?:thigh|pussy|clit)|rubs? (?:her )?(?:clit|pussy)|touching herself|vibrator|dildo|wand|rabbit)/i.test(String(t || ''));
+}
+
+function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan = true, forceSolo = false): string[] {
+  const rawSrc = String(imagePrompt || '').trim();
+  // LLM 偶尔会把首帧描述截断在 “as / with / and / her” 这类连接词上，
+  // 直接送进 H3 会生成半句 + 错位人体。这里补成一个完整、静止的首帧句。
+  const dangling = /\b(?:as|with|and|while|to|of|the|a|an|her|his|their)\s*$/i.test(rawSrc);
+  const src = dangling
+    ? `${rawSrc.replace(/\s*\b(?:as|with|and|while|to|of|the|a|an|her|his|their)\s*$/i, '').replace(/[,\s]+$/, '')}. She holds the pose, looking toward the camera.`
+    : rawSrc;
   const lower = src.toLowerCase();
   const hasManInText = /\b(?:man|he|his|him|cock|penis)\b/i.test(lower);
   const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b/i.test(lower);
-  const solo = !twoWomen && !hasManInText && !hasMan;
+  const sexualVisual = isSexualImagePrompt(src);
+  const explicitSolo = forceSolo || isExplicitSoloImagePrompt(src);
+  const imageHasPenetration = /\b(?:cock|penis|shaft|penetrat\w*|creampie|bur[ie]ed|thrust\w*|fuck\w*)\b|\binside her\b|\brid(?:e|es|ing)\s+(?:him|his|her lover|the man)\b|\bstraddl\w*\s+(?:him|his|her lover|the man)\b|\bon top of him\b|\benters? her\b/i.test(lower);
+  const solo = !twoWomen && !hasManInText && (forceSolo || !hasMan) && (!sexualVisual || explicitSolo);
+  const maleMode = !twoWomen && !solo && (hasMan || sexualVisual);
   // 全局：地点取图片文本里第一个合法地点名词，不再硬编码 office/bed
   const _loc = (/\bdining room\b/i.test(lower) ? 'dining room'
     : /\bliving room\b/i.test(lower) ? 'living room'
     : (extractScriptLocations(src)[0] || 'room')).replace(/^(?:the|a|an)\s+/i, '').trim();
   const _wardrobe = extractWardrobe(src);
-  const _cloth = _wardrobe ? ` She still wears ${_wardrobe}; clothing state unchanged until an explicit undress beat.` : '';
+  const _cloth = _wardrobe
+    ? ` Wardrobe continuity: ${_wardrobe} ${/(?:bunched|pulled aside|hiked|pushed up|thigh-high|stocking|hem|unbuttoned|open)/i.test(lower) ? 'is pushed aside or bunched where the action requires it, never removed or reset' : 'stays in place except where the action explicitly moves it, never reset at a cut'}.`
+    : '';
 
   const n = Math.max(6, shotCount);
   const cut1 = Math.max(2, Math.round(n * 0.25));
@@ -1277,33 +1311,50 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const cut3 = Math.max(cut2 + 1, Math.round(n * 0.85));
   const out: string[] = [];
 
-  if (solo || twoWomen) {
-    const soloPoses = [
-      'She lies back on the same bed, legs spread wide, one hand sliding between her thighs, fingers circling her clit.',
-      'She turns onto all fours on the same bed, reaching back between her legs, hips rocking against her hand.',
-      'She sits back on her heels, thighs open, working two fingers inside while her other hand palms her breast.',
-      'She straddles the pillow at the same bed edge and grinds down, back arched, moaning into the sheets.',
-    ];
+  if (twoWomen) {
     const lesbianPoses = [
       'The other woman kneels between her thighs on the same bed and licks her, hands holding her hips down.',
       'They scissor on the same bed, hips grinding together, fingers laced, mouths open.',
       "She sits on the other woman's face at the same bed edge, thighs trembling, gripping the headboard.",
       'One woman takes the strap-on and enters her from behind on the same bed, both still nude.',
     ];
-    const poses = twoWomen ? lesbianPoses : soloPoses;
     for (let i = 0; i < n; i++) {
       if (i === 0) out.push(src);
-      else if (i < cut1) out.push(`${poses[0]} Same bed, same woman, same lighting; her hand keeps the same rhythm.`);
-      else if (i === cut1) out.push(`Same bed and same woman. She shifts without stopping: ${poses[1]}`);
-      else if (i < cut2) out.push(`${poses[1]} Her hips roll into her hand, breath breaking.`);
-      else if (i === cut2) out.push(`Same bed. She changes again: ${poses[2]}`);
-      else if (i < cut3) out.push(`${poses[2]} Her thighs shake, fingers moving faster.`);
-      else if (i === cut3) out.push(`Same bed. She pushes over the edge: ${poses[3]}`);
-      else out.push('Afterglow in the exact same place: she lies still, chest heaving, hand resting on her thigh, no new act.');
+      else if (i < cut1) out.push(`${lesbianPoses[0]} Same bed, same two women, same lighting.`);
+      else if (i === cut1) out.push(`Same bed and same women. They shift without stopping: ${lesbianPoses[1]}`);
+      else if (i < cut2) out.push(`${lesbianPoses[1]} Their hips roll together, breath breaking.`);
+      else if (i === cut2) out.push(`Same bed. They change again: ${lesbianPoses[2]}`);
+      else if (i < cut3) out.push(`${lesbianPoses[2]} Her thighs shake, fingers moving faster.`);
+      else if (i === cut3) out.push(`Same bed. She pushes over the edge: ${lesbianPoses[3]}`);
+      else out.push('Afterglow in the exact same place: both women lie still, chests heaving, hands resting on each other, no new act.');
     }
-    return out.map((x) => x.replace(/\bbed\b/gi, _loc).replace(/\bbed\b/gi, _loc));
+    return out.map((x) => x.replace(/\bbed\b/gi, _loc));
   }
 
+  if (solo) {
+    const soloBeats = [
+      `Standing against the wall of the same ${_loc}: her own hand slides down her stomach and between her thighs, hips pushing back, head turned over her shoulder.`,
+      `She sinks to her knees on the ${_loc} floor, thighs apart, her own fingers circling her clit then sliding inside, back arching.`,
+      `She lies back on the ${_loc} floor, legs spread wide, her own fingers working her clit and entrance, breasts rising with each breath.`,
+      `Side-lying with one leg lifted: her own hand reaches between her thighs, fingers curling inside, the other hand gripping her breast.`,
+      `She kneels and presses a small vibrator to her clit, then sinks it in, riding it with her hips, mouth open.`,
+      `On all fours, she reaches back with her own hand to finger herself, then presses the same vibrator in from behind, hips rocking.`,
+      `Sitting on the edge of the ${_loc} surface, she presses the vibrator to her clit, thighs trembling, free hand clawing the edge.`,
+      `Standing on one leg with the other foot raised, she works the vibrator over her clit, hips bucking, breath breaking.`,
+      `She lies on her side and rocks two fingers deep, thumb circling her clit, toes curling against the ${_loc} floor.`,
+      `She straddles a cushion on the ${_loc} floor and grinds down, back arched, one hand braced behind her.`,
+      `Close on her hand between her thighs: wet fingers sliding in and out, wrist flexing, skin glistening.`,
+      `She rolls onto her stomach, hips lifted, one hand reaching back between her legs, face pressed to the floor.`,
+      `She sits against the headboard, legs open, working the vibrator in slow circles while the other hand pulls her nipple.`,
+      `She turns onto all fours again, the vibrator held between her thighs, hips rocking back and forth.`,
+      `Her thighs clamp around her own hand, body curling forward, breath breaking into a moan.`,
+      `She lies back and speeds up, fingers a blur, hips lifting off the floor, breasts shaking.`,
+      `First squirting climax: clear fluid gushes around her fingers/vibrator, splashing her thighs and the ${_loc} floor.`,
+      `Second wet aftershock: a thinner stream runs down her wrist as she keeps circling, thighs soaking.`,
+      `Afterglow: wet thighs and slick floor in frame, chest heaving, toy resting against her, skin flushed, eyes dazed.`,
+    ];
+    return [src, ...soloBeats].slice(0, n);
+  }
   const pick = (pairs: Array<[string, RegExp]>): string => {
     for (const [name, re] of pairs) if (re.test(lower)) return name;
     return '';
@@ -1356,34 +1407,109 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     : `A second continuous manual position on the same ${_loc}.`);
 
   // 男女 + 性爱主题：固定包含 口交 → 第二个插入姿势 → 第三个插入姿势 → 交合特写
-  const _isSexual = /(?:\bsex\b|nude|naked|penetrat|thrust|oral|blowjob|cock|penis|vagina|pussy|bra|panties|lingerie|cum|fuck)/i.test(lower);
-  if (hasMan && _isSexual) {
-    const _surface = /subway|train/i.test(lower) ? 'bench seat'
+  const _isSexual = /(?:\bsex\b|nude|naked|penetrat|cowgirl|reverse cowgirl|riding|rides?\s+(?:him|his)|inside her|arousal|thrust|oral|blowjob|cock|penis|vagina|pussy|\bbra\b|panties|lingerie|fishnet|stockings|garter|bodysuit|leotard|bikini|cum|fuck)/i.test(lower);
+  if (maleMode && (_isSexual || imageHasPenetration)) {
+    const _surface = /studio|cyclorama|seamless/i.test(lower) ? 'seamless white floor'
+      : /corridor|hall|manor|entryway|foyer/i.test(lower) ? 'marble floor'
+      : /subway|train/i.test(lower) ? 'bench seat'
       : /office/i.test(lower) ? 'desk'
       : /kitchen/i.test(lower) ? 'counter'
       : /terrace|balcony/i.test(lower) ? 'stone ledge'
       : 'bed';
     const _align = ' Both bodies fully in frame, hips aligned, no overlapping limbs.';
-    const _r1 = `He keeps the starting ${pose || 'sex'} rhythm; her body jolts on every stroke.${_align}${_cloth}`;
-    const _oral = `He pulls out and she sinks to her knees on the same ${_loc}, taking him in her mouth, lips sealed around the shaft.${_align}${_cloth}`;
+    const _manAlreadyInImage = hasManInText || /\b(?:man|he|his|him|male)\b/i.test(lower);
+    const _firstAlign = _manAlreadyInImage ? _align : ' The woman is fully in frame, alone in the opening frame.';
+    const _r1 = _manAlreadyInImage
+      ? `He stays close behind her, one hand already sliding under the hem of her outfit, the other fixed at her waist; she turns her face toward him, breathing faster, the contact continuing without a reset.${_align}`
+      : `He steps in from the side and pulls her up against him, one hand sliding under the hem of her outfit, the other at her waist; she turns her face toward him, breathing faster.${_align}`;
+    const _oral = `She sinks to her knees on the same ${_loc} and takes him in her mouth, lips sealed around the shaft, one hand braced on his thigh.${_align}${_cloth}`;
     const _oralCu = `Oral close-up: her mouth stretched around the shaft, tongue on the glans, saliva stringing from her lips.${_align}`;
-    const _p2enter = `He pulls her up and bends her over the ${_surface}, entering her from behind in one push.${_align}${_cloth}`;
-    const _p2cu = `Insertion close-up from behind: the shaft sliding into her wet opening, her rim stretched around it.${_align}`;
-    const _p2r = `He keeps a hard rhythm from behind, hips slapping her, her hands braced on the ${_surface}.${_align}${_cloth}`;
-    const _p3enter = `He turns her onto her back and lifts both legs, entering her in legs-up missionary at the same ${_loc}.${_align}${_cloth}`;
-    const _p3cu = `Third insertion close-up: the shaft pumping into her from the front, wetness coating the base.${_align}`;
-    const _p3r = `He keeps the legs-up rhythm, her ankles on his shoulders, breasts moving with each thrust.${_align}${_cloth}`;
-    const _finish = `Same ${_loc}, same pose. His rhythm shortens and deepens; her body tightens, breath breaking, one continuous penetration to the finish.${_align}`;
+    const _positionBeats: Record<string, { enter: string; cu: string; rhythm: string }> = {
+      doggy: {
+        enter: `He pulls her up onto all fours on the ${_surface}, entering her from behind in one push.${_align}${_cloth}`,
+        cu: `Insertion close-up from behind: the shaft sliding into her wet opening, her rim stretched around it.${_align}`,
+        rhythm: `He keeps a hard rhythm from behind, hips slapping her, her hands braced on the ${_surface}.${_align}${_cloth}`,
+      },
+      missionary: {
+        enter: `He turns her onto her back and lifts both legs, entering her in legs-up missionary at the same ${_loc}.${_align}${_cloth}`,
+        cu: `Insertion close-up from the front: the shaft pumping into her, wetness coating the base.${_align}`,
+        rhythm: `He keeps the legs-up rhythm, her ankles on his shoulders, breasts moving with each thrust.${_align}${_cloth}`,
+      },
+      cowgirl: {
+        enter: `He sits on the ${_surface} and pulls her onto his lap, entering her in cowgirl at the same ${_loc}; her knees bracket his hips, both bodies fully visible.${_align}${_cloth}`,
+        cu: `Cowgirl insertion close-up: her hips sinking down onto him, the shaft disappearing into her wet opening, thighs framing the join.${_align}`,
+        rhythm: `She rides him in cowgirl, hips rolling and lifting, breasts moving with the rhythm, his hands locked on her waist.${_align}${_cloth}`,
+      },
+      reverse_cowgirl: {
+        enter: `He lies back and pulls her over him facing away, entering her in reverse cowgirl at the same ${_loc}; her back arches, both bodies fully visible.${_align}${_cloth}`,
+        cu: `Reverse-cowgirl insertion close-up: her hips sinking down, the shaft disappearing between her thighs, his hands gripping her waist.${_align}`,
+        rhythm: `She rides him facing away, hips rolling, his hands guiding her waist as her back arches.${_align}${_cloth}`,
+      },
+      standing: {
+        enter: `He lifts one of her legs and enters her standing at the same ${_loc}, her back against the ${_loc === 'subway' ? 'steel pole' : 'wall'}.${_align}${_cloth}`,
+        cu: `Standing insertion close-up: her leg hooked around his hip, the shaft sliding in, her hands braced on the ${_loc === 'subway' ? 'pole' : 'wall'}.${_align}`,
+        rhythm: `He drives up into her against the ${_loc === 'subway' ? 'pole' : 'wall'}, her leg shaking around his hip, breath breaking.${_align}${_cloth}`,
+      },
+      prone: {
+        enter: `He lays her flat on her stomach on the ${_surface}, entering her from behind in one push, her hips lifted just enough.${_align}${_cloth}`,
+        cu: `Prone insertion close-up: the shaft sliding into her from behind, her rim stretched around it, her cheek against the ${_surface}.${_align}`,
+        rhythm: `He keeps a deep rhythm from behind, one hand pressing her lower back, her fingers curling into the ${_surface}.${_align}${_cloth}`,
+      },
+    };
+    const _startPose = imageHasPenetration ? (pose || 'missionary') : '';
+    const _poseOrder: Record<string, string[]> = {
+      cowgirl: ['doggy', 'missionary', 'prone'],
+      reverse_cowgirl: ['cowgirl', 'doggy', 'missionary'],
+      doggy: ['missionary', 'cowgirl', 'prone'],
+      missionary: ['doggy', 'cowgirl', 'prone'],
+      standing: ['doggy', 'missionary', 'cowgirl'],
+      prone: ['doggy', 'missionary', 'cowgirl'],
+      piledriver: ['missionary', 'doggy', 'cowgirl'],
+    };
+    const _alt = (_poseOrder[_startPose] || ['doggy', 'missionary', 'cowgirl'])
+      .filter((p) => p !== _startPose)
+      .slice(0, 3);
+    const _b2 = _positionBeats[_alt[0]] || _positionBeats.doggy;
+    const _b3 = _positionBeats[_alt[1]] || _positionBeats.missionary;
+    const _b4 = _positionBeats[_alt[2]] || _positionBeats.cowgirl;
+    const _p2enter = _b2.enter;
+    const _p2cu = _b2.cu;
+    const _p2r = _b2.rhythm;
+    const _p3enter = _b3.enter;
+    const _p3cu = _b3.cu;
+    const _p3r = _b3.rhythm;
+    const _p4enter = _b4.enter;
+    const _p4cu = _b4.cu;
+    const _p4r = _b4.rhythm;
+    const _reaction = `He keeps the same rhythm and pulls her upright against his chest at the same ${_loc}, her head falling back against his shoulder, mouth open, breath hot at his ear.${_align}`;
+    const _hands = `Close on her hands at the same ${_loc}: fingers gripping the ${_surface}, knuckles pale, sweat on her skin as the rhythm continues.${_align}`;
+    const _join = `Macro close on the join: the shaft sliding in and out, wetness coating the base and her inner thighs, the rim clinging on each pull.${_align}`;
+    const _side = `Side angle at the same ${_loc}: both bodies fully in frame, hips aligned, her back arching as he keeps the same penetration rhythm.${_align}${_cloth}`;
+    const _low = `Low angle at the same ${_loc}: her thighs trembling around him, his hips driving upward, the surface creaking under them.${_align}${_cloth}`;
+    const _finish = `Final position at the same ${_loc}: his rhythm shortens and deepens; her body tightens, breath breaking, one continuous penetration to the finish.${_align}`;
     const _after = 'Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.';
-    const fixed = [src + _align, _r1, _oral, _oralCu, _p2enter, _p2cu, _p2r, _p3enter, _p3cu];
+    const _same = `He keeps the same ${pose || 'missionary'} rhythm at the same ${_loc}; her body jolts on every stroke, the image position continues without a reset.${_align}${_cloth}`;
+    const _sameCu = `Insertion close-up in the same ${pose || 'missionary'} position: the shaft sliding in and out, wetness coating the base, her rim clinging on each pull.${_align}`;
+    const _same2 = `He keeps the same rhythm and angle, one hand pressing her hip down, the other braced beside her; her back arches and her breath breaks.${_align}${_cloth}`;
+    const core = imageHasPenetration
+      ? [
+          src + ` ${_align} The image is the opening frame; do not reset the position, the penetration or the clothing state.`,
+          _same, _sameCu, _same2,
+          _p2enter, _p2cu, _p2r,
+          _p3enter, _p3cu, _p3r,
+          _p4enter, _p4cu, _p4r,
+          _reaction, _hands, _join, _side, _low,
+        ]
+      : [
+          src + ` ${_firstAlign} Picture 1 is the opening frame, not a frozen portrait.`,
+          _r1, _oral, _oralCu,
+          _p2enter, _p2cu, _p2r,
+          _p3enter, _p3cu, _p3r,
+          _p4enter, _p4cu, _p4r,
+          _reaction, _hands, _join, _side, _low,
+        ];
     const tail = [_finish, _after];
-    const body = [...fixed];
-    let flip = false;
-    while (body.length + tail.length < n) {
-      body.push(flip ? _p3r : _p2r);
-      flip = !flip;
-    }
-    return body.slice(0, Math.max(1, n - tail.length)).concat(tail).slice(0, n);
+    return [...core.slice(0, Math.max(1, n - tail.length)), ...tail].slice(0, n);
   }
 
 
@@ -1415,8 +1541,13 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const _imageRaw = isImageLikePrompt(script) ? script : (isImageLikePrompt(themeHint) ? themeHint : '');
   const _imageSrc = _imageRaw ? clampOneAction(_imageRaw) : '';
   const _imageLike0 = !!_imageSrc;
+  const _imageSolo = !!_imageSrc && (isExplicitSoloImagePrompt(_imageSrc) || isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc));
+  if (_imageSolo) hasMan = false;
+  if (_imageSrc && !hasMan && !isExplicitSoloImagePrompt(_imageSrc) && !isExplicitSoloImagePrompt(themeHint) && !isMasturbationImagePrompt(_imageSrc)) {
+    hasMan = true;
+  }
   const shots = _imageSrc
-    ? expandImagePromptToShots(_imageSrc, shotCount, hasMan)
+    ? expandImagePromptToShots(_imageSrc, shotCount, hasMan, isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc))
     : normalizeH3Script(script, { hasMan, coercive: false, theme: script, shotCount });
   // 只要有一点点主题内容就能靠 coercive/consensual 框架补齐到 12/20/30 镜，不能因为剧本偏短就整卡失败。
   if (shots.length < 2) return '';
@@ -1481,6 +1612,55 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
 
   const actualShots = Math.max(12, Math.min(30, shotCount));
   const duration = actualShots >= 30 ? 180 : actualShots >= 20 ? 120 : 60;
+  // 图片直出视频：给插入/反应镜头补少量贴合剧情的对白，避免只有动作没有声音。
+  // 只加在少数关键镜，H3 不会把旁白念出来；<d> 之外的文字不会被朗读。
+  if (_imageLike0 && hasMan) {
+    const _themeText = `${_imageSrc}\n${themeHint}`.toLowerCase();
+    const imgLines: Record<number, string> = /subway|train|车厢|地铁/.test(_themeText)
+      ? {
+          2: '(S1): <d>[Chinese] 别……有人看着。</d>',
+          5: '(S2): <d>[Chinese] 别出声。</d>',
+          8: '(S1): <d>[Chinese] 不要在这里……</d>',
+          11: '(S2): <d>[Chinese] 夹紧。</d>',
+          14: '(S1): <d>[Chinese] 我快站不住了……</d>',
+          17: '(S2): <d>[Chinese] 忍住。</d>',
+        }
+      : /hotel|husband|affair|wedding|酒店|出轨|丈夫/.test(_themeText)
+        ? {
+            2: '(S1): <d>[Chinese] 我丈夫会知道……</d>',
+            5: '(S2): <d>[Chinese] 那就别回去。</d>',
+            8: '(S1): <d>[Chinese] 轻一点……</d>',
+            11: '(S2): <d>[Chinese] 看着我。</d>',
+            14: '(S1): <d>[Chinese] 我要到了……</d>',
+            17: '(S2): <d>[Chinese] 别弄在里面……</d>',
+          }
+        : /office|desk|boss|办公室|老板|职场/.test(_themeText)
+          ? {
+              2: '(S1): <d>[Chinese] 门锁了吗……</d>',
+              5: '(S2): <d>[Chinese] 别出声。</d>',
+              8: '(S1): <d>[Chinese] 会被听见……</d>',
+              11: '(S2): <d>[Chinese] 看着我。</d>',
+              14: '(S1): <d>[Chinese] 我快了……</d>',
+              17: '(S2): <d>[Chinese] 射进来。</d>',
+            }
+          : {
+              2: '(S1): <d>[Chinese] 慢一点……</d>',
+              5: '(S2): <d>[Chinese] 别动。</d>',
+              8: '(S1): <d>[Chinese] 好深……</d>',
+              11: '(S2): <d>[Chinese] 夹紧。</d>',
+              14: '(S1): <d>[Chinese] 我要到了……</d>',
+              17: '(S2): <d>[Chinese] 射了。</d>',
+            };
+    framedShots = framedShots.map((s, i) => imgLines[i] ? `${s} ${imgLines[i]}` : s);
+  } else if (_imageLike0) {
+    const soloLines: Record<number, string> = {
+      2: '(S1): <d>[Chinese] 好舒服…</d>',
+      7: '(S1): <d>[Chinese] 快一点…</d>',
+      12: '(S1): <d>[Chinese] 我快不行了…</d>',
+      17: '(S1): <d>[Chinese] 要到了…</d>',
+    };
+    framedShots = framedShots.map((s, i) => soloLines[i] ? `${s} ${soloLines[i]}` : s);
+  }
   // 只输出干净的 H3 六段式：每镜 = 时间戳 + 自然语言画面描述。
   // 时间戳严格按 时长/分镜数 等距（20镜/120s = 每6秒），最后一镜结束于 01:54 而非 01:55。
   // 连续性由后续 normalizeH3PromptStructure 统一加 "Continuity:" 前缀，不再注入 Start/End 状态行。
@@ -1522,7 +1702,6 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     .replace(/[|·•]+/g, ' ')
     .replace(/\s+/g, ' ')
     .split(/(?<=[.!?])\s+/)[0]
-    .slice(0, 220)
     .replace(/[,\s]+$/, '')
     .trim();
   const prompt = `subject_definitions:
@@ -1530,7 +1709,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
 ${subject2}
 
 summary:
-[reference generation] The video follows the current theme exactly, shot by shot, with the same people and location. ${frameworkHint} ${sceneAnchor} ${wardrobeRule} ${wardrobeAnchor} ${shotRule} ${summaryFirst} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
+[reference generation] ${summaryFirst} ${frameworkHint} ${hasMan ? 'Story arc: contained tension, first contact, escalating risk, three distinct and non-repeating positions, climax, aftermath; each position change is motivated by a line of dialogue or a physical shift, never a random reset.' : ''} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
 
 retention_analysis:
 <Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing state is controlled only by the detailed_description.
@@ -1545,7 +1724,7 @@ overall_soundscape: Location ambience, fabric friction, breathing and the physic
 non_diegetic_music: None
 speaker_mapping: ${speakerMap}`;
 
-  const assembled = cleanSpeakerProse(sanitizeAgeTerms(enforceH3Speakers(applyFramework(normalizeDialogueSpeakers(normalizeH3PromptStructure(prompt, { shotCount: actualShots })), framework))));
+  const assembled = cleanSpeakerProse(sanitizeAgeTerms(enforceH3Speakers(applyFramework(normalizeDialogueSpeakers(normalizeH3PromptStructure(prompt, { shotCount: actualShots, groping: _imageLike0 ? false : undefined, coercive: _imageLike0 ? false : undefined })), framework))));
   // 第二次自检：按框架规则再清洗一次，确保可直接生视频。
   const checked = selfCheckH3Prompt(assembled);
   if (checked.issues.length) {
@@ -4962,7 +5141,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
 }) {
   const savedStoryboard = getStoryboardSession();
   const [plot, setPlot] = useState(savedStoryboard?.plot || '');
-  type StoryboardModel = 'krea2-n' | 'qwen' | 'official' | 'single' | 'multi' | 'krea2-muse';
+  type StoryboardModel = 'krea2-n' | 'qwen' | 'moss' | 'official' | 'single' | 'multi' | 'krea2-muse';
   const [storyboardModel, setStoryboardModel] = useState<StoryboardModel>('krea2-n');
   const prevDigitalHumanRef = useRef(false);
   useEffect(() => {
@@ -6732,9 +6911,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(finalPrompt), workflowId: WORKFLOW.KREA2 });
         await taskManager.addTask('txt2img', nodes, finalPrompt, WORKFLOW.KREA2, undefined, storyboardInfo, 'storyboard', activeThemeInfo?.title || plot || undefined, panelIdx + 1);
       } else {
-        const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
+        const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : storyboardModel === 'moss' ? 'moss' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
         await taskManager.addTask('daotai-img', [], finalPrompt, undefined, undefined, storyboardInfo, 'storyboard', activeThemeInfo?.title || plot || undefined, panelIdx + 1, {
-          model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1',
+          model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss',
           ratio: img2imgAspectRatio === 'landscape' ? '16:9' : '9:16',
           batch: 2,
           refs: refUrl ? [refUrl] : [],
@@ -7823,9 +8002,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(finalPrompt), workflowId: WORKFLOW.KREA2 });
           await taskManager.addTask('txt2img', nodes, finalPrompt, WORKFLOW.KREA2, undefined, panelStoryboardInfo, 'storyboard', themeForTask, panelNum);
         } else {
-          const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
+          const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : storyboardModel === 'moss' ? 'moss' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
           await taskManager.addTask('daotai-img', [], finalPrompt, undefined, undefined, panelStoryboardInfo, 'storyboard', themeForTask, panelNum, {
-            model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1',
+            model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss',
             ratio: img2imgAspectRatio === 'landscape' ? '16:9' : '9:16',
             batch: 2,
             refs: refUrl ? [refUrl] : [],
@@ -7952,6 +8131,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
             <optgroup label="文生图">
               <option value="krea2-n">Krea2 最强N版（文生图）</option>
               <option value="qwen">Qwen-Image-2.1（文生图+图生图）</option>
+              <option value="moss">MOSS Image 25步（文生图）</option>
               <option value="official">原官方 Krea2（文生图）</option>
             </optgroup>
             <optgroup label="图生图">
@@ -10011,3 +10191,5 @@ function AIGeneratedImagePreview({ src, prompt, onFavorited, allImages, index }:
     </>
   );
 }
+
+export { expandImagePromptToShots };

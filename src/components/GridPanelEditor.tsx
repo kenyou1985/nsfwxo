@@ -2,6 +2,7 @@ import React from 'react';
 import { Film, Copy, Check, Wand2, Loader2, Eye, RefreshCw, ZoomIn, Download, Heart, X } from 'lucide-react';
 import type { GridPanel } from '../services/storage';
 import { buildGridH3VideoPrompt } from '../services/themeVideoPrompt';
+import { normalizeMossPrompt } from '../utils/mossPrompt';
 
 interface GridPanelEditorProps {
   panels: GridPanel[];
@@ -55,6 +56,7 @@ export function GridPanelEditor({
   imageModel = 'krea2-n',
 }: GridPanelEditorProps) {
   const [copiedIdx, setCopiedIdx] = React.useState<number | null>(null);
+  const effectiveFullPrompt = imageModel === 'moss' ? normalizeMossPrompt(fullPrompt) : fullPrompt;
   const [showFullPrompt, setShowFullPrompt] = React.useState(true);
 
   const handleCopy = async (text: string, idx: number) => {
@@ -74,10 +76,10 @@ export function GridPanelEditor({
 
   const handleCopyFullPrompt = async () => {
     try {
-      await navigator.clipboard.writeText(fullPrompt);
+      await navigator.clipboard.writeText(effectiveFullPrompt);
     } catch {
       const ta = document.createElement('textarea');
-      ta.value = fullPrompt;
+      ta.value = effectiveFullPrompt;
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
@@ -97,7 +99,7 @@ export function GridPanelEditor({
             {displayLang === 'zh' ? `编辑分镜 (${gridSize}格)` : `Edit Panels (${gridSize})`}
           </span>
           <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-600 border border-purple-200">
-            生图模型：{imageModel === 'krea2-n' ? 'Krea2 最强N版（文生图）' : imageModel === 'qwen' ? 'Qwen 图像' : '官方默认'}
+            生图模型：{imageModel === 'krea2-n' ? 'Krea2 最强N版（文生图）' : imageModel === 'qwen' ? 'Qwen 图像' : imageModel === 'moss' ? 'MOSS Image 25步' : '官方默认'}
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -133,7 +135,7 @@ export function GridPanelEditor({
             </span>
           </div>
           <textarea
-            value={fullPrompt}
+            value={effectiveFullPrompt}
             onChange={(e) => onFullPromptChange(e.target.value)}
             rows={8}
             className="w-full px-3 py-2 rounded-md border border-purple-200 bg-white text-[11px] text-text-primary font-mono resize-y focus:outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-200"
@@ -215,7 +217,7 @@ export function GridPanelEditor({
                     </button>
                   )}
                   <button
-                    onClick={() => handleCopy(panel.image_prompt, idx)}
+                    onClick={() => handleCopy(imageModel === 'moss' ? normalizeMossPrompt(panel.image_prompt) : panel.image_prompt, idx)}
                     className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] text-text-tertiary hover:text-purple-500 transition-colors"
                   >
                     {copiedIdx === idx ? (
@@ -239,7 +241,7 @@ export function GridPanelEditor({
                   {displayLang === 'zh' ? '编辑英文提示词' : 'Edit English Prompt'}
                 </summary>
                 <textarea
-                  value={panel.image_prompt}
+                  value={imageModel === 'moss' ? normalizeMossPrompt(panel.image_prompt) : panel.image_prompt}
                   onChange={(e) => onUpdatePanel(idx, 'image_prompt', e.target.value)}
                   rows={3}
                   className="w-full mt-1 px-2 py-1 rounded-md border border-purple-100 bg-white text-[9px] text-text-primary font-mono resize-none focus:outline-none focus:border-purple-300"

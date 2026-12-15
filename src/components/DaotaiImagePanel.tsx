@@ -6,6 +6,7 @@ import { QUALITY_BOOST_PROMPT, KREA2_TXT2IMG_PARAMS } from '../constants';
 import { WORKFLOW } from '../services/runninghub';
 import { buildTxt2ImgNodeList } from '../utils/txt2imgNodeBuilder';
 import { getBackendUrl } from '../services/storage';
+import type { DaotaiImgConfig } from '../types';
 
 // ─── 导演台 / 原官方 Krea2 文生图 ───────────────────────────────────────────
 // 导演台 + 原官方 双模式文生图面板（受控组件）。
@@ -108,6 +109,7 @@ export function DaotaiImagePanel({
       setModels([
         { wfid: '2101119999196127233', name: 'Krea2 最强N版（文生图）', key: 'krea2', t2i_only: true },
         { wfid: '2104862502025711618', name: 'Qwen-Image-2.1（文生图）', key: 'qwen-image-2.1', t2i_only: false },
+        { wfid: '2132713107809484801', name: 'moss文生图', key: 'moss', t2i_only: true },
       ]);
     }
   }, []);
@@ -137,12 +139,17 @@ export function DaotaiImagePanel({
     try {
       if (mode === 'daotai') {
         // 导演台：免扣费；后端固定返回 2 张图，前端全量显示
-        const finalModel = modelKeyRef.current === 'qwen-image-2.1' ? 'qwen-image-2.1' : 'krea2';
+        // model 原样透传（后端按 IMG_WF_REGISTRY 的 key 匹配工作流）；未知 key 回落 krea2
+        const KNOWN = ['krea2', 'krea2-muse', 'qwen-image-2.1', 'moss'];
+        const finalModel = (KNOWN.includes(modelKeyRef.current) ? modelKeyRef.current : 'krea2') as DaotaiImgConfig['model'];
+        const MODEL_LABELS: Record<string, string> = {
+          krea2: 'Krea2', 'qwen-image-2.1': 'Qwen-Image-2.1', 'krea2-muse': 'Krea2-muse', moss: 'moss文生图',
+        };
         const taskId = await taskManager.addDaotaiImgTask(
           { model: finalModel, ratio: ratioRef.current, batch: 1, refs: [] },
           finalPrompt,
         );
-        onSuccess(`已提交导演台 ${finalModel === 'qwen-image-2.1' ? 'Qwen-Image-2.1' : 'Krea2'}，任务 ${taskId}`);
+        onSuccess(`已提交导演台 ${MODEL_LABELS[finalModel] || finalModel}，任务 ${taskId}`);
         onPromptChange('');
       } else {
         // 原官方：走 RunningHub WORKFLOW.KREA2；使用 KREA2_TXT2IMG_PARAMS 默认宽高 800x1200

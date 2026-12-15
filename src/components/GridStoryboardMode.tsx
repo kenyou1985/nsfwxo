@@ -29,6 +29,7 @@ import type { GirlfriendPreset } from '../data/girlfriendPresets';
 import { buildTxt2ImgNodeList } from '../utils/txt2imgNodeBuilder';
 import { buildUnifiedTxt2ImgOptions } from '../utils/txt2imgDefaults';
 import { withQualityBoost, sanitizePromptForClip } from '../constants';
+import { normalizeMossPrompt } from '../utils/mossPrompt';
 import { WORKFLOW, uploadImage } from '../services/runninghub';
 import { composeGridStoryboard } from '../utils/gridComposite';
 import { buildGridH3VideoPrompt, buildGridCellH3Prompt } from '../services/themeVideoPrompt';
@@ -617,7 +618,7 @@ export function GridStoryboardMode({
   // Step state
   const [step, setStep] = useState<GridStep>('themes');
   const [gridSize, setGridSize] = useState<GridSize>(9);
-  const [imageModel, setImageModel] = useState<'krea2-n' | 'qwen' | 'official'>('krea2-n');
+  const [imageModel, setImageModel] = useState<'krea2-n' | 'qwen' | 'moss' | 'official'>('krea2-n');
   const [gridClarity, setGridClarity] = useState<number>(() => {
     const v = Number(localStorage.getItem('nsfwxo_grid_clarity') || '0.2');
     return Number.isFinite(v) && v >= 0.2 && v <= 1 ? v : 0.2;
@@ -1931,7 +1932,8 @@ export function GridStoryboardMode({
             continue;
           }
 
-          const finalPrompt = withQualityBoost(sanitizePromptForClip(panelText));
+          const rawFinalPrompt = withQualityBoost(sanitizePromptForClip(panelText));
+          const finalPrompt = imageModel === 'moss' ? normalizeMossPrompt(rawFinalPrompt) : rawFinalPrompt;
           let nodes = [] as ReturnType<typeof buildTxt2ImgNodeList>;
           if (imageModel === 'official') {
             const txt2imgOptions = buildUnifiedTxt2ImgOptions(finalPrompt);
@@ -1953,7 +1955,7 @@ export function GridStoryboardMode({
               themeTitle,
               i + 1,
               imageModel === 'official' ? undefined : {
-                model: imageModel === 'qwen' ? 'qwen-image-2.1' : 'krea2',
+                model: imageModel === 'qwen' ? 'qwen-image-2.1' : imageModel === 'moss' ? 'moss' : 'krea2',
                 ratio: '9:16',
                 batch: 1,
                 refs: [],
@@ -1985,7 +1987,8 @@ export function GridStoryboardMode({
         // so the only failure mode this trim guards against doesn't apply).
         // The repetitive-adverb dedupe still runs and is harmless for grid
         // prompts since Chinese adverbs aren't part of the OUTPUT LAYOUT block.
-        const finalPrompt = withQualityBoost(sanitizePromptForClip(fullPrompt, 20000));
+        const rawFinalPrompt = withQualityBoost(sanitizePromptForClip(fullPrompt, 20000));
+        const finalPrompt = imageModel === 'moss' ? normalizeMossPrompt(rawFinalPrompt) : rawFinalPrompt;
         let nodes = [] as ReturnType<typeof buildTxt2ImgNodeList>;
         if (imageModel === 'official') {
           const txt2imgOptions = buildUnifiedTxt2ImgOptions(finalPrompt);
@@ -2003,7 +2006,7 @@ export function GridStoryboardMode({
           themeTitle,
           1,
           imageModel === 'official' ? undefined : {
-            model: imageModel === 'qwen' ? 'qwen-image-2.1' : 'krea2',
+            model: imageModel === 'qwen' ? 'qwen-image-2.1' : imageModel === 'moss' ? 'moss' : 'krea2',
             ratio: '9:16',
             batch: imageCount,
             refs: [],
@@ -2122,7 +2125,8 @@ export function GridStoryboardMode({
       cleanedPrompt = cleanedPrompt.replace(regex, replacement);
     }
 
-    const finalPrompt = withQualityBoost(SINGLE_PANEL_HINT + sanitizePromptForClip(cleanedPrompt), { force: true });
+    const rawFinalPrompt = withQualityBoost(SINGLE_PANEL_HINT + sanitizePromptForClip(cleanedPrompt), { force: true });
+    const finalPrompt = imageModel === 'moss' ? normalizeMossPrompt(rawFinalPrompt) : rawFinalPrompt;
     console.log(`[Redraw] cleaned prompt: ${finalPrompt.slice(0, 200)}`);
 
     if (taskManager.isFull) {
@@ -2173,6 +2177,18 @@ export function GridStoryboardMode({
         const taskId = await taskManager.addTask('img2img', nodes, imgFinalPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, storyboardInfo, 'storyboard', themeTitle, 1);
         redrawTaskIdsRef.current.add(taskId);
         console.log(`[Redraw] ✅ img2img task submitted! taskId=${taskId}`);
+      } else if (imageModel === 'moss') {
+        // MOSS 走导演台（企业级免扣费 + 内建自杀链），和九宫格主生成同一条通道；
+        // 它没有原生 txt2img 工作流，走上面那条会偷偷用回 Krea2 出图。
+        console.log('[Redraw] moss daotai path');
+        const taskId = await taskManager.addTask('daotai-img', [], finalPrompt, undefined, undefined, storyboardInfo, 'storyboard', themeTitle, 1, {
+          model: 'moss',
+          ratio: '9:16',
+          batch: 1,
+          refs: [],
+        });
+        redrawTaskIdsRef.current.add(taskId);
+        console.log(`[Redraw] ✅ moss daotai task submitted! taskId=${taskId}`);
       } else {
         console.log('[Redraw] txt2img path');
         const txt2imgOptions = buildUnifiedTxt2ImgOptions(finalPrompt);
@@ -2570,6 +2586,7 @@ export function GridStoryboardMode({
             >
               <option value="krea2-n">Krea2 最强N版（文生图）</option>
               <option value="qwen">Qwen 图像（文生图）</option>
+              <option value="moss">MOSS Image 25步（文生图）</option>
               <option value="official">官方默认</option>
             </select>
             <label className="flex items-center gap-1 text-[10px] text-text-secondary ml-2">
@@ -3311,6 +3328,7 @@ export function GridStoryboardMode({
             >
               <option value="krea2-n">Krea2 最强N版（文生图）</option>
               <option value="qwen">Qwen 图像（文生图）</option>
+              <option value="moss">MOSS Image 25步（文生图）</option>
               <option value="official">官方默认</option>
             </select>
             <span className="text-[9px] text-text-tertiary">仅影响本次生成图片</span>

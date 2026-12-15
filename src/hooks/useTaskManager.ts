@@ -59,12 +59,7 @@ export interface PersistedTaskEntry {
   /** 1-based panel number for storyboard tasks. */
   panelNumber?: number;
   /** 导演台 (daotai) 图片任务专用：与 QueuedTask 同步持久化 */
-  daotaiConfig?: {
-    model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1';
-    ratio: string;
-    batch: number;
-    refs: string[];
-  };
+  daotaiConfig?: DaotaiImgConfig;
 }
 
 export function loadPersistedTasks(): PersistedTaskEntry[] {
