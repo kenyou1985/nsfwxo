@@ -310,7 +310,8 @@ export function normalizeDialogueSpeakers(raw: string): string {
       return line;
     });
   }).join('');
-  // 没有 speaker_mapping 时补上，避免 H3 用默认声线串台。
+  // 只有存在 <d> 台词时才保留 speaker_mapping，避免无台词仍发声。
+  if (!/<d>[\s\S]*?<\/d>/i.test(out)) return out.replace(/^\s*speaker_mapping\s*:.*$/gim, '').trim();
   if (!/speaker_mapping\s*:/i.test(out)) {
     return out.trimEnd() + '\nspeaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}';
   }
@@ -417,7 +418,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
 
   const overallMatch = raw.match(/overall_soundscape\s*:\s*([\s\S]*?)(?=\n\s*non_diegetic_music\s*:|\n\s*speaker_mapping\s*:|$)/i);
   const overall = (overallMatch ? overallMatch[1] : 'Location ambience, wet skin contact, breathing, one climax cry, then after-breaths.').trim();
-  const speaker = 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}';
+  const speaker = /<d>[\s\S]*?<\/d>/i.test(shots.join(' ')) ? 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}' : '';
   const body = shots.map((s, i) => `[Shot ${i + 1}] ${s}`).join('\n');
   return `${head}\n\ndetailed_description:\n${body}\n\noverall_soundscape: ${overall}\nnon_diegetic_music: None\n${speaker}`;
 }

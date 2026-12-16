@@ -15,7 +15,7 @@ H3 长视频生成 Web 控制台（RunningHub）—— 前端 HTML 配套后端�
   - 参考图开头自动检测（PSNR 三档 + 长效应逐档定位）裁头 + ffmpeg 合成（视频末尾一律不裁剪）
   - 每段视频预览、最终视频预览/下载、实时日志
 """
-import http.client, json, time, mimetypes, os, sys, ssl, threading, urllib.request
+import http.client, json, time, mimetypes, os, sys, ssl, threading, urllib.request, shutil
 import urllib.parse, re, base64, random as _rnd, subprocess, glob as _g, copy
 import types, collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,6 +83,15 @@ class Job:
         self.final_url = None
         self.uploaded = {}              # 参考图本地路径 -> 平台 fileName
         self.wf_json = None
+        # Persist the exact prompt next to the task outputs so /query can recover it
+        # after a process restart (needed by the 5173 per-panel prompt viewer).
+        try:
+            _prompt = (cfg or {}).get('global_prompt') or ''
+            if _prompt:
+                with open(os.path.join(self.run_dir, 'prompt.txt'), 'w', encoding='utf-8') as _f:
+                    _f.write(str(_prompt))
+        except Exception:
+            pass
     def log(self, msg):
         with self.lock:
             self.logs.append(msg)
@@ -219,6 +228,26 @@ VIDEO_WFS = {
                             'suicide': '443', 'delay_nodes': ['438'],
                             '_graft_file': os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                         'canvas_graft_smart_api.json')},
+    # Pika 两段式 · 6 参考图 · 越狱版（2127021738236506113，2026-12 用户新增）
+    #   结构（平台 API 格式 33 节点）：
+    #     136 MiniMaxH3ReferenceToVideo.ref_image_0~5 ← 149/161/162/163/164/165 六个 LoadImage
+    #     138 PrimitiveStringMultiline.value = 提示词（六段式 subject_definitions/summary/...）
+    #     115 ResolutionSelector.aspect_ratio / megapixels  → 136.width/height；132 PrimitiveFloat.value = 秒数
+    #     模型链：159 Singularity ref2va → 160 pika turbo 8step LoRA → 908 DaSiWa → 909 HMNSFW → 910 MysticXXX
+    #             → 154 SageAttention → 155 BlockSparse → 156 SelfLiftH3Sampler（两段式高分辨率自提升）
+    #     输出：920 VHS_VideoCombine（画布默认 save_output=False / 前缀「一采预览」→ 提交时改为保存到 video/ComfyUI）
+    #     自杀链：919 SaveImage（filename_prefix=../x*4000 免扣费）+ 917 easy sleep 30（保留，禁止删除/绕过）
+    #   模式 plain：提示词原样注入 138.value，不做切分/LLM 改写；单任务提交。
+    '2127021738236506113': {'name': 'Pika 两段·6参考·越狱(2127021738236506113)', 'mode': 'plain',
+                            'pika_chain': True, 'seg_duration': 15,
+                            'prompt_node': '138', 'prompt_field': 'value',
+                            'ref_nodes': ['149', '161', '162', '163', '164', '165'],
+                            'clear_unused_refs': True,
+                            'ratio_node': '115',
+                            'duration_node': '132', 'duration_field': 'value',
+                            'output_node': '920',
+                            'output_save': {'save_output': True, 'filename_prefix': 'video/ComfyUI'},
+                            'suicide': ['919'], 'delay_nodes': ['917']},
 }
 # 视频比例 UI 值 -> 337 ResolutionSelector 接受的工作流字符串（match=不注入，用工作流默认）
 # 注意：337 的合法值列表与本工作流 265 一致，区别于图片工作流 127 的字符串格式
@@ -535,6 +564,7 @@ def _seg_text_global(global_prompt, lo, hi, dur=None):
     每段分镜数 > 1 时（shots_per_seg），同一段包含连续多个 [Shot]，角色定义只提取该段出现的角色。
     为本段分镜补时间戳（按段时长均分），驱动模型按时间轴推进，防动作循环重复。"""
     head, shots = _split_shots(global_prompt)
+    head = _chain_strip_staged(_chain_align_scene(head, shots))
     n = len(shots)
     if n == 0:
         return global_prompt.strip()
@@ -575,9 +605,22 @@ def _seg_text_global(global_prompt, lo, hi, dur=None):
         out = body
     # 附加 speaker_mapping：H3 模型依据 Sx→音色映射选择音色，缺省会回退默认音色（如少女音）。
     # （speaker_mapping 仅含映射无叙事文本，summary 已摘除，不会引发旁白朗读。）
+    _cont = _chain_state_before(shots[:lo - 1], head) if lo > 1 else ''
+    if _cont:
+        _cont_line = _chain_continuation_text(_cont)
+        if '本段角色定义' in out:
+            _pos = out.find('\n\n')
+            if _pos >= 0:
+                out = out[:_pos] + '\n\n' + _cont_line + out[_pos:]
+            else:
+                out = out + '\n\n' + _cont_line
+        else:
+            out = _cont_line + '\n\n' + out
     _sm = re.search(r'\n*\s*speaker_mapping\s*:.*$', global_prompt, re.I | re.S)
     if _sm and 'speaker_mapping' not in out:
         out = out + '\n\n' + _sm.group(0).strip()
+    if _cont and 'one pair of arms' not in out.lower():
+        out = out + '\n\n' + _chain_rig_line()
     return out
 
 def _strip_narration(text):
@@ -642,7 +685,8 @@ def _seg_text_global_full(prompt, lo, hi, dur=None):
         s = s.replace('</d>', '</d>\n').strip('\n')
         body_lines.append('[Shot %d] %s' % (lo + i, s))
     body = '\n'.join(body_lines)
-    tags = head
+    _plan = _chain_wardrobe_plan(head)
+    tags = _chain_strip_staged(_chain_align_scene(head, shots))
     if 'detailed_description' not in tags.lower() and '详细画面描述' not in tags:
         tags += '\n\ndetailed_description:'
     # 移除 [reference generation] 标记：这是 H3 Ref2VA 的"参考图扩展"触发标记，
@@ -657,10 +701,20 @@ def _seg_text_global_full(prompt, lo, hi, dur=None):
     # 保留 speaker_mapping（音色映射）：H3 模型依据 Sx→音色选择配音音色，
     # 摘除会回退默认音色（实测少女音）；summary 已摘除，此处仅含映射不会引发旁白
     _m_sm = re.search(r'\n*\s*speaker_mapping\s*:.*$', prompt, flags=re.I | re.S)
+    _cont = _chain_state_before(shots[:lo - 1], head) if lo > 1 else ''
+    if _cont:
+        _cont_line = _chain_continuation_text(_cont)
+        _mh = re.search(r'(?m)^(?:detailed_description|详细画面描述)\s*[:：]\s*$', out)
+        if _mh:
+            out = out[:_mh.end()] + '\n' + _cont_line + out[_mh.end():]
+        else:
+            out = _cont_line + '\n\n' + out
     if _m_sm:
         _sm_part = _m_sm.group(0).strip()
         if _sm_part and _sm_part not in out:
             out = (out + '\n\n' + _sm_part).strip()
+    if _cont:
+        out = out + '\n\n' + _chain_rig_line()
     return out
 
 def _guard_shot_anchors(text):
@@ -718,7 +772,7 @@ def _seg_text_det16(prompt, lo, hi):
         s = s.replace('</d>', '</d>\n').strip('\n')
         body_lines.append('[Shot %d] %s' % (i + 1, s))   # 分镜号重排：从 1 开始（画布切分正则锚点）
     body = '\n'.join(body_lines)
-    tags = head
+    tags = _chain_strip_staged(_chain_align_scene(head, shots))
     if 'detailed_description' not in tags.lower() and '详细画面描述' not in tags:
         tags += '\n\ndetailed_description:'
     tags = re.sub(r'\[reference\s+generation\]\s*', '', tags, flags=re.I)
@@ -746,7 +800,7 @@ def _seg_text_det16(prompt, lo, hi):
     if _sm2 and _sm2.group(0).strip():
         _out += '\n\n' + _sm2.group(0).strip()
     return _out
-def _seg_text_list_full(prompt, lo, hi, n_segs=2):
+def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
     """det16 v11 全局修复版：每路 N 段的纯净提示词（绕开画布切分链，直接注入 199/1318 节点）——
 
     全局修复（2026-10-15 用户反馈"第 4 段起音乐/画面乱"的根因修复）：
@@ -807,39 +861,37 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2):
         s = re.sub(r'[，,、]+\s*', '，', s).strip(' ，,、')
         s = s.replace('</d>', '</d>\n').strip('\n')
         return s
-    tags = head
+    tags = _chain_strip_staged(_chain_align_scene(head, shots))
     if 'detailed_description' not in tags.lower() and '详细画面描述' not in tags:
         tags += '\n\ndetailed_description:'
     tags = re.sub(r'\[reference\s+generation\]\s*', '', tags, flags=re.I)
     # 提取 speaker_mapping（保留角色声线绑定）
     _sm_full = re.search(r'speaker_mapping\s*[:：].*$', prompt, re.I | re.S)
     _sm_text = _sm_full.group(0).strip() if _sm_full else ''
+    _plan = _chain_wardrobe_plan(head)
     def _seg_one(idx0, idx1):
         _seg_tags = tags
+        _prior = list(prior_shots or []) + list(mine[:idx0])
+        _cont = _chain_state_before(_prior, head) if _prior else ''
+        if _cont:
+            _seg_tags = _chain_insert_continuation(_seg_tags, _cont)
         _seg_shots = []
+        _st = {'she': 'dressed', 'he': 'dressed'}
+        _base_no = len(prior_shots or [])
+        for _k, _px in enumerate(list(prior_shots or [])):
+            _st = _chain_state_for_shot(_plan, _k + 1, _px, _st)
+        for _k, _px in enumerate(list(mine[:idx0])):
+            _st = _chain_state_for_shot(_plan, _base_no + lo + _k, _px, _st)
         for i, j in enumerate(range(idx0, min(idx1, len(mine)))):
-            _body = _clean(mine[j])
-            if idx0 > 0:
-                # 续段必须从上一段尾帧的裸体状态开始，禁止把参考图初始穿着当成新开头
-                _body = 'She is already completely nude from the previous segment; no clothing remains. ' + _body
-            _seg_shots.append('[Shot %d] %s' % (i + 1, _body))
+            _st = _chain_state_for_shot(_plan, _base_no + lo + j, mine[j], _st)
+            _body = _chain_rewrite_clothing_for_state(_clean(mine[j]), _st)
+            _pref = _chain_state_prefix(_st)
+            _rig = _chain_shot_rig_line(_st)
+            _seg_shots.append('[Shot %d] %s%s\n%s' % (i + 1, (_pref + ' ') if _pref else '', _body, _rig))
         _b = '\n'.join(_seg_shots)
-        if idx0 > 0:
-            # 段2+ 的 head 不能继续携带全局“从穿着开始”的 summary / 服装说明
-            _seg_tags = re.sub(
-                r'(?is)(summary\s*[:：]).*?(?=\n\s*(?:retention_analysis|详细画面描述)\s*[:：])',
-                r'\1\n[video continuation] This segment continues directly from <Picture_Last>. '
-                r'The woman is already completely nude; no clothing returns; do not restart, do not undress, do not return to the opening outfit.',
-                _seg_tags,
-                count=1,
-            )
-            _seg_tags = re.sub(
-                r'(?i)Clothing applies only to Shot 1[^\n]*',
-                'She is already completely nude from the previous segment; clothing never resets; no bra, no panties, no fabric.',
-                _seg_tags,
-                count=1,
-            )
         _out = (_seg_tags + '\n' + _b).strip()
+        if _cont:
+            _out += '\n\n' + _chain_rig_line()
         if after:
             # 只保留 overall_soundscape，丢弃用户原始 non_diegetic_music（会被硬约束覆盖）
             _sc_m = re.search(r'overall_soundscape\s*[:：]\s*(.*?)(?=\n\s*(?:non_diegetic_music|speaker_mapping)\s*[:：]|\Z)', after, re.I | re.S)
@@ -902,16 +954,33 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
                     _emit('复用参考图%d -> %s（已上传）' % (i + 1, job.uploaded[p]))
                 push(ref_nodes[i], 'image', job.uploaded[p])
         _pt = (seg_prompt or (cfg.get('global_prompt') or '')).strip()
+        _pf = wfc.get('prompt_field', 'text')
         if _pt:
             _pn = wfc.get('prompt_node', '339')
-            push(_pn, 'text', _pt)
-            _emit('  P. #%s.text 注入原样提示词（%d 字，不做切分/改写）: %s…'
-                  % (_pn, len(_pt), _pt[:80].replace('\n', ' ')))
+            push(_pn, _pf, _pt)
+            _emit('  P. #%s.%s 注入原样提示词（%d 字，不做切分/改写）: %s…'
+                  % (_pn, _pf, len(_pt), _pt[:80].replace('\n', ' ')))
         wf = job.wf_json or {}
-        # 时长：336 PrimitiveFloat（工作流默认 15s，注入 UI 选择的秒数）
-        if '336' in wf:
-            push('336', 'value', int(cfg.get('duration', 15)))
-            _emit('  T. #336.value = %d 秒' % int(cfg.get('duration', 15)))
+        # 未使用的参考图槽清空（避免画布默认参考图重复进模型 → 多人物/串脸）
+        if wfc.get('clear_unused_refs'):
+            _used = len([p for p in (cfg.get('refs') or []) if p and os.path.exists(p)][:len(ref_nodes)])
+            for _i in range(_used, len(ref_nodes)):
+                push(ref_nodes[_i], 'image', 'None')
+            if _used < len(ref_nodes):
+                _emit('  C. 未用参考图槽 %d 个已清空（image=None）' % (len(ref_nodes) - _used))
+        # 时长：工作流专属 duration_node（默认 336 PrimitiveFloat / 15s）
+        _dn = str(wfc.get('duration_node') or '336')
+        if _dn in wf:
+            _df = wfc.get('duration_field', 'value')
+            push(_dn, _df, int(cfg.get('duration', 15)))
+            _emit('  T. #%s.%s = %d 秒' % (_dn, _df, int(cfg.get('duration', 15))))
+        # 主输出：VHS 类节点若画布默认不落盘，提交时改为保存到 output（否则拿不到成片）
+        _osv = wfc.get('output_save') or {}
+        _on = str(wfc.get('output_node') or '')
+        if _osv and _on in wf:
+            for _fk, _fv in _osv.items():
+                push(_on, _fk, _fv)
+            _emit('  O. #%s 输出保存参数 = %s' % (_on, json.dumps(_osv, ensure_ascii=False)))
         # 比例+像素：337 ResolutionSelector（aspect_ratio / megapixels widget 注入；match=不注入比例，用工作流默认）
         _rn = wfc.get('ratio_node')
         if _rn and _rn in wf:
@@ -930,11 +999,13 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
             _st = max(6, min(12, _st))
             push(_sn, 'step', _st)
             _emit('  S. #%s.step = %d（一采步数）' % (_sn, _st))
-        # 自杀链
+        # 自杀链（支持单节点或节点列表）
         _su = wfc.get('suicide', '443')
-        if _su in wf:
-            push(_su, 'filename_prefix', '../' + 'x' * 4000)
-            _emit('  G. 自杀链注入：#%s.filename_prefix = ../x*4000（免扣费）' % _su)
+        _sus = _su if isinstance(_su, (list, tuple)) else [_su]
+        for _s1 in _sus:
+            if _s1 in wf:
+                push(_s1, 'filename_prefix', '../' + 'x' * 4000)
+                _emit('  G. 自杀链注入：#%s.filename_prefix = ../x*4000（免扣费）' % _s1)
         if SUICIDE_DELAY > 0:
             for dn in wfc.get('delay_nodes', []):
                 if dn in wf:
@@ -1140,7 +1211,9 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
             _rng_b = max(1, _n_shots)
             if _rng_b - _rng_a + 1 < _M_eff * _N - 1:
                 _emit('  [路%d] ⚠ 分镜数%d 不足以支持 %d 段×2 分镜，段数已自动降' % (rng[0], _rng_b - _rng_a + 1, _N))
-            _segs = _seg_text_list_full(seg_prompt, _rng_a, _rng_b, _N)
+            _gh, _gshots = _split_shots(cfg.get('global_prompt') or '')
+            _prior_det = _gshots[:max(0, shot_lo - 1)]
+            _segs = _seg_text_list_full(seg_prompt, _rng_a, _rng_b, _N, prior_shots=_prior_det)
             # v11 核心：199.prompt = 段1（直注，不走 515 提取链）；1318 列表注入段2..段N
             if len(_segs) < 1:
                 _emit('  [路%d] ⚠ 段提示词生成失败（0 段）' % rng[0])
@@ -2843,66 +2916,343 @@ def _chain_lines_from_text(text):
     return [ln.rstrip() for ln in (text or '').split('\n') if ln.strip()]
 
 
+_CHAIN_SCENE_TERMS = (
+    'magic show scene', 'magic show', 'show stage', 'stage', 'office', 'bedroom',
+    'hotel room', 'hospital', 'kitchen', 'classroom', 'warehouse', 'alley',
+    'street', 'club', 'restaurant', 'bathroom', 'shower room', 'elevator',
+    'car interior', 'car', 'bus', 'train', 'studio', 'beach', 'forest', 'pool',
+    'living room', 'conference room',
+)
+
+_CHAIN_FULL_NUDE_RE = re.compile(
+    r'\b(?:fully|completely|totally)\s+(?:nude|naked|undressed)\b|'
+    r'\b(?:nude|naked|undressed)\b|\bno clothes\b|\bstripped\b', re.I)
+_CHAIN_PARTIAL_RE = re.compile(
+    r'\b(?:topless|bare breasts?|underwear|lingerie|bra|unbutton\w*|undress\w*|'
+    r'taking off|takes off|removes? (?:the )?(?:coat|dress|shirt|clothes)|'
+    r'pulls? (?:off|down)|exposes?|reveal\w* (?:breasts|underwear)|'
+    r'skirt (?:lifted|raised)|dress (?:pulled|removed))\b', re.I)
+_CHAIN_SEX_RE = re.compile(
+    r'\b(?:penis|cock|dick|vagina|pussy|clitoris|genitals?|oral sex|'
+    r'blowjob|fellatio|insert\w*|penetrat\w*|thrust(?:ing)?|fuck\w*|'
+    r'intercourse|cowgirl|missionary|doggy|ejaculat\w*|suck\w*|'
+    r'69)\b', re.I)
+_CHAIN_INTERCOURSE_RE = re.compile(
+    r'\b(?:insert\w*|penetrat\w*|thrust(?:ing)?|fuck\w*|intercourse|'
+    r'cowgirl|missionary|doggy|ejaculat\w*)\b', re.I)
+_CHAIN_INTIMATE_RE = re.compile(
+    r'\b(?:kiss\w*|embracing|hugs? (?:the )?waist|touches? (?:the )?(?:buttocks|breasts)|'
+    r'kneads? (?:their|her|his)?\s*(?:buttocks|breasts)|foreplay)\b', re.I)
+
+
+def _chain_scene_dominant(blocks):
+    """仅当分镜中场景词明显一致时返回主场景，避免无依据改场景。"""
+    counts = {}
+    for term in _CHAIN_SCENE_TERMS:
+        n = 0
+        for b in (blocks or []):
+            n += len(re.findall(r'(?i)(?<![a-z])' + re.escape(term) + r'(?![a-z])', b))
+        if n:
+            counts[term] = n
+    if not counts:
+        return None
+    dominant = max(counts, key=counts.get)
+    best = counts[dominant]
+    others = sum(v for k, v in counts.items() if k != dominant)
+    return dominant if best >= 2 and best >= others * 2 else None
+
+
+def _chain_align_scene(head, blocks):
+    """消除主题场景与 shot 场景互斥（如 magic show scene 但所有 shot 都写 office）。"""
+    dominant = _chain_scene_dominant(blocks)
+    if not dominant or not head:
+        return head
+    out = head
+    for term in sorted(_CHAIN_SCENE_TERMS, key=len, reverse=True):
+        if term == dominant:
+            continue
+        out = re.sub(r'(?i)(?<![a-z])' + re.escape(term) + r'(?![a-z])', dominant, out)
+    return out
+
+
+def _chain_state_before(prev_blocks, head):
+    """根据前序分镜的动作顺序推断当前段起始服装/动作状态。
+    不能只看 'fully nude' 字样：脱衣、口交、插入等动作本身就意味着裸体。"""
+    she, he = 'dressed', 'dressed'
+    sexual, intercourse = False, False
+    for b in (prev_blocks or []):
+        t = (b or '').lower()
+        is_sex = bool(_CHAIN_SEX_RE.search(t))
+        is_ic = bool(_CHAIN_INTERCOURSE_RE.search(t))
+        is_partial = bool(_CHAIN_PARTIAL_RE.search(t))
+        is_intimate = bool(_CHAIN_INTIMATE_RE.search(t))
+        if is_sex or (is_partial and is_intimate):
+            # 成人动作/脱衣+亲密动作已出现：两主角至少已脱到可执行该动作的状态。
+            she, he = 'nude', 'nude'
+            sexual = True
+        else:
+            if _CHAIN_FULL_NUDE_RE.search(t):
+                if re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', t):
+                    she = 'nude'
+                if re.search(r'\b(?:he|his|man|male|<picture\s*2>)\b', t):
+                    he = 'nude'
+            if _CHAIN_PARTIAL_RE.search(t):
+                if she != 'nude' and re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', t):
+                    she = 'partial'
+                if he != 'nude' and re.search(r'\b(?:he|his|man|male|<picture\s*2>)\b', t):
+                    he = 'partial'
+        if is_ic:
+            sexual = True
+            intercourse = True
+    if sexual:
+        she = 'nude' if she == 'dressed' else she
+        he = 'nude' if he == 'dressed' else he
+    has_second = bool(re.search(r'(?m)^\s*<Subject\s+2>', head or '', re.I))
+    any_partial = (she in ('partial', 'nude') or he in ('partial', 'nude'))
+    if sexual:
+        if has_second and she == 'nude' and he == 'nude':
+            s = 'both recurring adult subjects are already fully nude'
+        elif has_second:
+            s = 'Subject 1 is %s; Subject 2 is %s' % (she, he)
+        else:
+            s = 'Subject 1 is %s' % she
+        s += '; sexual penetration is already in progress' if intercourse else '; sexual activity is already underway'
+    elif any_partial:
+        # 脱衣/前戏已经开始时，不能因为上一镜没写 "fully nude" 就断言 still dressed。
+        s = ('undressing and foreplay have already begun; do not restore full clothing or reset to the '
+             'opening outfit; continue the exact ending undress level, pose, and action of the previous segment')
+    else:
+        s = 'continue the exact ending wardrobe, pose, and action of the previous segment'
+    return s
+
+
+_CHAIN_STAGING_WORDS = re.compile(
+    r'(?i)Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain|'
+    r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装')
+
+
+def _chain_strip_staged(text):
+    """移除全局排期/初始服装行，避免后续段被强制重新穿衣。"""
+    if not text:
+        return text
+    out = []
+    for ln in text.splitlines():
+        if _CHAIN_STAGING_WORDS.search(ln):
+            continue
+        out.append(ln)
+    return '\n'.join(out)
+
+
+def _chain_continuation_text(cont):
+    return ('[segment continuation] Start state from the previous segment: ' + str(cont) +
+            '. Continue from this exact state; do NOT put clothes back on, do NOT undress again, '
+            'do NOT reset the scene or pose, and do NOT return to the opening shot.')
+
+
+def _chain_rig_line():
+    return ('[Rig/continuity] Keep the same adult subject(s) and exact identity; one pair of arms '
+            'and legs per person; no extra limbs, duplicate bodies, fused bodies, or morphing. '
+            'Do not add clothing or reset the pose established by the previous shot.')
+
+
+def _chain_insert_continuation(head_text, cont):
+    """在 summary 后插入续段状态；没有 summary 则放在最前。"""
+    if not cont:
+        return head_text
+    lines = (head_text or '').splitlines()
+    out, inserted, skip_parent = [], False, False
+    for ln in lines:
+        if re.match(r'^summary\s*:', ln, re.I):
+            out.append(ln)
+            out.append(_chain_continuation_text(cont))
+            inserted = True
+            skip_parent = True
+            continue
+        if skip_parent and re.match(r'^retention_analysis\s*:', ln, re.I):
+            skip_parent = False
+        if not skip_parent:
+            out.append(ln)
+    if not inserted:
+        out.insert(0, _chain_continuation_text(cont))
+    return '\n'.join(out)
+
+
+_CHAIN_MALE_NUDE_RE = re.compile(
+    r'from\s+shot\s+(\d+)\s+onward[^.\n]*?\b(?:the\s+)?(?:man|male|he)\b[^.\n]*?\b(?:is\s+|be\s+)?(?:fully\s+|completely\s+|totally\s+)?(?:nude|naked|undressed)\b', re.I)
+_CHAIN_FEMALE_PARTIAL_RE = re.compile(
+    r'from\s+shot\s+(\d+)\s+onward[^.\n]*?\b(?:the\s+)?(?:woman|female|she)\b[^.\n]*?\b(?:clothing|clothes|outfit)\b[^.\n]*?\b(?:removed|undressed|nude)\b', re.I)
+_CHAIN_SHOT_NO_RE = re.compile(r'\[Shot\s+(\d+)\]', re.I)
+_CHAIN_CLOTHING_AFTER_PENETRATION_RE = re.compile(
+    r'(?i)\b(?:a|the)\s+(?:strong\s+)?(?:adult\s+)?man\s+(?:in|wearing)\s+'
+    r'(?:a\s+)?[^,.;]*?(?:jacket|shirt|coat|sweater|hoodie|pants|trousers|jeans|shorts|sweatpants)\b')
+
+
+def _chain_wardrobe_plan(head):
+    """读取全局服装排期，避免把排期删掉后又丢失‘第 N 镜起男性裸体’这一事实。"""
+    plan = {'man_nude_from': None, 'woman_partial_from': None}
+    m = _CHAIN_MALE_NUDE_RE.search(head or '')
+    if m:
+        plan['man_nude_from'] = int(m.group(1))
+    m = _CHAIN_FEMALE_PARTIAL_RE.search(head or '')
+    if m:
+        plan['woman_partial_from'] = int(m.group(1))
+    return plan
+
+
+def _chain_shot_number(block):
+    m = _CHAIN_SHOT_NO_RE.search(block or '')
+    return int(m.group(1)) if m else 0
+
+
+def _chain_state_for_shot(plan, shot_no, text, prior=None):
+    """按全局排期 + 当前分镜动作，给出该镜头的服装状态和性交状态。"""
+    st = dict(prior or {})
+    st.setdefault('she', 'dressed')
+    st.setdefault('he', 'dressed')
+    sex = bool(_CHAIN_SEX_RE.search(text or ''))
+    if sex:
+        st['she'] = 'nude'
+        st['he'] = 'nude'
+    if shot_no and plan.get('man_nude_from') and shot_no >= plan['man_nude_from']:
+        st['he'] = 'nude'
+    if shot_no and plan.get('woman_partial_from') and shot_no >= plan['woman_partial_from']:
+        if st['she'] != 'nude':
+            st['she'] = 'partial'
+    st['sex'] = sex
+    return st
+
+
+def _chain_rewrite_clothing_for_state(text, state):
+    out = text or ''
+    if state.get('he') == 'nude':
+        out = _CHAIN_CLOTHING_AFTER_PENETRATION_RE.sub(
+            'the completely nude adult man', out)
+        # 常见短句式：a man in camo / the man wearing a jacket
+        out = re.sub(r'(?i)\b(?:the\s+)?man\s+(?:in|wearing)\s+(?:a\s+)?[^,.;]*?(?:jacket|shirt|coat|sweater|hoodie|pants|trousers|jeans|shorts|sweatpants)\b',
+                     'the completely nude adult man', out)
+    # 修正被模板写错的女性代词（只处理镜内明显指向 Picture 1 的句子）
+    for sent in re.split(r'(?<=[.!?])\s+', out):
+        if '<Picture 1>' in sent and '<Picture 2>' not in sent and not re.search(r'\b(?:man|male|he|his)\b', sent, re.I) is None:
+            # 若句子只有 Picture 1 却出现 his/he，八成就指向了女性主体
+            if re.search(r'\bhis\b', sent, re.I):
+                new = re.sub(r'\bhis\b', 'her', sent, flags=re.I)
+                out = out.replace(sent, new)
+    return out
+
+
+def _chain_state_prefix(state):
+    bits = []
+    if state.get('he') == 'nude':
+        bits.append('the adult man is completely nude with no jacket, shirt, pants, or underwear; do not dress him')
+    if state.get('she') == 'nude':
+        bits.append('the adult woman is completely nude; do not put her clothes back on')
+    elif state.get('she') == 'partial':
+        bits.append('the adult woman has already undressed to partial nudity; do not reset her to the opening outfit')
+    if state.get('sex'):
+        bits.append('sexual penetration is already in progress; keep the same pose and continue the motion')
+    return '[Wardrobe/Action] ' + '; '.join(bits) + '.' if bits else ''
+
+
+def _chain_shot_rig_line(state):
+    if state.get('sex'):
+        return ('[Rig] Exactly two adults: the man behind the woman; the woman is bent or pressed forward on the bench. '
+                'Each person has exactly one head, two arms and two legs; no extra limbs, third body, fusion, or morphing.')
+    return ('[Rig] Keep exactly the same two adults and their established poses; one pair of arms and legs per person; '
+            'no extra limbs, duplicate bodies, fused bodies, or clothing changes.')
+
+
 def _chain_render_segment(env, seg_blocks):
-    """单段 30s 完整六段式提示词行数组：
-    head（主体定义/概要/保留分析）+ detailed_description 头 + lead + 本段各 shot + tail 约束 + audio 声景配乐。
-    每一段都重复继承全局 head/tail/audio，仅 detailed_description 分镜体按段不同。"""
+    """单段完整六段式提示词行数组。"""
+    _all = env.get('blocks') or []
+    _start0 = 0
+    if seg_blocks:
+        try:
+            _start0 = _all.index(seg_blocks[0])
+        except Exception:
+            _start0 = 0
+    _head_text = _chain_align_scene(env.get('head') or '', _all)
+    _lead_text = _chain_align_scene(env.get('lead') or '', _all)
+    _head_lines = _chain_lines_from_text(_head_text)
+    _plan = _chain_wardrobe_plan(env.get('head') or '')
+    _prior_state = {'she': 'dressed', 'he': 'dressed'}
+    if _start0 > 0:
+        for _b in _all[:_start0]:
+            _prior_state = _chain_state_for_shot(_plan, _chain_shot_number(_b), _b, _prior_state)
+    _continuation = _chain_state_before(_all[:_start0], _head_text) if _start0 > 0 else ''
+    _first_no = _chain_shot_number(seg_blocks[0]) if seg_blocks else 0
+    if _first_no and _start0 > 0:
+        _first_text = seg_blocks[0] if seg_blocks else ''
+        _first_state = _chain_state_for_shot(_plan, _first_no, _first_text, _prior_state)
+        if _first_state.get('he') == 'nude' and _first_state.get('she') == 'nude':
+            _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                             + ('sexual penetration is already in progress; continue the same motion'
+                                if _prior_state.get('sex') else 'sexual penetration begins in this segment'))
+        elif _first_state.get('he') == 'nude':
+            _continuation = ('the adult man is already completely nude with no clothing; the woman is partially undressed; '
+                             'continue the foreplay at the same undress level')
+    if _continuation:
+        _new_head = []
+        _inserted = False
+        _skip = False
+        for _ln in _head_lines:
+            if re.match(r'^summary\s*:', _ln, re.I):
+                _new_head.append('summary:')
+                _new_head.append('[segment continuation] Start state from the previous segment: '
+                                 + _continuation
+                                 + '. Continue from this exact state; do NOT put clothes back on, '
+                                   'do NOT undress again, do NOT reset the scene or pose, and do NOT '
+                                   'return to the opening shot.')
+                _inserted = True
+                _skip = True
+                continue
+            if _skip and re.match(r'^retention_analysis\s*:', _ln, re.I):
+                _skip = False
+            if (not _skip and not re.search(
+                    r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装|'
+                    r'Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain', _ln, re.I)):
+                _new_head.append(_ln)
+        _head_lines = _new_head
+        if not _inserted:
+            _head_lines.append('[segment continuation] Start state from the previous segment: '
+                              + _continuation
+                              + '. Continue from this exact state; do NOT put clothes back on, '
+                                'do NOT undress again, do NOT reset the scene or pose, and do NOT '
+                                'return to the opening shot.')
+    if not _continuation:
+        # 即使第一段也不把整片“Shots 1–3 dressed / from Shot 4 nude”的排期带进当前段，避免和本段镜头冲突。
+        _head_lines = [x for x in _head_lines if not re.search(
+            r'Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain|'
+            r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装', x, re.I)]
     lines = []
-    _head_lines = _chain_lines_from_text(env['head'])
-    try:
-        _all = env.get('blocks') or []
-        _start0 = _all.index(seg_blocks[0]) + 1 if seg_blocks and seg_blocks[0] in _all else 1
-        if _start0 > 1:
-            _joined = '\n'.join(_all[:_start0 - 1])
-            _st = []
-            if re.search(r'(she|her)[^.\n]{0,30}(fully nude|naked)|她[^。]{0,20}(全裸|赤裸)|dress[^.]{0,12}ankles', _joined, re.I):
-                _st.append('she is fully nude')
-            elif re.search(r'bare breasts|topless|dress[^.]{0,12}waist|乳房[^。]{0,12}裸露|straps?[^.]{0,12}down', _joined, re.I):
-                _st.append('she is partially nude (topless, lower clothing may remain)')
-            else:
-                _st.append('she is still dressed')
-            if re.search(r'(he|his)[^.\n]{0,20}(fully nude|naked|erect penis)|(fully nude|naked)[^.\n]{0,20}<Picture 2>|<Picture 2>[^.\n]{0,20}(fully nude|naked)|男性[^。]{0,8}全裸|他[^。]{0,8}全裸', _joined, re.I):
-                _st.append('he is fully nude')
-            else:
-                _st.append('he is still dressed')
-            if re.search(r'(?:penis|cock|阴茎)[^.]{0,24}(?:insert|penetrat|enter|插入)|(?:insert|penetrat|插入)[^.]{0,24}(?:penis|cock|阴茎)|inside her vagina|buried[^.]{0,20}(?:cock|penis)|cowgirl|missionary|doggy|后入|骑乘', _joined, re.I):
-                _st.append('intercourse is already in progress')
-            _new_head = []
-            _skip = False
-            for _ln in _head_lines:
-                if re.match(r'^summary\s*:', _ln, re.I):
-                    _new_head.append('summary:')
-                    _new_head.append('[segment continuation] At the start of this segment: ' + '; '.join(_st) + '. Continue from this exact state; do NOT undress again, do NOT reset the scene, do NOT return to the initial outfit.')
-                    _skip = True
-                    continue
-                if _skip and re.match(r'^retention_analysis\s*:', _ln, re.I):
-                    _skip = False
-                if not _skip and not re.search(r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装', _ln, re.I):
-                    _new_head.append(_ln)
-            _head_lines = _new_head
-    except Exception:
-        pass
     lines += _head_lines
     if env.get('structured'):
         if not any('detailed_description' in x.lower() for x in lines):
             lines.append('detailed_description:')
-    _lead_lines = [x for x in _chain_lines_from_text(env['lead'])
+    _lead_lines = [x for x in _chain_lines_from_text(_lead_text)
                    if not re.search(r'视频总时长|分为\s*\d+\s*个分镜|视频采用真实感|\d+\s*seconds,\s*\d+\s*shots|\d+\s*shots,\s*about', x, re.I)]
     lines += _lead_lines
-    # 段级连续性锚点：明确本段覆盖第几镜，要求承接上一镜姿势/服装，避免模型重置肢体
-    try:
-        _all = env.get('blocks') or []
-        _start = _all.index(seg_blocks[0]) + 1 if seg_blocks and seg_blocks[0] in _all else 1
-        _end = _start + len(seg_blocks) - 1
-        # 状态已写入每个 Shot 正文，不再插入 [State] 元标签
-    except Exception:
-        pass
+    # 逐镜状态：全局排期中的‘第N镜起男性裸体’、当前镜插入/动作都必须覆盖正文里的旧服装描述。
+    _prev_text = _all[_start0 - 1] if _start0 > 0 else ''
     for b in seg_blocks:
-        lines += _chain_lines_from_text(_chain_clean_shot(b))
-    lines += _chain_lines_from_text(env['tail'])
-    lines += _chain_lines_from_text(env['audio'])
+        _no = _chain_shot_number(b) or _first_no
+        _st = _chain_state_for_shot(_plan, _no, b, _prior_state)
+        _bb = _chain_rewrite_clothing_for_state(b, _st)
+        _bb += '\n' + _chain_shot_rig_line(_st)
+        _pref = _chain_state_prefix(_st)
+        if _pref:
+            _bb = _pref + '\n' + _bb
+        lines += _chain_lines_from_text(_chain_clean_shot(_bb))
+        _prior_state = _st
+        _prev_text = b
+    lines += _chain_lines_from_text(env.get('tail') or '')
+    if _start0 > 0:
+        _rig = ('[Rig/continuity] Keep the same adult subject(s) and exact identity; one pair of arms '
+                'and legs per person; no extra limbs, duplicate bodies, fused bodies, or morphing. '
+                'Do not add clothing or reset the pose established by the previous shot.')
+        if not any('one pair of arms' in x.lower() for x in lines):
+            lines.append(_rig)
+    lines += _chain_lines_from_text(env.get('audio') or '')
     return lines
-
 
 def _chain_plan_for_route(env, route_seg_blocks, duration):
     """把某一路负责的段（每段=若干 shot 块）组成本路 #2001 plan_json 的 dict；
@@ -3441,6 +3791,147 @@ def _run_chain(job):
 
 
 # ---------- 任务执行 ----------
+def _run_pika_chain(job):
+    """Pika 15s 上限：把完整六段式 prompt 按 target_segs 拆成多段，
+    每段单独提交 Pika 工作流；loop_routes 控制同时轮询/下载的路数，最后本地拼接。
+    两段共用同一组参考图，第二段自动继承六段式 continuation 状态，避免重新开场。"""
+    from concurrent.futures import ThreadPoolExecutor
+    cfg = job.cfg
+    wfc = VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}
+    DUR = int(wfc.get('seg_duration') or 15)
+    env = _chain_parse_full(cfg.get('global_prompt') or '')
+    blocks = env.get('blocks') or []
+    S = len(blocks)
+    if S <= 0:
+        _emit('⚠ Pika 链式需要 [Shot 1]..[Shot N] 分镜锚点，未检测到 shot，拒绝提交')
+        job.set_status('failed')
+        return
+    K = max(1, min(int(cfg.get('target_segs') or 2), S))
+    R = max(1, min(int(cfg.get('loop_routes') or 1), K))
+    sizes = _chain_divmod_sizes(S, K)
+    if not sizes:
+        _emit('⚠ Pika 段数校验失败：S=%d shot < K=%d 段，拒绝提交' % (S, K))
+        job.set_status('failed')
+        return
+    chunks, cur = [], 0
+    for n in sizes:
+        chunks.append(blocks[cur:cur + n]); cur += n
+    job.wf_json = load_wf(job)
+    if not job.wf_json:
+        _emit('⚠ Pika 工作流 JSON 未拉取到，拒绝提交')
+        job.set_status('failed')
+        return
+    refs = [p for p in (cfg.get('refs') or []) if p and os.path.exists(p)]
+    _emit('Pika 链式：S=%d shot → K=%d 段（每段 %ds，分镜数 %s）→ R=%d 并发；参考图 %d 张'
+          % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs)))
+    prompts = []
+    for i, chunk in enumerate(chunks, 1):
+        p = '\n'.join(_chain_render_segment(env, chunk))
+        if i > 1:
+            p += ('\n[segment continuity] This is segment %d of %d. Preserve identical identities, '
+                  'faces, hairstyles, bodies, wardrobe continuity and props. Continue directly from '
+                  'the previous segment; do not restart the opening shot or repeat actions already completed.' % (i, K))
+        prompts.append(p)
+        job.segments[i] = {'status': 'submitting', 'file': None, 'prompt': p[:160]}
+    # 先逐段构建并提交；build_node_info_list 需要复用上传缓存，串行构造，提交后统一并发轮询
+    submitted = []
+    _orig_global_prompt = cfg.get('global_prompt')
+    try:
+        for i, p in enumerate(prompts, 1):
+            cfg['global_prompt'] = p
+            cfg['duration'] = DUR
+            nl = build_node_info_list(job, (i, i, i), seg_prompt=p)
+            for item in nl:
+                if str(item.get('nodeId')) == str(wfc.get('output_node') or '') and item.get('fieldName') == 'filename_prefix':
+                    item['fieldValue'] = 'pika_s%d_' % i + '%date%'
+            tid = submit(job, nl)
+            submitted.append((i, tid))
+            job.segments[i].update({'status': 'running', 'task_id': tid})
+            _emit('  段%d 已提交: %s' % (i, tid))
+            job.set_status('running')
+    except Exception as e:
+        _emit('  Pika 段提交异常: %s' % e)
+        job.set_status('failed')
+        return
+    finally:
+        if _orig_global_prompt is not None:
+            cfg['global_prompt'] = _orig_global_prompt
+
+    def _finish_one(item):
+        i, tid = item
+        _tls.job = job
+        try:
+            out = poll(job, tid, i)
+            if not out:
+                # 自杀式节点通常以 805/SaveImage 失败收尾，视频文件可能晚几秒才
+                # 落在 run_dir 的 seg_<i>.mp4；给落盘文件一个短等待窗口再判失败。
+                for _wait in range(20):
+                    _cand = os.path.join(job.run_dir, 'seg_%d.mp4' % i)
+                    if os.path.exists(_cand) and os.path.getsize(_cand) >= 100000:
+                        out = [_cand]
+                        _emit('  段%d 自杀式节点已产出，使用落盘文件' % i)
+                        break
+                    time.sleep(3)
+            if not out:
+                _emit('  段%d 无产物' % i); return False, None
+            dest = os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)
+            src = out[0]
+            if os.path.exists(str(src)):
+                shutil.copyfile(str(src), dest)
+            else:
+                download(src, dest)
+            # 自杀链/WS 场景下 poll/steal 可能已把可播放文件写到 seg_<i>.mp4；
+            # 远程下载失败时直接使用已落盘的同一段文件，避免明明有视频却判 failed。
+            if (not os.path.exists(dest)) or os.path.getsize(dest) < 100000:
+                for cand in (os.path.join(job.run_dir, 'seg_%d.mp4' % i),
+                             os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)):
+                    if os.path.exists(cand) and os.path.getsize(cand) >= 100000:
+                        shutil.copyfile(cand, dest)
+                        _emit('  段%d 使用已落盘缓存: %s' % (i, os.path.basename(cand)))
+                        break
+            dur, has_audio, size = _probe_mp4(dest)
+            if dur < max(6.0, DUR * 0.50) or size < 100000:
+                _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size)); return False, None
+            with job.lock:
+                job.segments[i].update({'status': 'done', 'file': dest, 'duration': dur,
+                                        'has_audio': has_audio, 'size': size})
+            _emit('  段%d 完成: %.1fs audio=%s %dB' % (i, dur, has_audio, size))
+            return True, dest
+        except Exception as e:
+            _emit('  段%d 异常: %s' % (i, e))
+            with job.lock:
+                job.segments[i].update({'status': 'failed', 'error': str(e)})
+            return False, None
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=R) as ex:
+        # 多个 submit 已在前面完成；这里同时 poll/下载，真正按 loop_routes 并发
+        futs = {ex.submit(_finish_one, it): it[0] for it in submitted}
+        for fut in futs:
+            try:
+                ok, path = fut.result()
+                results[futs[fut]] = (ok, path)
+            except Exception as e:
+                _emit('  段轮询异常: %s' % e)
+                results[futs[fut]] = (False, None)
+    ok_all = all(results.get(i, (False, None))[0] for i in range(1, K + 1))
+    files = [results.get(i, (False, None))[1] for i in range(1, K + 1) if results.get(i, (False, None))[1]]
+    if not ok_all:
+        _emit('Pika 链式失败：有 %d/%d 段未完成，保留已完成分段' % (K - len(files), K))
+        job.set_status('failed')
+        return
+    final = os.path.join(job.run_dir, '最终视频.mp4')
+    if _concat_videos(job, files, final):
+        job.final_path = final
+        job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+        job.set_status('finished')
+        _emit('✅ Pika 两段成片: %s（%d 段 × %ds；同一参考组，continuation 状态继承）'
+              % (final, len(files), DUR))
+    else:
+        _emit('Pika 分段拼接失败')
+        job.set_status('failed')
+
+
 def run_job(job):
     _tls.job = job
     try:
@@ -3453,6 +3944,16 @@ def run_job(job):
         if _wfc_c.get('mode') == 'chain_light':
             _run_chain_light(job)
             return
+        if _wfc_c.get('pika_chain'):
+            _run_pika_chain(job)
+            return
+        # plain 工作流（如 Pika 两段 6 参考）：单任务原样提交，忽略目标段数/并发路数/切分开关
+        if _wfc_c.get('mode') == 'plain':
+            cfg['target_segs'] = None
+            cfg['total_segs'] = 1
+            cfg['global_split'] = False
+            cfg['loop_routes'] = 1
+            _emit('plain 工作流：单任务提交（忽略目标段数/并发路数，提示词原样注入）')
         if mode == 'seg':
             mode = 'manual'      # 前端历史 bug 遗留值归一为手动
         global_prompt = cfg.get('global_prompt', '')
@@ -4463,8 +4964,9 @@ def _load_state():
             IMG_DIRS[tid] = abs_dir
             n_dir += 1
     for tid, ent in (s.get('rh_openapi') or {}).items():
-        # 只恢复图片类（视频类 JOBS 含 cfg/thread 不可序列化，跳过）
-        if isinstance(ent, dict) and ent.get('kind') == 'image':
+        # 图片类和视频类都恢复：视频任务不恢复 Job 对象，但保留 taskId -> run_dir
+        # 映射，query 可在重启后扫描磁盘产物，避免前端永久卡“生成中”。
+        if isinstance(ent, dict) and ent.get('kind') in ('image', 'video'):
             RH_OPENAPI[tid] = ent
             n_api += 1
     _lk = s.get('model_lock') or {}
@@ -4492,7 +4994,7 @@ def _save_state():
                 },
                 'rh_openapi': {
                     tid: ent for tid, ent in RH_OPENAPI.items()
-                    if isinstance(ent, dict) and ent.get('kind') == 'image'
+                    if isinstance(ent, dict) and ent.get('kind') in ('image', 'video')
                 },
                 'model_lock': dict(MODEL_LOCK),
                 'param_lock': {k: dict(v) for k, v in PARAM_LOCK.items()},

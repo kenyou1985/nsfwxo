@@ -7,6 +7,7 @@ import {
   Download, Heart, Copy, RefreshCw, ZoomIn, Shuffle, XCircle,
 } from 'lucide-react';
 import { GridPanelEditor } from './GridPanelEditor';
+import { reconcileImagePromptColors } from '../utils/imagePromptColor';
 import { GRID_TEMPLATES, type GridTemplate } from '../data/gridTemplates';
 import type { GridPanel, GridHistoryItem } from '../services/storage';
 import {
@@ -33,6 +34,7 @@ import { normalizeMossPrompt } from '../utils/mossPrompt';
 import { WORKFLOW, uploadImage } from '../services/runninghub';
 import { composeGridStoryboard } from '../utils/gridComposite';
 import { buildGridH3VideoPrompt, buildGridCellH3Prompt } from '../services/themeVideoPrompt';
+import { VideoModelSettings, useVideoModelSettings } from './VideoModelSettings';
 import { submitDaotaiVideo, pollDaotaiTask, concatDaotaiVideos } from '../services/daotai';
 import { publishExternalVideoTask } from '../services/videoTaskBridge';
 import { cacheVideo } from '../services/videoCache';
@@ -53,6 +55,14 @@ type GridSize = 4 | 6 | 9 | 12;
  *  12 panels  → 3 cols × 4 rows (3×4)
  *  other → square-root balanced layout (still cols ≤ rows).
  */
+const friendlyVideoError = (message?: string): string => {
+  const raw = String(message || '').trim();
+  if (!raw || /^(load failed|failed to fetch|networkerror|network request failed)$/i.test(raw)) {
+    return '后端连接失败，请检查 9000 后端服务后重试';
+  }
+  return raw;
+};
+
 function getGridLayout(panelCount: number): { cols: number; rows: number; label: string } {
   if (panelCount === 4) return { cols: 2, rows: 2, label: '2×2' };
   if (panelCount === 6) return { cols: 2, rows: 3, label: '2×3' };
@@ -368,7 +378,7 @@ function buildFullGridPromptDetailed(
   const panelTexts: string[] = [];
   for (let i = 0; i < panels.length; i++) {
     const panel = panels[i];
-    const panelPrompt = panel.image_prompt || '';
+    const panelPrompt = reconcileImagePromptColors(panel.image_prompt || '', panel.scene_description || '');
     const panelSpecificMatch = panelPrompt.match(/Panel\d+:\s*(.*)/s);
     let panelSpecific = panelSpecificMatch ? panelSpecificMatch[1].trim() : panelPrompt;
 
@@ -619,17 +629,23 @@ export function GridStoryboardMode({
   const [step, setStep] = useState<GridStep>('themes');
   const [gridSize, setGridSize] = useState<GridSize>(9);
   const [imageModel, setImageModel] = useState<'krea2-n' | 'qwen' | 'moss' | 'official'>('krea2-n');
-  const [gridClarity, setGridClarity] = useState<number>(() => {
-    const v = Number(localStorage.getItem('nsfwxo_grid_clarity') || '0.2');
-    return Number.isFinite(v) && v >= 0.2 && v <= 1 ? v : 0.2;
-  });
-  const [gridSegs, setGridSegs] = useState<number>(() => {
-    const v = Number(localStorage.getItem('nsfwxo_grid_segs') || '4');
-    return Number.isFinite(v) && v >= 2 && v <= 16 ? v : 4;
-  });
-  type GridVideoState = { status: 'idle'|'running'|'done'|'error'; url?: string; taskId?: string; error?: string; children?: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string }> };
+  const { settings: videoSettings, update: updateVideoSettings } = useVideoModelSettings();
+  type GridVideoState = { status: 'idle'|'running'|'done'|'error'; url?: string; taskId?: string; error?: string; children?: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string; frame?: string; prompt?: string }> };
   const [gridVideoMap, setGridVideoMap] = useState<Record<string, GridVideoState>>(() => {
-    try { const raw = localStorage.getItem('nsfwxo_grid_video_tasks'); if (raw) return JSON.parse(raw); } catch {}
+    try {
+      const raw = localStorage.getItem('nsfwxo_grid_video_tasks');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, GridVideoState>;
+      const cleaned: Record<string, GridVideoState> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value && value.status === 'error' && /load failed/i.test(value.error || '')) {
+          cleaned[key] = value.taskId ? { ...value, status: 'running', error: undefined } : { status: 'idle' };
+        } else {
+          cleaned[key] = value;
+        }
+      }
+      return cleaned;
+    } catch {}
     return {};
   });
   useEffect(() => { try { localStorage.setItem('nsfwxo_grid_video_tasks', JSON.stringify(gridVideoMap)); } catch {} }, [gridVideoMap]);
@@ -661,9 +677,30 @@ export function GridStoryboardMode({
   // Completed themes - user can click to load any of them
   const [completedThemes, setCompletedThemes] = useState<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>([]);
   const [activeThemeIdx, setActiveThemeIdx] = useState<number>(0);
-  const gridVideo: GridVideoState = gridVideoMap[String(activeThemeIdx)] || { status: 'idle' };
-  const setGridVideoFor = (idx: number, st: GridVideoState) => setGridVideoMap(prev => ({ ...prev, [String(idx)]: st }));
+  const activeThemeTitle = completedThemes[activeThemeIdx]?.themeTitle || selectedThemes[activeThemeIdx]?.title || '九宫格分镜';
+  useEffect(() => {
+    try { if (activeThemeTitle) localStorage.setItem('nsfwxo_grid_active_theme', activeThemeTitle); } catch {}
+  }, [activeThemeTitle]);
+  const gridVideoKey = (idx: number) => completedThemes[idx]?.themeTitle || String(idx);
+  const gridVideo: GridVideoState = gridVideoMap[gridVideoKey(activeThemeIdx)] || gridVideoMap[String(activeThemeIdx)] || { status: 'idle' };
+  const setGridVideoFor = (idx: number, st: GridVideoState) => setGridVideoMap(prev => ({ ...prev, [gridVideoKey(idx)]: st, [String(idx)]: st }));
   const setGridVideo = (st: GridVideoState) => setGridVideoFor(activeThemeIdx, st);
+
+  // 迁移旧版按数组下标保存的视频状态到主题名键，避免切换主题后丢失。
+  useEffect(() => {
+    setGridVideoMap((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      completedThemes.forEach((theme, idx) => {
+        const oldKey = String(idx);
+        if (next[oldKey] && !next[theme.themeTitle]) {
+          next[theme.themeTitle] = next[oldKey];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [completedThemes]);
 
   const completedThemesRef = useRef<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>([]);
 
@@ -1012,28 +1049,17 @@ export function GridStoryboardMode({
       }
 
       // ── Original 9-grid generation branch (existing behaviour) ──
-      // Update images for this theme
-      setGridImagesMap((prev) => {
-        const existing = prev[themeIdx] || [];
-        const merged = [...existing];
-        for (let i = 0; i < newImages.length; i++) {
-          if (!newImages[i]) continue;
-          // 整张九宫格任务重复生成时保留每一张，供图片 1/2 切换选择
-          if (merged.length > 0 && merged[i]) merged.push(newImages[i]);
-          else merged[i] = newImages[i];
-        }
-        return { ...prev, [themeIdx]: merged };
-      });
+      // 一次生成只保留本次返回的 2 张图，避免多次生成累积成 8 张
+      const latestImages = newImages.filter(Boolean).slice(0, 2);
+      if (latestImages.length === 0) continue;
+      setGridImagesMap((prev) => ({ ...prev, [themeIdx]: latestImages }));
+      // 新图片对应新一轮任务，清掉上一轮（包括旧的 Load failed）视频状态
+      setGridVideoMap((prev) => { const next = { ...prev }; delete next[String(themeIdx)]; delete next[completedThemesRef.current[themeIdx]?.themeTitle || '']; return next; });
 
       // Update current theme's images if this is the active theme
       if (themeIdx === activeThemeIdx) {
-        setGridImages((prev) => {
-          const merged = [...prev];
-          for (let i = 0; i < newImages.length; i++) {
-            if (newImages[i]) merged[i] = newImages[i];
-          }
-          return merged;
-        });
+        setGridImages(latestImages);
+        setActiveImageIdx(0);
         setStep('view');
       }
 
@@ -1456,7 +1482,7 @@ export function GridStoryboardMode({
     }
     if (theme) {
       // Save current theme's images and generating state before switching
-      setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: gridImages }));
+      setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: gridImages.slice(0, 2) }));
       setIsGeneratingMap((prev) => ({ ...prev, [activeThemeIdx]: isGenerating }));
       setCurrentHistoryIdMap((prev) => ({ ...prev, [activeThemeIdx]: currentHistoryId }));
       // Save per-panel images per theme so they are restored when switching back.
@@ -1473,7 +1499,7 @@ export function GridStoryboardMode({
       // Restore new theme's images and state
       const themeIdx = completedThemes.findIndex((t) => t.themeTitle === themeTitle);
       const newThemeIdx = themeIdx >= 0 ? themeIdx : activeThemeIdx;
-      let newImages = gridImagesMap[newThemeIdx] || [];
+      let newImages = (gridImagesMap[newThemeIdx] || []).slice(0, 2);
       // 兜底：内存 map 偶发缺失时，从该主题 history 的本地缓存恢复九宫格图片
       if (newImages.length === 0) {
         const hidForCache = currentHistoryIdMap[newThemeIdx];
@@ -1507,11 +1533,20 @@ export function GridStoryboardMode({
     }
   };
 
+  // 刷新/返回页面后，优先恢复到上次正在查看的九宫格主题。
+  useEffect(() => {
+    if (!completedThemes.length) return;
+    const saved = (() => { try { return localStorage.getItem('nsfwxo_grid_active_theme'); } catch { return null; } })();
+    if (!saved) return;
+    const idx = completedThemes.findIndex((t) => t.themeTitle === saved);
+    if (idx >= 0 && idx !== activeThemeIdx) handleLoadTheme(saved);
+  }, [completedThemes.length]);
+
   // 主题切换后，如果当前显示图与主题 map 不一致，强制恢复该主题图片
   useEffect(() => {
     const imgs = gridImagesMap[activeThemeIdx] || [];
     if (imgs.length > 0 && gridImages.length === 0) {
-      setGridImages(imgs);
+      setGridImages(imgs.slice(0, 2));
       setActiveImageIdx(0);
     }
   }, [activeThemeIdx, gridImagesMap, gridImages.length]);
@@ -1676,10 +1711,10 @@ export function GridStoryboardMode({
           const st = await pollDaotaiTask(apiKey, v.taskId!);
           const url = st.video_url || st.url || st.output?.video_url || '';
           if (st.status === 'SUCCESS' && url) {
-            setGridVideoFor(Number(idx), { status: 'done', url, taskId: v.taskId });
-            saveGridVideoHistory(url, buildGridH3VideoPrompt(panels), v.taskId!, '九宫格分镜视频');
+            const idxNum = Number(idx); const nidx = Number.isFinite(idxNum) ? idxNum : completedThemesRef.current.findIndex(t => t.themeTitle === idx); if (nidx >= 0) setGridVideoFor(nidx, { status: 'done', url, taskId: v.taskId });
+            saveGridVideoHistory(url, buildGridH3VideoPrompt(panels, activeThemeTitle), v.taskId!, '九宫格分镜视频');
           } else if (st.status === 'FAILED') {
-            setGridVideoFor(Number(idx), { status: 'error', error: st.message || '视频生成失败', taskId: v.taskId });
+            const idxNum = Number(idx); const nidx = Number.isFinite(idxNum) ? idxNum : completedThemesRef.current.findIndex(t => t.themeTitle === idx); if (nidx >= 0) setGridVideoFor(nidx, { status: 'error', error: st.message || '视频生成失败', taskId: v.taskId });
           }
         } catch {}
       }
@@ -2083,7 +2118,7 @@ export function GridStoryboardMode({
     //      Replace them with singular equivalents so the model renders ONE shot.
     //   4. Prepend a "single cinematic vertical frame" hint so Krea2 always
     //      treats this as a single full-frame image, not a storyboard split.
-    const rawPrompt = panelSnapshot.image_prompt || panelSnapshot.scene_description || '';
+    const rawPrompt = reconcileImagePromptColors(panelSnapshot.image_prompt || panelSnapshot.scene_description || '', panelSnapshot.scene_description || '');
 
     const SINGLE_PANEL_HINT =
       'single cinematic vertical frame, full frame single subject, focused on this moment only, no grid layout, no multiple panels, no storyboard split, single subject only, ';
@@ -2245,8 +2280,8 @@ export function GridStoryboardMode({
         const imgs = getCachedStoryboardPanelImages(item.id, i);
         if (imgs.length > 0) allCached[i] = imgs[0];
       }
-      setGridImages(allCached);
-      setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: allCached }));
+      setGridImages(allCached.slice(0, 2));
+      setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: allCached.slice(0, 2) }));
       setStep('view');
     }
     onSuccess(`已加载历史记录：${item.plot}`);
@@ -2254,12 +2289,13 @@ export function GridStoryboardMode({
   const handleGenerateGridVideo = async () => {
     const videoThemeIdx = activeThemeIdx;
     const baseTask = {
-      id: `grid-${Date.now()}`, taskId: '', status: 'RUNNING' as const, prompt: buildGridH3VideoPrompt(panels),
+      id: `grid-${Date.now()}`, taskId: '', status: 'RUNNING' as const, prompt: buildGridH3VideoPrompt(panels, activeThemeTitle),
       imagePreview: heroImage || '', images: [] as string[], coins: null, elapsedSeconds: 0, error: null,
-      startTime: Date.now(), nodeInfoList: [] as never[], engine: 'daotai' as const, workflowId: '2106634937741975553',
+      startTime: Date.now(), nodeInfoList: [] as never[], engine: 'daotai' as const, workflowId: videoSettings.workflowId,
     };
     let publishedId = baseTask.id;
     const setThisGridVideo = (st: GridVideoState) => setGridVideoFor(videoThemeIdx, st);
+    let runCancelled = false;
     const full = heroImage?.trim();
     if (!full) { onError('还没有九宫格图片，先生成图片'); return; }
     if (!apiKey) { onError('缺少 RunningHub API Key'); return; }
@@ -2269,8 +2305,8 @@ export function GridStoryboardMode({
     const cols = detected.cols;
     const rows = detected.rows;
     const cells = Math.min(9, Math.max(1, cols * rows));
-    const children: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string }> = Array.from({ length: cells }, (_, i) => ({ index: i, status: 'uploading' }));
-    setThisGridVideo({ status: 'running', children });
+    const children: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string; frame?: string; prompt?: string }> = Array.from({ length: cells }, (_, i) => ({ index: i, status: 'uploading' }));
+    setThisGridVideo({ status: 'running', error: undefined, children });
 
     try {
       // 1) 后端 PIL 裁切（避免浏览器跨域 canvas 裁切失败），再逐格上传
@@ -2305,64 +2341,124 @@ export function GridStoryboardMode({
       // 后端裁切结果已经是 9000 可直接访问的 URL，导演台 Job 会自行下载，
       // 不必再逐格上传 RunningHub（9 个并发上传很容易限流/卡住）。
       const frames: string[] = cellUrls;
-      const actualCells = Math.min(12, frames.length);
+      const actualCells = Math.min(cells, frames.length, panels.length);
       children.length = actualCells;
 
-      // 2) 9 个独立 H3 任务，每个 7 秒，提示词 3 个 shot
-      children.forEach(c => { c.status = 'running'; });
-      setThisGridVideo({ status: 'running', children: [...children] });
-      const submitted = await Promise.all(frames.map(async (frame, i) => {
-        const prompt = buildGridCellH3Prompt(panels[i], i, cells);
-        const res = await submitDaotaiVideo(apiKey, prompt, {
-          firstFrameUrl: frame,
-          media: Array.from({ length: 5 }, () => ({ type: 'reference_image', url: frame })),
-          workflow_id: '2106634937741975553',
-          duration: 15,
-          shots_per_seg: 3,
-          resolution: gridClarity,
-          no_llm: true,
-          use_bridge: false,
-        });
-        return { i, taskId: res.taskId, prompt };
+      // 2) 9 个独立 H3 任务，每个 15/30 秒，提示词 3 个 shot（不生成额外视频）
+      children.forEach((c, i) => { c.status = 'running'; c.frame = frames[i]; });
+      setThisGridVideo({ status: 'running', error: undefined, children: [...children] });
+      // 单次最多并发提交 5 个分镜，避免九宫格同时发起 9 路 Pika 任务导致平台限流/断链。
+      const submitted: Array<{ i: number; taskId: string; prompt: string }> = [];
+      const submitConcurrency = Math.min(5, Math.max(1, frames.length));
+      let submitCursor = 0;
+      await Promise.all(Array.from({ length: submitConcurrency }, async () => {
+        while (true) {
+          const i = submitCursor++;
+          if (i >= frames.length) return;
+          const frame = frames[i];
+          const prompt = buildGridCellH3Prompt(panels[i], i, cells, videoSettings.duration);
+          try {
+            const res = await submitDaotaiVideo(apiKey, prompt, {
+              firstFrameUrl: frame,
+              media: [{ type: 'reference_image', url: frame }],
+              workflow_id: videoSettings.workflowId,
+              duration: videoSettings.duration,
+              target_segs: videoSettings.targetSegs,
+              loop_routes: videoSettings.loopRoutes,
+              shots_per_seg: videoSettings.shotsPerSeg,
+              resolution: videoSettings.resolution,
+              aspect_ratio: videoSettings.aspectRatio,
+              no_llm: true,
+              use_bridge: false,
+            });
+            children[i] = { ...children[i], status: 'running', taskId: res.taskId, prompt };
+            submitted.push({ i, taskId: res.taskId, prompt });
+          } catch (err) {
+            children[i] = { ...children[i], status: 'failed', error: friendlyVideoError(err instanceof Error ? err.message : '提交失败') };
+          }
+          setThisGridVideo({ status: 'running', children: [...children] });
+        }
       }));
-
-      submitted.forEach(({ i, taskId }) => { children[i].taskId = taskId; });
+      submitted.sort((a, b) => a.i - b.i);
+      if (!submitted.length) {
+        const first = children.find(c => c.status === 'failed');
+        const error = first?.error || '分镜提交失败';
+        setThisGridVideo({ status: 'error', error, children: [...children] });
+        publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error });
+        return;
+      }
       setThisGridVideo({ status: 'running', children: [...children] });
       publishedId = `grid-${submitted[0]?.taskId || Date.now()}`;
       publishExternalVideoTask({ ...baseTask, id: publishedId, taskId: submitted[0]?.taskId || '', prompt: submitted[0]?.prompt || baseTask.prompt });
 
-      // 3) 并发轮询 9 个任务
+      // 3) 并发轮询 9 个任务（单格网络抖动只重试该格，不能拖垮整批）
       const urls: string[] = new Array(cells).fill('');
-      await Promise.all(submitted.map(async ({ i, taskId, prompt }) => {
-        for (let n = 0; n < 240; n++) {
+      const pollDeadline = Date.now() + 10 * 60 * 1000;
+      const pollResults = await Promise.all(submitted.map(async ({ i, taskId }) => {
+        let lastNetworkError = '';
+        while (!runCancelled && Date.now() < pollDeadline) {
           await new Promise(r => setTimeout(r, 5000));
-          const st = await pollDaotaiTask(apiKey, taskId);
+          if (runCancelled) return { i, ok: false };
+          let st;
+          try {
+            st = await pollDaotaiTask(apiKey, taskId);
+          } catch (err) {
+            lastNetworkError = err instanceof Error ? err.message : '网络请求失败';
+            continue;
+          }
           const url = st.video_url || st.url || st.output?.video_url || '';
           if (st.status === 'SUCCESS' && url) {
+            if (runCancelled) return { i, ok: false };
             urls[i] = url;
-            children[i] = { ...children[i], status: 'done', url };
+            children[i] = { ...children[i], status: 'done', url, error: undefined };
             setThisGridVideo({ status: 'running', children: [...children] });
             void cacheVideo(url);
-            return;
+            return { i, ok: true };
           }
           if (st.status === 'FAILED') {
+            if (runCancelled) return { i, ok: false };
             children[i] = { ...children[i], status: 'failed', error: st.message || '失败' };
             setThisGridVideo({ status: 'running', children: [...children] });
-            throw new Error(`第 ${i + 1} 格生成失败：${st.message || ''}`);
+            return { i, ok: false };
           }
         }
-        throw new Error(`第 ${i + 1} 格生成超时`);
+        if (!runCancelled) {
+          children[i] = {
+            ...children[i],
+            status: 'failed',
+            error: lastNetworkError ? '网络连接失败，请重试' : '生成超时（10分钟）',
+          };
+          setThisGridVideo({ status: 'running', children: [...children] });
+        }
+        return { i, ok: false };
       }));
+      if (runCancelled) return;
+      const failedChild = children.find(c => c.status === 'failed');
+      if (failedChild || pollResults.some(r => !r.ok)) {
+        const error = failedChild?.error ? `分镜${failedChild.index + 1}：${failedChild.error}` : '部分分镜生成失败';
+        setThisGridVideo({ status: 'error', error, children: [...children] });
+        publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error });
+        return;
+      }
 
       // 4) 合成最终视频
+      if (runCancelled) return;
       const concat = await concatDaotaiVideos(apiKey, urls);
       setThisGridVideo({ status: 'done', url: concat.video_url, children: [...children] });
-      saveGridVideoHistory(concat.video_url, buildGridH3VideoPrompt(panels), publishedId, '九宫格分镜视频');
+      saveGridVideoHistory(concat.video_url, buildGridH3VideoPrompt(panels, activeThemeTitle), publishedId, '九宫格分镜视频');
       publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FINISHED', images: [concat.video_url], elapsedSeconds: Math.floor((Date.now() - baseTask.startTime) / 1000) });
       void cacheVideo(concat.video_url);
     } catch (e) {
-      setThisGridVideo({ status: 'error', error: e instanceof Error ? e.message : '视频生成失败', children: [...children] });
-      publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error: e instanceof Error ? e.message : '视频生成失败' });
+      runCancelled = true;
+      const error = friendlyVideoError(e instanceof Error ? e.message : '视频生成失败');
+      children.forEach((c) => {
+        if (!c.url && c.status !== 'done') {
+          c.status = 'failed';
+          c.error = error;
+        }
+      });
+      setThisGridVideo({ status: 'error', error, children: [...children] });
+      publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error });
     }
   };
 
@@ -3421,12 +3517,7 @@ export function GridStoryboardMode({
                 </span>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
-                <select value={gridClarity} onChange={(e) => { const v=Number(e.target.value); setGridClarity(v); localStorage.setItem('nsfwxo_grid_clarity', String(v)); }} className="px-2 py-1 rounded text-[10px] border border-border bg-white">
-                  {[0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1].map(v => <option key={v} value={v}>清晰度 {v}</option>)}
-                </select>
-                <select value={gridSegs} onChange={(e) => { const v=Number(e.target.value); setGridSegs(v); localStorage.setItem('nsfwxo_grid_segs', String(v)); }} className="px-2 py-1 rounded text-[10px] border border-border bg-white">
-                  {Array.from({length:15},(_,i)=>i+2).map(v => <option key={v} value={v}>{v} 段</option>)}
-                </select>
+                <VideoModelSettings value={videoSettings} onChange={updateVideoSettings} disabled={gridVideo.status === 'running' && !!gridVideo.taskId} compact />
                 <button
                   onClick={handleGenerateGridVideo}
                   disabled={(gridVideo.status === 'running' && !!gridVideo.taskId) || !heroImage}
@@ -3480,30 +3571,40 @@ export function GridStoryboardMode({
             <div className="rounded-lg border border-violet-200 bg-violet-50/60 p-2">
               <div className="flex items-center justify-between mb-1">
                 <span className="text-[10px] font-semibold text-violet-700">H3 60s · 六段式视频提示词</span>
-                <button onClick={async () => { const t = buildGridH3VideoPrompt(panels); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }} className="text-[9px] px-2 py-0.5 rounded bg-violet-600 text-white">复制</button>
+                <button onClick={async () => { const t = buildGridH3VideoPrompt(panels, activeThemeTitle); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }} className="text-[9px] px-2 py-0.5 rounded bg-violet-600 text-white">复制</button>
               </div>
-              <textarea readOnly value={buildGridH3VideoPrompt(panels)} rows={4} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5" />
+              <textarea readOnly value={buildGridH3VideoPrompt(panels, activeThemeTitle)} rows={4} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5" />
               {gridVideo.status === 'running' && <p className="text-[9px] text-violet-600 mt-1">九宫格分镜生成中 {gridVideo.children?.filter(c => c.status === 'done').length || 0}/{gridVideo.children?.length || 0}…</p>}
               {gridVideo.status === 'error' && <p className="text-[9px] text-red-500 mt-1">失败：{gridVideo.error}</p>}
               {!!gridVideo.children?.length && (
-                <div className="grid grid-cols-3 gap-1 mt-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
                   {gridVideo.children.map((c) => (
-                    <div key={c.index} className="relative rounded overflow-hidden bg-black aspect-[9/16] flex items-center justify-center">
-                      {c.url ? (
-                        <CachedVideo src={c.url} className="w-full h-full object-contain" />
-                      ) : (
-                        <span className={`text-[9px] ${c.status === 'failed' ? 'text-red-400' : 'text-white/60'}`}>
-                          {c.status === 'failed' ? `分镜${c.index + 1}失败` : `分镜${c.index + 1} ${c.status === 'done' ? '完成' : '生成中'}`}
-                        </span>
-                      )}
+                    <div key={c.index} className="min-w-0 rounded-xl overflow-hidden border border-violet-200 bg-white">
+                      <div className="relative aspect-[9/16] bg-black">
+                        {c.frame ? (
+                          <img src={c.frame} alt={`分镜${c.index + 1}裁剪首帧`} className="absolute inset-0 w-full h-full object-contain" />
+                        ) : (
+                          <div className="absolute inset-0 flex items-center justify-center text-[10px] text-white/60">等待裁切首帧…</div>
+                        )}
+                        <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px]">分镜 {c.index + 1}</span>
+                      </div>
+                      <div className="relative aspect-[9/16] bg-black border-t border-violet-200">
+                        {c.url ? (
+                          <CachedVideo src={c.url} className="absolute inset-0 w-full h-full object-contain" />
+                        ) : (
+                          <div className="absolute inset-0 flex items-center justify-center px-3 text-center text-[11px]">
+                            <span className={c.status === 'failed' ? 'text-red-500' : 'text-white/70'}>
+                              {c.status === 'failed' ? `生成失败：${c.error || '未知错误'}` : c.status === 'done' ? '视频任务已完成但未返回 URL' : '视频生成中…'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <details className="px-2 py-1.5 text-[10px] text-text-secondary">
+                        <summary className="cursor-pointer select-none text-violet-700 font-medium">查看实际提交的 H3 提示词</summary>
+                        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[9px] leading-relaxed text-text-primary">{c.prompt || '提交后显示实际提示词'}</pre>
+                      </details>
                     </div>
                   ))}
-                </div>
-              )}
-              {gridVideo.status === 'done' && gridVideo.url && (
-                <div className="mt-2">
-                  <div className="text-[10px] font-semibold text-violet-700 mb-1">视频预览</div>
-                  <CachedVideo src={gridVideo.url} className="w-full rounded-lg bg-black max-h-[70vh]" />
                 </div>
               )}
             </div>
@@ -3583,7 +3684,7 @@ export function GridStoryboardMode({
                     src={heroImage}
                     alt="Grid Storyboard"
                     className="w-full h-auto object-contain"
-                    style={{ maxHeight: '70vh' }}
+                    style={{ maxHeight: '72vh' }}
                   />
                   <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors flex items-center justify-center">
                     <div className="opacity-0 group-hover:opacity-100 transition-opacity">
@@ -3609,11 +3710,11 @@ export function GridStoryboardMode({
                 )}
                 </>
               ) : (
-                <div className="aspect-[9/16] flex flex-col items-center justify-center">
+                <div className="h-24 flex flex-col items-center justify-center">
                   {isGenerating ? (
                     <div className="flex flex-col items-center gap-3">
-                      <Loader2 size={32} className="animate-spin text-purple-400" />
-                      <span className="text-sm text-text-tertiary">
+                      <Loader2 size={20} className="animate-spin text-purple-400" />
+                      <span className="text-xs text-text-tertiary">
                         {displayLang === 'zh'
                           ? (digitalHumanMode
                               ? '九宫格 9 张图生成中（每张单独生成）...'

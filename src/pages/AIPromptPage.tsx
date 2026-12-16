@@ -2,6 +2,7 @@ import { getDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 import { normalizeKrea2Prompt } from '../utils/krea2Prompt';
+import { applyThemeWardrobeAnchor } from '../utils/imagePromptColor';
 import { canonicalizeH3 } from '../utils/h3Canonical';
 import { normalizeH3Script, normalizeDialogueSpeakers, normalizeH3PromptStructure, isModelRefusal, stripModelRefusal, stripOrphanSpeech } from '../utils/h3ScriptNormalizer';
 import { selfCheckH3Prompt } from '../utils/h3SelfCheck';
@@ -1800,7 +1801,49 @@ interface AIPromptPageProps {
   onNavigate?: (tab: TabType) => void;
 }
 
-export function AIPromptPage({ onError, onSuccess, onOpenSettings, taskManager, apiKey, onNavigate }: AIPromptPageProps) {
+function buildThemeOverview(args: {
+  outlineArc: string;
+  outlineScenes: string[];
+  panels: { scene_description?: string; image_prompt?: string }[];
+}) {
+  const { outlineArc, outlineScenes, panels } = args;
+  const text = [outlineArc, ...outlineScenes, ...panels.map((p) => p.scene_description || '')].join(' ');
+  const names = Array.from(new Set(Array.from(text.matchAll(/@([\p{L}\p{N}_]{1,16})/gu)).map((m) => m[1]))).filter(Boolean);
+  const female = /女人|女性|女主|女助手|女医师|女教练|女演员|女学生|女秘书|女士|少女|妻子|女友|母亲|女儿|姐妹|她/.test(text);
+  const male = /男人|男性|男主|男助手|男医师|男教练|男演员|男学生|男秘书|男士|丈夫|男友|父亲|儿子|兄弟|他/.test(text);
+  const characterCount = names.length || (female ? 1 : 0) + (male ? 1 : 0) || 1;
+  const characterLabel = names.length
+    ? `${characterCount} 个（${names.slice(0, 6).join('、')}${characterCount > 6 ? ' 等' : ''}）`
+    : `${characterCount} 个${female && male ? '（女性、男性）' : female ? '（女性）' : male ? '（男性）' : ''}`;
+  const scenes = outlineScenes.length
+    ? outlineScenes.slice(0, 5).join('；')
+    : Array.from(new Set(panels.map((p) => (p.scene_description || '').split(/[，。；]/)[0]).filter(Boolean))).slice(0, 5).join('；');
+  const outfitSource = [outlineArc, ...outlineScenes].join(' ');
+  const outfitRegex = /(?:身穿|身着|穿着|换上)[^。；\n]{1,80}/g;
+  let outfitHits = Array.from(new Set((outfitSource.match(outfitRegex) || []).map((x) => x.trim()))).slice(0, 4);
+  if (!outfitHits.length) {
+    const firstScene = panels[0]?.scene_description || '';
+    outfitHits = Array.from(new Set((firstScene.match(outfitRegex) || []).map((x) => x.trim()))).slice(0, 2);
+  }
+  const positionTokens = ['后入', '女上', '骑乘', '传教士', '侧入', '站立', '口交', '69', '跪姿', '背后', '仰卧', '趴卧', '坐姿', 'Doggy', 'cowgirl', 'missionary', 'from behind'];
+  const positions = positionTokens.filter((token) => text.includes(token));
+  const dialogues = (text.match(/[“"「][^”"」]{1,80}[”"」]/g) || []).length
+    + (text.match(/台词[:：]/g) || []).length;
+  const conflicts = ['打斗', '战斗', '绑架', '威胁', '冲突', '争吵', '追逐', '复仇', '枪', '刀', '绳索', '囚禁', '强迫', '胁迫', '耳光', '扭打'].filter((token) => text.includes(token));
+  const ending = outlineScenes[outlineScenes.length - 1] || panels[panels.length - 1]?.scene_description || '—';
+  return {
+    characters: characterLabel,
+    story: (outlineArc || panels[0]?.scene_description || '—').slice(0, 220),
+    scenes: scenes || '—',
+    outfits: outfitHits.length ? outfitHits.join('；') : '',
+    positions: positions.length ? `${positions.length} 种（${positions.join('、')}）` : '',
+    dialogues: dialogues ? `${dialogues} 处` : '',
+    ending: ending ? ending.slice(0, 160) : '',
+    conflicts: conflicts.length ? conflicts.join('、') : '',
+  };
+}
+
+export default function AIPromptPage({ onError, onSuccess, onOpenSettings, taskManager, apiKey, onNavigate }: AIPromptPageProps) {
   const [activeMode, setActiveMode] = useState<PromptMode>('expand');
   const [loading, setLoading] = useState(false);
   const [yunwuConfigured] = useState(() => !!getYunwuKey());
@@ -5775,6 +5818,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const activeOutlineScenes = activeThemeTab !== null ? (themeOutlineStates[activeThemeTab]?.outlineScenes || []) : outlineScenes;
   const activePanels = activeThemeTab !== null ? (themeOutlineStates[activeThemeTab]?.panels || []) : panels;
   const activeThemeInfo = activeThemeTab !== null ? selectedThemes.find((t) => t.id === activeThemeTab) : (selectedTheme || (selectedThemes[0] ?? null));
+  const themeOverview = buildThemeOverview({ outlineArc: activeOutlineArc, outlineScenes: activeOutlineScenes, panels: activePanels });
 
   // 主题切换兜底：优先当前 historyId；找不到时按主题标题回退到同主题的历史缓存，
   // 避免切换 tab 后 genStates 键变化导致图片空白。
@@ -5806,8 +5850,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       const sceneHead = (p.scene_description || '').replace(/\s+/g, '').slice(0, 10);
       // 六段式但场景开头与当前分镜不一致 → 说明是上一个主题遗留的 H3 提示词，必须重建
       if (existing && existing.includes('subject_definitions')
+          && existing.includes('Panel ')
           && (!sceneHead || existing.includes(sceneHead))) return;
-      const text = buildPanelH3Prompt(p, { r18: r18Mode, duration: 15, isFinal: idx === activePanels.length - 1, index: idx, total: activePanels.length });
+      const text = buildPanelH3Prompt(p, { r18: r18Mode, duration: 15, isFinal: idx === activePanels.length - 1, index: idx, total: activePanels.length, themeTitle: activeThemeInfo?.title || plot, storyOutline: activeOutlineArc });
       setPanelH3Prompts(prev => ((prev[key]?.includes('subject_definitions')) ? prev : { ...prev, [key]: text }));
       setPanelH3ShotMap(prev => {
         const cur = new Map(prev[hid] || new Map<number, H3PanelShot>());
@@ -6220,6 +6265,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const [selectedPanelImages, setSelectedPanelImages] = useState<Record<string, { index: number; url: string }>>({});
   const [videoGenLoading, setVideoGenLoading] = useState<Record<string, boolean>>({});
   const [panelVideoUrls, setPanelVideoUrls] = useState<Record<string, string>>({});
+  const [panelVideoTaskIds, setPanelVideoTaskIds] = useState<Record<string, string>>({});
+  const [panelSubmittedVideoPrompts, setPanelSubmittedVideoPrompts] = useState<Record<string, string>>({});
   const videoTaskIdsRef = useRef<Record<string, string>>({});
   // Per-panel "智能扩写" spinner state for the video prompt editor.
   const [promptEditLoading, setPromptEditLoading] = useState<Record<number, boolean>>({});
@@ -6901,7 +6948,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       const anchorPrompt = selectedGirlfriend
         ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
         : '';
-      const finalPrompt = withQualityBoost(anchorPrompt ? `${anchorPrompt}\n\n${prompt}` : prompt);
+      const colorSafePrompt = applyThemeWardrobeAnchor(prompt, themeOverview.outfits, activePanels[panelIdx]?.scene_description || '');
+      const finalPrompt = withQualityBoost(anchorPrompt ? `${anchorPrompt}\n\n${colorSafePrompt}` : colorSafePrompt);
       const refUrl = downloadUrl || imagePath;
       const isImg2ImgMode = storyboardModel === 'single' || storyboardModel === 'multi';
       if (isImg2ImgMode && refUrl) {
@@ -6978,7 +7026,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       if (!first?.prompt) {
         throw new Error('扩写返回为空，请重试');
       }
-      const newPrompt = first.prompt.trim();
+      const newPrompt = applyThemeWardrobeAnchor(first.prompt.trim(), themeOverview.outfits, sceneDesc);
       console.log('[重新生成图片提示词] 新提示词长度=', newPrompt.length);
 
       // 写入到 panels 或 themeOutlineStates（取决于模式）
@@ -7371,7 +7419,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       activePanels.forEach((p, i) => {
         const text = buildPanelH3Prompt(
           { image_prompt: p.image_prompt || '', scene_description: sceneDescs[i] || p.scene_description },
-          { r18: r18Mode, duration: panelH3Duration, isFinal: i === activePanels.length - 1, index: i, total: activePanels.length },
+          { r18: r18Mode, duration: panelH3Duration, isFinal: i === activePanels.length - 1, index: i, total: activePanels.length, themeTitle: activeThemeInfo?.title || plot, storyOutline: activeOutlineArc },
         );
         shotMap.set(i + 1, { panelIndex: i + 1, pictureNumber: 1, shotPrompt: text });
         newPrompts[promptKey(i, curHistoryId)] = text;
@@ -7990,8 +8038,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         const anchorPrompt = selectedGirlfriend
           ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
           : '';
+        const colorSafePanelPrompt = applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description || '');
         const finalPrompt = withQualityBoost(sanitizePromptForClip(
-          anchorPrompt ? `${anchorPrompt}\n\n${panel.image_prompt}` : panel.image_prompt,
+          anchorPrompt ? `${anchorPrompt}\n\n${colorSafePanelPrompt}` : colorSafePanelPrompt,
         ));
         const refUrl = downloadUrl || imagePath;
         const isImg2ImgMode = storyboardModel === 'single' || storyboardModel === 'multi';
@@ -8798,6 +8847,21 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                   <span className={`text-xs font-semibold ${r18Mode ? 'text-red-600' : 'text-primary'}`}>剧情大纲</span>
                 </div>
                 <p className="text-sm font-medium text-text-primary mb-2">{outlineArc}</p>
+                <details className={`mb-2 rounded-lg border ${r18Mode ? 'border-red-200 bg-white/70' : 'border-primary/20 bg-white/70'}`}>
+                  <summary className={`cursor-pointer select-none px-3 py-2 text-xs font-semibold ${r18Mode ? 'text-red-600' : 'text-primary'}`}>
+                    主题概览 <span className="font-normal text-text-tertiary">（点击展开，默认折叠）</span>
+                  </summary>
+                  <div className="px-3 pb-3 pt-1 space-y-1.5 text-xs text-text-secondary leading-relaxed">
+                    <div><span className="font-medium text-text-primary">人物数量：</span>{themeOverview.characters}</div>
+                    <div><span className="font-medium text-text-primary">讲什么：</span>{themeOverview.story}</div>
+                    <div><span className="font-medium text-text-primary">场景：</span>{themeOverview.scenes}</div>
+                    {themeOverview.outfits && <div><span className="font-medium text-text-primary">人物衣服：</span>{themeOverview.outfits}</div>}
+                    {themeOverview.positions && <div><span className="font-medium text-text-primary">插入姿势：</span>{themeOverview.positions}</div>}
+                    {themeOverview.dialogues && <div><span className="font-medium text-text-primary">对话：</span>{themeOverview.dialogues}</div>}
+                    {themeOverview.ending && <div><span className="font-medium text-text-primary">收尾姿势：</span>{themeOverview.ending}</div>}
+                    {themeOverview.conflicts && <div><span className="font-medium text-text-primary">戏剧冲突：</span>{themeOverview.conflicts}</div>}
+                  </div>
+                </details>
                 {outlineScenes.length > 0 && (
                   <div className="space-y-1.5">
                     {outlineScenes.map((scene, i) => (
@@ -9099,7 +9163,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
             //   - 用户也可以手动编辑该区域
             //   - 不再自动兜底（之前用 extractVideoPromptFromImagePrompt 自动填充的设计取消）
             const videoPrompt = panelVideoPrompts[pK];
-            const normalizedPanelPrompt = panel.image_prompt.trim().replace(/\s+/g, ' ');
+            const panelImagePrompt = applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description);
+  const normalizedPanelPrompt = panelImagePrompt.trim().replace(/\s+/g, ' ');
             const panelRelatedTasks = taskManager.tasks.filter(
               (t: QueuedTask) => (t.status === 'RUNNING' || t.status === 'QUEUEING' || t.status === 'FINISHED') && t.images.length > 0
             ).filter((t: QueuedTask) => {
@@ -9123,7 +9188,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 onToggle={() => setExpandedPanel(expandedPanel === idx ? null : idx)}
                 onCopyPanel={() => handleCopyPanel(panel, idx)}
                 genState={panelGenState}
-                onGenerateImage={() => handleStoryboardGenerateImage(idx, panel.image_prompt)}
+                onGenerateImage={() => handleStoryboardGenerateImage(idx, applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description))}
                 onFavorited={(url) => handleToggleFavorite(url, panel.image_prompt)}
                 taskManager={taskManager}
                 digitalHumanMode={digitalHumanMode}
@@ -9136,8 +9201,12 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 onPreviewImage={handlePreviewImage}
                 videoGenLoading={videoGenLoading[selKey]}
                 videoUrl={panelVideoUrls[selKey]}
+                videoTaskId={panelVideoTaskIds[selKey]}
+                submittedVideoPrompt={panelSubmittedVideoPrompts[selKey]}
                 onDirectGenerateVideo={(imageUrl, prompt) => handleDirectGenerateVideo(selKey, imageUrl, prompt)}
                 themeTitle={activeThemeInfo?.title || plot}
+                panelThemeBrief={activeOutlineScenes[idx] || activeOutlineArc}
+                themeWardrobe={themeOverview.outfits}
                 onRegenerateVideoPrompt={() => handleRegenerateVideoPrompt(idx)}
                 promptEditLoading={!!promptEditLoading[idx]}
                 onVideoPromptChange={(newPrompt) => setPanelVideoPrompts((prev) => ({ ...prev, [pK]: newPrompt }))}
@@ -9163,11 +9232,88 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           {activePanels.length > 0 && (
             <OneClickProduce
               panels={activePanels}
-              images={activePanels.map((_, i) => findPanelGenState(i, sbHistoryId || 'solo')?.images?.[0])}
+              images={activePanels.map((_, i) => {
+                const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${i}` : `panel-${i}`;
+                const manual = selectedPanelImages[selKey]?.url;
+                if (manual) return manual;
+                return genStates[`${sbHistoryId || 'solo'}_${i}`]?.images?.[0];
+              })}
               h3Prompts={activePanels.map((_, i) => panelH3Prompts[`${sbHistoryId || 'solo'}_${i}`])}
               apiKey={apiKey}
               themeTitle={activeThemeInfo?.title || plot}
               themeKey={activeThemeInfo?.title || sbHistoryId || 'default'}
+              onPanelVideoUrls={(urls) => {
+                const mapped: Record<string, string> = {};
+                Object.entries(urls).forEach(([idx, url]) => {
+                  const panelIdx = Number(idx);
+                  const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${panelIdx}` : `panel-${panelIdx}`;
+                  mapped[selKey] = url;
+                });
+                setPanelVideoUrls((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  Object.entries(mapped).forEach(([key, url]) => {
+                    if (next[key] !== url) { next[key] = url; changed = true; }
+                  });
+                  return changed ? next : prev;
+                });
+                // URL arrival is authoritative proof that this panel finished.
+                // Clear loading immediately even if a separate loading callback
+                // was skipped by a tab switch or component remount.
+                setVideoGenLoading((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  Object.keys(mapped).forEach((key) => {
+                    if (next[key]) { next[key] = false; changed = true; }
+                  });
+                  return changed ? next : prev;
+                });
+              }}
+              onPanelVideoPrompts={(prompts) => {
+                const mapped: Record<string, string> = {};
+                Object.entries(prompts).forEach(([idx, prompt]) => {
+                  const panelIdx = Number(idx);
+                  const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${panelIdx}` : `panel-${panelIdx}`;
+                  mapped[selKey] = prompt;
+                });
+                setPanelSubmittedVideoPrompts((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  Object.entries(mapped).forEach(([key, prompt]) => {
+                    if (next[key] !== prompt) { next[key] = prompt; changed = true; }
+                  });
+                  return changed ? next : prev;
+                });
+              }}
+              onPanelVideoTaskIds={(tasks) => {
+                const mapped: Record<string, string> = {};
+                Object.entries(tasks).forEach(([idx, taskId]) => {
+                  const panelIdx = Number(idx);
+                  const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${panelIdx}` : `panel-${panelIdx}`;
+                  mapped[selKey] = taskId;
+                });
+                setPanelVideoTaskIds((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  Object.entries(mapped).forEach(([key, taskId]) => {
+                    if (next[key] !== taskId) { next[key] = taskId; changed = true; }
+                  });
+                  return changed ? next : prev;
+                });
+              }}
+              onPanelVideoLoading={(indices) => {
+                const loading = new Set(indices);
+                setVideoGenLoading((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  activePanels.forEach((_, panelIdx) => {
+                    const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${panelIdx}` : `panel-${panelIdx}`;
+                    const value = loading.has(panelIdx);
+                    if (next[selKey] !== value) { next[selKey] = value; changed = true; }
+                  });
+                  return changed ? next : prev;
+                });
+              }}
             />
           )}
 
@@ -9489,7 +9635,7 @@ function FavoritesList({ favorites, r18Mode, onRemove, onClear }: {
   );
 }
 
-function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoUrl, onDirectGenerateVideo, themeTitle, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
+function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoUrl, videoTaskId, submittedVideoPrompt, onDirectGenerateVideo, themeTitle, panelThemeBrief, themeWardrobe, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
   panel: { panel_number: number; scene_description: string; image_prompt: string };
   idx: number; isExpanded: boolean; r18Mode: boolean; copiedPanel: number | null;
   onToggle: () => void; onCopyPanel: () => void;
@@ -9507,8 +9653,14 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
   onPreviewImage?: (images: string[], currentIndex: number, prompt?: string) => void;
   videoGenLoading?: boolean;
   videoUrl?: string;
+  videoTaskId?: string;
+  submittedVideoPrompt?: string;
   onDirectGenerateVideo?: (imageUrl: string, prompt: string) => void;
   themeTitle?: string;
+  /** One-line story beat shown under this panel's theme. */
+  panelThemeBrief?: string;
+  /** Theme overview wardrobe, authoritative for every panel image prompt. */
+  themeWardrobe?: string;
   /** Trigger a single-panel video-prompt "智能扩写" via backend grok-4.6 → grok-4.3 */
   onRegenerateVideoPrompt?: () => void;
   /** Spinner state for the smart-expand button */
@@ -9539,7 +9691,8 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
 }) {
   const isGenLoading = genState?.loading;
   const displayImages = genState?.images ?? [];
-  const normalizedPanelPrompt = panel.image_prompt.trim().replace(/\s+/g, ' ');
+  const panelImagePrompt = applyThemeWardrobeAnchor(panel.image_prompt, themeWardrobe, panel.scene_description);
+  const normalizedPanelPrompt = panelImagePrompt.trim().replace(/\s+/g, ' ');
 
   // Match tasks to this panel by storyboardInfo first (index-based), then fall back
   // to prompt match. storyboardInfo match is accurate regardless of whether the
@@ -9567,6 +9720,8 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
   const failedTaskError = panelRelatedTasks.find((t: QueuedTask) => t.status === 'FAILED')?.error || '';
   const showLoadingState = !hasImages && (isGenLoading || isQueued || isGenerating);
 
+  const actualH3Prompt = submittedVideoPrompt || panelH3Prompt;
+  const usingSubmittedPrompt = !!submittedVideoPrompt;
   // H3 视频提示词折叠状态：默认折叠（与电脑端展示逻辑一致）
   const [panelH3Expanded, setPanelH3Expanded] = useState(false);
   // H3 提示词变化时重置折叠状态
@@ -9629,6 +9784,81 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
           {isExpanded ? <ChevronUp size={14} className="text-text-tertiary" /> : <ChevronDown size={14} className="text-text-tertiary" />}
         </div>
       </button>
+
+      {(hasImages || videoUrl) && (
+        <div className={`px-4 pb-3 border-t ${r18Mode ? 'border-red-100' : 'border-border/50'}`}>
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] gap-3 items-start pt-3">
+            <div className="min-w-0">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-text-tertiary">图片分镜预览</span>
+                <span className="text-[10px] text-text-tertiary">{allDisplayImages.length} 张</span>
+              </div>
+              {hasImages ? (
+                <div className="flex flex-wrap gap-2">
+                  {allDisplayImages.filter((img) => img && (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http'))).map((img, i) => (
+                    <div
+                      key={i}
+                      className={`relative h-96 shrink-0 group cursor-pointer rounded-lg overflow-hidden transition-all ${
+                        selectedImageIndex === i ? 'ring-2 ring-purple-500 ring-offset-2' : ''
+                      }`}
+                      onClick={() => {
+                        onSelectImage?.(i, img);
+                        onPreviewImage?.(allDisplayImages, i, panelImagePrompt);
+                      }}
+                    >
+                      <AspectAwareImage src={img} alt="" maxHeight={384} objectFit="cover" />
+                      <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors pointer-events-none" />
+                      <div className="absolute top-1 right-1 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        {onFavorited && (
+                          <button type="button" onClick={(e) => { e.stopPropagation(); e.preventDefault(); onFavorited(img); }} title={isFavorited(img) ? '取消收藏' : '收藏'} className={`w-7 h-7 rounded-full flex items-center justify-center transition-all ${isFavorited(img) ? 'bg-red-500 text-white' : 'bg-black/55 text-white hover:bg-red-500'}`}>
+                            <Heart size={13} className={isFavorited(img) ? 'fill-white' : ''} />
+                          </button>
+                        )}
+                        {onDownload && (
+                          <button type="button" onClick={(e) => { e.stopPropagation(); e.preventDefault(); onDownload(img); }} title="下载图片" className="w-7 h-7 rounded-full bg-black/55 text-white hover:bg-blue-500 flex items-center justify-center transition-all">
+                            <Download size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                        <div className="w-9 h-9 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto flex items-center justify-center"><ZoomIn size={18} className="text-white" /></div>
+                      </div>
+                      {selectedImageIndex === i && (
+                        <div className="absolute top-1 left-1 bg-purple-500 text-white text-[9px] px-1.5 py-0.5 rounded font-medium flex items-center gap-0.5"><Check size={10} /> 已选</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="h-36 rounded-xl border-2 border-dashed border-border flex items-center justify-center text-xs text-text-tertiary">该分镜暂无图片</div>
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-text-tertiary">对应视频预览</span>
+                {videoUrl && <a href={videoUrl} target="_blank" rel="noreferrer" className="text-[10px] text-purple-600 hover:underline">打开原视频</a>}
+              </div>
+              <div className="relative">
+                {videoTaskId && (
+                  <div className="absolute top-2 left-2 z-10 max-w-[85%] truncate rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-mono text-white" title={`任务 ID: ${videoTaskId}`}>
+                    任务 ID: {videoTaskId}
+                  </div>
+                )}
+                {videoGenLoading ? (
+                  <div className="h-36 rounded-xl border-2 border-dashed border-purple-300 bg-purple-50/40 flex items-center justify-center gap-2 text-xs text-purple-600">
+                    <Loader2 size={15} className="animate-spin" /> 视频生成中…
+                  </div>
+                ) : videoUrl ? (
+                  <video src={videoUrl} controls playsInline className="w-full max-h-96 rounded-lg bg-black object-contain" />
+                ) : (
+                  <div className="h-36 rounded-xl border-2 border-dashed border-border flex items-center justify-center text-xs text-text-tertiary">该分镜视频尚未生成</div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {isExpanded && (
         <div className={`px-4 pb-4 border-t ${r18Mode ? 'border-red-100' : 'border-border/50'}`}>
           <div className="pt-3">
@@ -9672,7 +9902,7 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
             </div>
             {onImagePromptChange ? (
               <textarea
-                value={panel.image_prompt || ''}
+                value={panelImagePrompt || ''}
                 onChange={(e) => onImagePromptChange(e.target.value)}
                 rows={4}
                 placeholder={imagePromptRegenLoading ? '正在用 LLM 重新生成分镜图片提示词…' : '分镜图片提示词（点击「重新生成图片提示词」可让 LLM 重新扩写）'}
@@ -9735,86 +9965,6 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                     ? <><Loader2 size={11} className="animate-spin" />图片生成中…</>
                     : <><RefreshCw size={11} />重新生成图片</>}
                 </button>
-              </div>
-            )}
-
-            {/* Generated video preview */}
-            {videoUrl && (
-              <div className="mt-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-text-tertiary font-medium">生成视频</span>
-                  <a href={videoUrl} target="_blank" rel="noreferrer" className="text-[10px] text-purple-600 hover:underline">打开原视频</a>
-                </div>
-                <video src={videoUrl} controls playsInline className="w-full max-h-64 rounded-lg bg-black" />
-              </div>
-            )}
-
-            {/* Generated images preview with selection and preview */}
-            {hasImages && (
-              <div className="mt-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-text-tertiary font-medium">生成结果（点击选中/预览）</span>
-                  <span className="text-[10px] text-text-tertiary">{allDisplayImages.length} 张</span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {allDisplayImages.filter((img) => img && (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http'))).slice(0, 6).map((img, i) => (
-                    <div
-                      key={i}
-                      className={`relative group cursor-pointer rounded-lg overflow-hidden transition-all ${
-                        selectedImageIndex === i ? 'ring-2 ring-purple-500 ring-offset-2' : ''
-                      }`}
-                      onClick={() => {
-                        onSelectImage?.(i, img);
-                        onPreviewImage?.(allDisplayImages, i, panel.image_prompt);
-                      }}
-                    >
-                      <AspectAwareImage
-                        src={img}
-                        alt=""
-                        maxHeight={120}
-                        objectFit="cover"
-                      />
-                      <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors pointer-events-none" />
-                      <div className="absolute top-1 right-1 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                        {onFavorited && (
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); e.preventDefault(); onFavorited(img); }}
-                            title={isFavorited(img) ? '取消收藏' : '收藏'}
-                            className={`w-7 h-7 rounded-full flex items-center justify-center transition-all ${isFavorited(img) ? 'bg-red-500 text-white' : 'bg-black/55 text-white hover:bg-red-500'}`}
-                          >
-                            <Heart size={13} className={isFavorited(img) ? 'fill-white' : ''} />
-                          </button>
-                        )}
-                        {onDownload && (
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); e.preventDefault(); onDownload(img); }}
-                            title="下载图片"
-                            className="w-7 h-7 rounded-full bg-black/55 text-white hover:bg-blue-500 flex items-center justify-center transition-all"
-                          >
-                            <Download size={13} />
-                          </button>
-                        )}
-                      </div>
-                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-                        <div className="w-9 h-9 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto flex items-center justify-center">
-                          <ZoomIn size={18} className="text-white" />
-                        </div>
-                      </div>
-                      {selectedImageIndex === i && (
-                        <div className="absolute top-1 left-1 bg-purple-500 text-white text-[9px] px-1.5 py-0.5 rounded font-medium flex items-center gap-0.5">
-                          <Check size={10} /> 已选
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                  {allDisplayImages.length > 6 && (
-                    <div className="rounded-lg bg-bg-elevated flex items-center justify-center text-xs text-text-tertiary" style={{ width: 80, height: 120 }}>
-                      +{allDisplayImages.length - 6}
-                    </div>
-                  )}
-                </div>
               </div>
             )}
 
@@ -9949,7 +10099,7 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
               )}
               </>)}
               {/* H3 提示词预览（可折叠，折叠态显示摘要 + 复制按钮） */}
-              {panelH3Prompt && (
+              {actualH3Prompt && (
                 <div className="mt-2 rounded-xl border border-indigo-200 bg-indigo-50/20 overflow-hidden">
                   {/* 可折叠 H3 header */}
                   <div
@@ -9961,11 +10111,11 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                   >
                     <span className="text-[10px] text-indigo-600 font-medium flex items-center gap-0.5 min-w-0 flex-1">
                       <Sparkles size={10} />
-                      视频提示词（{panelH3Duration}秒）
+                      {usingSubmittedPrompt ? '实际提交的视频提示词' : `视频提示词（${panelH3Duration}秒）`}
                       {/* 折叠态下显示摘要 */}
                       {!panelH3Expanded && (
                         <span className="ml-2 text-[10px] text-text-tertiary truncate min-w-0 flex-1">
-                          · {panelH3Prompt.replace(/\n/g, ' ').replace(/\s+/g, ' ').slice(0, 60)}{panelH3Prompt.length > 60 ? '...' : ''}
+                          · {actualH3Prompt.replace(/\n/g, ' ').replace(/\s+/g, ' ').slice(0, 60)}{actualH3Prompt.length > 60 ? '...' : ''}
                         </span>
                       )}
                     </span>
@@ -9974,7 +10124,7 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                         <button
                           type="button"
                           onClick={() => onPanelH3PromptChange?.('')}
-                          disabled={!panelH3Prompt}
+                          disabled={!actualH3Prompt}
                           className="text-[10px] text-text-tertiary hover:text-red-500 flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-red-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
                           title="清除提示词"
                         >
@@ -9985,10 +10135,10 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                         type="button"
                         onClick={async () => {
                           try {
-                            await navigator.clipboard.writeText(panelH3Prompt);
+                            await navigator.clipboard.writeText(actualH3Prompt);
                           } catch {
                             const ta = document.createElement('textarea');
-                            ta.value = panelH3Prompt;
+                            ta.value = actualH3Prompt;
                             ta.style.position = 'fixed';
                             ta.style.opacity = '0';
                             document.body.appendChild(ta);
@@ -10031,15 +10181,16 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                       <div className="px-3 pb-3">
                         {onPanelH3PromptChange ? (
                           <textarea
-                            value={panelH3Prompt}
-                            onChange={(e) => onPanelH3PromptChange(e.target.value)}
+                            value={actualH3Prompt}
+                            readOnly={usingSubmittedPrompt}
+                            onChange={(e) => { if (!usingSubmittedPrompt) onPanelH3PromptChange(e.target.value); }}
                             rows={4}
                             placeholder={"H3 Ref2VA 六段式提示词...\n\n提示：\n- 可用 <Picture 1> 引用第一张参考图\n- 可用 <Picture 2> 引用第二张参考图\n- 格式：Subject + Detailed Description + Camera + Lighting + Style + Music"}
                             className="w-full px-2 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[10px] text-indigo-800 font-mono focus:outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-300 resize-y"
                           />
                         ) : (
                           <textarea
-                            value={panelH3Prompt}
+                            value={actualH3Prompt}
                             rows={4}
                             readOnly
                             className="w-full px-2 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[10px] text-indigo-800 font-mono focus:outline-none resize-none"
@@ -10193,3 +10344,5 @@ function AIGeneratedImagePreview({ src, prompt, onFavorited, allImages, index }:
 }
 
 export { expandImagePromptToShots };
+
+export { AIPromptPage };

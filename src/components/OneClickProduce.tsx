@@ -1,12 +1,14 @@
-import { getDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
+import { daotaiWorkflowMeta } from '../utils/daotaiWorkflow';
+import { VideoModelSettings, useVideoModelSettings } from './VideoModelSettings';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Clapperboard, Loader2, Maximize2, Video } from 'lucide-react';
 import { uploadImage } from '../services/runninghub';
 import { submitDaotaiVideo, pollDaotaiTask, concatDaotaiVideos } from '../services/daotai';
+import { buildPanelH3Prompt } from '../services/h3PromptService';
 import { getBackendUrl } from '../services/storage';
 
 type PanelLike = { panel_number: number; scene_description?: string; image_prompt?: string };
-type ItemState = { status: 'idle' | 'running' | 'done' | 'error'; url?: string; error?: string; taskId?: string };
+type ItemState = { status: 'idle' | 'running' | 'done' | 'error'; url?: string; error?: string; taskId?: string; prompt?: string };
 
 interface Props {
   panels: PanelLike[];
@@ -15,9 +17,14 @@ interface Props {
   apiKey: string;
   themeTitle?: string;
   themeKey?: string;
+  /** report successful per-panel video URLs so the linear cards can preview them */
+  onPanelVideoUrls?: (urls: Record<number, string>) => void;
+  onPanelVideoLoading?: (indices: number[]) => void;
+  onPanelVideoPrompts?: (prompts: Record<number, string>) => void;
+  onPanelVideoTaskIds?: (tasks: Record<number, string>) => void;
 }
 
-function saveLinearVideoHistory(url: string, prompt: string, taskId: string, title: string) {
+function saveLinearVideoHistory(url: string, prompt: string, taskId: string, title: string, workflowId?: string) {
   if (!url) return;
   try {
     const key = 'nsfwxo_video_history';
@@ -30,14 +37,12 @@ function saveLinearVideoHistory(url: string, prompt: string, taskId: string, tit
       coins: 0,
       taskId,
       createdAt: Date.now(),
-      workflowId: '2110330160000516098',
+      workflowId: workflowId || '',
       title,
     });
     localStorage.setItem(key, JSON.stringify(records.slice(0, 50)));
   } catch {}
 }
-
-const WORKFLOW_DET16 = '2110330160000516098';
 
 function dataUrlToFile(dataUrl: string, name: string): File {
   const [meta, b64] = dataUrl.split(',');
@@ -51,8 +56,9 @@ function dataUrlToFile(dataUrl: string, name: string): File {
 type ThemeState = { items: Record<number, ItemState>; busy: boolean; finalUrl: string; error: string };
 const EMPTY_THEME: ThemeState = { items: {}, busy: false, finalUrl: '', error: '' };
 
-export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle, themeKey }: Props) {
+export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle, themeKey, onPanelVideoUrls, onPanelVideoLoading, onPanelVideoPrompts, onPanelVideoTaskIds }: Props) {
   const key = themeKey || themeTitle || 'default';
+  const { settings, update: updateSettings } = useVideoModelSettings();
   const [states, setStates] = useState<Record<string, ThemeState>>(() => {
     try {
       const raw = localStorage.getItem('nsfwxo_oneclick_states');
@@ -64,6 +70,32 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
   }, [states]);
   const current = states[key] || EMPTY_THEME;
   const { items, busy, finalUrl, error } = current;
+  useEffect(() => {
+    const urls: Record<number, string> = {};
+    Object.entries(items).forEach(([idx, item]) => {
+      if (item.status === 'done' && item.url) urls[Number(idx)] = item.url;
+    });
+    // Always report the current completed URLs. The parent reconciles by key
+    // and bails out if nothing changed, so tab switches/remounts cannot leave
+    // a card stuck on its previous loading state.
+    onPanelVideoUrls?.(urls);
+  }, [items, onPanelVideoUrls]);
+  useEffect(() => {
+    const loading = Object.entries(items)
+      .filter(([, item]) => item.status === 'running')
+      .map(([idx]) => Number(idx));
+    onPanelVideoLoading?.(loading);
+  }, [items, onPanelVideoLoading]);
+  useEffect(() => {
+    const prompts: Record<number, string> = {};
+    const tasks: Record<number, string> = {};
+    Object.entries(items).forEach(([idx, item]) => {
+      if (item.prompt) prompts[Number(idx)] = item.prompt;
+      if (item.taskId) tasks[Number(idx)] = item.taskId;
+    });
+    onPanelVideoPrompts?.(prompts);
+    onPanelVideoTaskIds?.(tasks);
+  }, [items, onPanelVideoPrompts, onPanelVideoTaskIds]);
   const setItems = (updater: React.SetStateAction<Record<number, ItemState>>) => {
     setStates(prev => {
       const s = prev[key] || EMPTY_THEME;
@@ -76,6 +108,31 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
   const setBusy = (v: boolean) => setStates(prev => ({ ...prev, [key]: { ...(prev[key] || EMPTY_THEME), busy: v } }));
   const setFinalUrl = (v: string) => setStates(prev => ({ ...prev, [key]: { ...(prev[key] || EMPTY_THEME), finalUrl: v } }));
   const setError = (v: string) => setStates(prev => ({ ...prev, [key]: { ...(prev[key] || EMPTY_THEME), error: v } }));
+  const fetchingPromptRef = useRef<Set<number>>(new Set());
+  // Older persisted tasks have taskId/url but no prompt. Recover the exact
+  // submitted prompt from /query (job.cfg.global_prompt) for the card viewer.
+  useEffect(() => {
+    const missing = Object.entries(items).filter(([idx, it]) => {
+      const n = Number(idx);
+      return !!it.taskId && !it.prompt && !fetchingPromptRef.current.has(n);
+    });
+    if (!missing.length) return;
+    let cancelled = false;
+    void (async () => {
+      for (const [idx, it] of missing) {
+        const n = Number(idx);
+        fetchingPromptRef.current.add(n);
+        try {
+          const st = await pollDaotaiTask(apiKey, it.taskId!);
+          if (!cancelled && st.prompt) {
+            setItems(prev => prev[n] ? { ...prev, [n]: { ...prev[n], prompt: st.prompt } } : prev);
+          }
+        } catch {}
+        finally { fetchingPromptRef.current.delete(n); }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [items, apiKey]);
   // 页面刷新后继续轮询已有的 taskId，任务不会因为组件重挂载而丢失
   useEffect(() => {
     const pending = Object.entries(items)
@@ -91,7 +148,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           const url = st.video_url || st.url || st.output?.video_url || '';
           if (st.status === 'SUCCESS' && url) {
             setItems(prev => ({ ...prev, [idx]: { ...prev[idx], status: 'done', url } }));
-            saveLinearVideoHistory(url, h3Prompts[idx] || '', tid, `${themeTitle || '线性分镜'} 分镜${idx + 1}`);
+            saveLinearVideoHistory(url, h3Prompts[idx] || '', tid, `${themeTitle || '线性分镜'} 分镜${idx + 1}`, settings.workflowId);
           } else if (st.status === 'FAILED') {
             setItems(prev => ({ ...prev, [idx]: { ...prev[idx], status: 'error', error: st.message || '视频任务失败' } }));
           }
@@ -101,14 +158,9 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
     void tick();
     const timer = setInterval(tick, 5000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [key, items, apiKey, h3Prompts, themeTitle]);
+  }, [key, items, apiKey, h3Prompts, themeTitle, settings.workflowId]);
 
   const [portraits, setPortraits] = useState<(string | undefined)[]>([]);
-  const [clarity, setClarity] = useState<number>(() => {
-    const v = Number(localStorage.getItem('nsfwxo_video_clarity') || '0.2');
-    return Number.isFinite(v) && v >= 0.2 && v <= 1 ? v : 0.2;
-  });
-
   const abortRef = useRef(false);
   const imagesKey = images.map(u => u || '').join('|');
 
@@ -185,14 +237,31 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           if (firstFrameUrl.startsWith('/')) {
             firstFrameUrl = getBackendUrl().replace(/\/$/, '') + firstFrameUrl;
           }
-          let prompt = (h3Prompts[i] || '').trim()
-            || `[Shot 1] 对应<Picture 1>，${panels[i].scene_description || panels[i].image_prompt || '角色保持首帧构图'}，动作流畅，60fps，无肢体畸形，正确人体解剖，面部特征一致。`;
+          let prompt = (h3Prompts[i] || '').trim();
+          const panelText = `${panels[i]?.scene_description || ''} ${panels[i]?.image_prompt || ''}`;
+          const panelIsSexual = /插入|抽插|内射|后入|女上|骑乘|传教士|口交|深喉|舔阴|penetrat|creampie|thrust|blowjob|deepthroat|cunnilingus/i.test(panelText);
+          const promptIsSexual = /插入|抽插|内射|后入|女上|骑乘|传教士|口交|深喉|舔阴|penetrat|creampie|thrust|blowjob|deepthroat|cunnilingus/i.test(prompt);
+          // A stored per-panel H3 prompt may predate the split storyboard or still
+          // contain the whole-film arc. If it introduces an explicit act that the
+          // panel itself does not contain, rebuild from this panel only.
+          if (!prompt || (promptIsSexual && !panelIsSexual)) {
+            prompt = buildPanelH3Prompt(panels[i], {
+              r18: true,
+              duration: Math.min(30, Math.max(5, Number((panels[i] as any).duration) || 15)),
+              index: i,
+              total: panels.length,
+              themeTitle,
+              storyOutline: '',
+            });
+          }
           // 最后一道保险：H3 提示词禁止 she/he/her/his，一律展开为完整人种描述
           {
             const fMatch = prompt.match(/\b(?:the\s+)?(?:East Asian|Korean|Japanese|Chinese)\s+woman\b/i);
             const mMatch = prompt.match(/\b(?:the\s+)?Black\s+man\b/i);
+            const panelDesc = panels[i]?.scene_description || '';
+            const isBlackMan = /黑人|非洲裔|\bBlack\s+man\b/i.test(prompt + ' ' + panelDesc);
             const fDesc = fMatch ? fMatch[0].replace(/^the\s+/i, 'the ') : 'the East Asian woman';
-            const mDesc = mMatch ? mMatch[0].replace(/^the\s+/i, 'the ') : 'the Black man';
+            const mDesc = mMatch ? mMatch[0].replace(/^the\s+/i, 'the ') : isBlackMan ? 'the Black man' : 'the East Asian man';
             prompt = prompt
               .replace(/\bshe\b/gi, fDesc)
               .replace(/\bher\b/gi, fDesc + "'s")
@@ -208,16 +277,17 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           const res = await withTimeout(submitDaotaiVideo(apiKey, prompt, {
             firstFrameUrl,
             media: [{ type: 'reference_image', url: firstFrameUrl }],
-            workflow_id: getDefaultDaotaiWorkflow(),
-            target_segs: 2,
+            workflow_id: settings.workflowId,
+            target_segs: settings.targetSegs,
             no_llm: true,
             use_bridge: false,
-            duration: 15,
-            resolution: clarity,
-            aspect_ratio: 'match',
-            shots_per_seg: 1,
+            duration: settings.duration,
+            resolution: settings.resolution,
+            aspect_ratio: settings.aspectRatio,
+            shots_per_seg: settings.shotsPerSeg,
+            loop_routes: settings.loopRoutes,
           }), 90000, '视频任务提交');
-          setItems(prev => ({ ...prev, [i]: { status: 'running', taskId: res.taskId } }));
+          setItems(prev => ({ ...prev, [i]: { status: 'running', taskId: res.taskId, prompt } }));
         } catch (e) {
           setItems(prev => ({ ...prev, [i]: { status: 'error', error: e instanceof Error ? e.message : '提交失败' } }));
         }
@@ -241,7 +311,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
             if (st.status === 'SUCCESS') {
               const url = st.video_url || st.url || st.output?.video_url || '';
               setItems(prev => ({ ...prev, [i]: { ...prev[i], status: 'done', url } }));
-              saveLinearVideoHistory(url, h3Prompts[i] || '', it.taskId || '', `${themeTitle || '线性分镜'} 分镜${i + 1}`);
+              saveLinearVideoHistory(url, h3Prompts[i] || '', it.taskId || '', `${themeTitle || '线性分镜'} 分镜${i + 1}`, settings.workflowId);
             } else if (st.status === 'FAILED') {
               setItems(prev => ({ ...prev, [i]: { ...prev[i], status: 'error', error: st.message || '生成失败' } }));
             } else {
@@ -285,7 +355,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
     } finally {
       if (!isSingle) setBusy(false);
     }
-  }, [busy, apiKey, panels, images, h3Prompts, portraits, clarity]);
+  }, [busy, apiKey, panels, images, h3Prompts, portraits, settings]);
 
   useEffect(() => {
     const handler = () => { void start(); };
@@ -320,7 +390,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           const merged = await concatDaotaiVideos(apiKey, urls);
           concatTriedRef.current[key] = true;
           setFinalUrl(merged.video_url);
-          saveLinearVideoHistory(merged.video_url, '线性分镜最终合成', `final-${key}`, `${themeTitle || '线性分镜'} 最终合成`);
+          saveLinearVideoHistory(merged.video_url, '线性分镜最终合成', `final-${key}`, `${themeTitle || '线性分镜'} 最终合成`, settings.workflowId);
           setError('');
           return;
         } catch (e) {
@@ -331,7 +401,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
       setError(last instanceof Error ? last.message : '最终视频合成失败');
       setTimeout(() => setConcatTick((t) => t + 1), 5000);
     })();
-  }, [items, busy, finalUrl, panels, key, apiKey, concatTick]);
+  }, [items, busy, finalUrl, panels, key, apiKey, concatTick, settings.workflowId]);
 
   const doneCount = Object.values(items).filter(i => i.status === 'done').length;
 
@@ -340,25 +410,11 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-2">
           <Clapperboard size={14} className="text-fuchsia-500" />
-          <span className="text-xs font-semibold text-fuchsia-700">一键出片 · 图生视频（det16）</span>
+          <span className="text-xs font-semibold text-fuchsia-700">一键出片 · 图生视频（{daotaiWorkflowMeta(settings.workflowId).short}）</span>
           <span className="text-[10px] text-fuchsia-500/80">{themeTitle || ''} · {doneCount}/{panels.length} 完成</span>
         </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-[10px] text-text-tertiary">清晰度</span>
-          <select
-            value={clarity}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setClarity(v);
-              try { localStorage.setItem('nsfwxo_video_clarity', String(v)); } catch {}
-            }}
-            disabled={busy}
-            className="bg-white border border-fuchsia-200 rounded-lg px-1.5 py-1 text-[11px] text-fuchsia-700"
-          >
-            {[0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1].map((v) => (
-              <option key={v} value={v}>{v.toFixed(1)}</option>
-            ))}
-          </select>
+        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+          <VideoModelSettings value={settings} onChange={updateSettings} disabled={busy} compact />
           {busy && (
             <button type="button" onClick={cancel} className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-red-50 text-red-500 border border-red-200 hover:bg-red-100">
               取消
@@ -391,63 +447,6 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           </div>
         </div>
       )}
-      {(Object.keys(items).length > 0) && (
-        <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px] text-text-tertiary">
-          <span className="font-medium text-text-primary">视频任务</span>
-          <span>进行中 {Object.values(items).filter(it => it.status === 'running').length}</span>
-          <span>已完成 {Object.values(items).filter(it => it.status === 'done').length}</span>
-          <span>失败 {Object.values(items).filter(it => it.status === 'error').length}</span>
-          {Object.entries(items).filter(([, it]) => it.taskId).slice(0, 6).map(([i, it]) => (
-            <span key={i} className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-bg-elevated">
-              #{Number(i) + 1} {it.taskId}
-            </span>
-          ))}
-        </div>
-      )}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-        {panels.map((p, i) => {
-          const it = items[i];
-          return (
-            <div key={i} className="rounded-xl border border-border bg-white overflow-hidden">
-              {it?.status === 'done' && it.url ? (
-                <div className="relative">
-                  <video src={it.url} controls playsInline className="w-full aspect-[3/4] object-cover bg-black" />
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      const v = (e.currentTarget.parentElement?.querySelector('video') as HTMLVideoElement | null);
-                      if (v) { if (v.requestFullscreen) void v.requestFullscreen(); else (v as any).webkitEnterFullscreen?.(); }
-                    }}
-                    className="absolute top-1.5 right-1.5 p-1 rounded-md bg-black/55 text-white hover:bg-black/75"
-                    title="全屏预览"
-                  >
-                    <Maximize2 size={12} />
-                  </button>
-                </div>
-              ) : (
-                <div className="w-full aspect-[3/4] flex flex-col items-center justify-center gap-1 bg-bg-elevated text-[10px] text-text-tertiary">
-                  {it?.status === 'running' ? <Loader2 size={14} className="animate-spin text-fuchsia-500" /> : null}
-                  {it?.status === 'error' ? <AlertCircle size={14} className="text-red-400" /> : null}
-                  {it?.status === 'done' ? <Check size={14} className="text-green-500" /> : null}
-                  <span>分镜 {p.panel_number} · {
-                    it?.status === 'running' ? '生成中'
-                      : it?.status === 'error' ? '失败'
-                      : it?.status === 'done' ? '完成'
-                      : '待提交'
-                  }</span>
-                  {it?.error && <span className="px-2 text-center text-red-400 line-clamp-2">{it.error}</span>}
-                  {it?.taskId && <span className="text-[9px] text-text-tertiary/60 font-mono">{it.taskId}</span>}
-                  {it?.status !== 'done' && it?.status !== 'running' && (
-                    <button type="button" onClick={() => void start([i])} className="mt-1 px-2 py-0.5 rounded bg-fuchsia-500 text-white text-[10px]">
-                      单独生成
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
       {!finalUrl && doneCount >= 2 && doneCount === panels.length && !busy && (
         <button
           type="button"

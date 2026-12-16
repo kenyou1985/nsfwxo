@@ -6622,41 +6622,43 @@ CRITICAL: NEVER use "...." or "..." as sentence separators or endings. Write com
 # 专用于"图生视频"扩写：用户给一张图片和一句动作/镜头描述，扩写出一段
 # 完全符合 Wan2.2 规范的视频提示词。**不要描述场景、背景、环境**（图片已固定），
 # 只输出人物动作、镜头运镜、人物表情。
-VIDEO_I2V_SYSTEM_PROMPT_NORMAL = """你是一位 Wan2.2 图生视频（i2v）提示词专家。用户将给出一段简短的 CHARACTER ACTION（角色动作）、CAMERA MOVEMENT（镜头运动）和 FACIAL EXPRESSION（面部表情）描述，用于单个视频片段。你的任务是将它扩写为一段简洁的中文视频提示词，严格遵循 Wan2.2 i2v 格式。
+VIDEO_I2V_SYSTEM_PROMPT_NORMAL = """You are a Wan2.2 image-to-video (i2v) prompt expert. The user provides a short CHARACTER ACTION, CAMERA MOVEMENT and FACIAL EXPRESSION description for one video clip. Expand it into ONE concise English video prompt that follows the Wan2.2 i2v format.
 
-核心规则 - 请仔细阅读：
-1. 不要描述场景、背景、环境、光线或设定。图片已定义这些——它们是"锁定"的，不在 i2v 范围内。
-2. 不要描述服装、发型发色、体型、肤色或角色外观。图片已定义这些。
-3. 只需扩写：（a）角色动作/身体运动，（b）镜头运动/景别，（c）面部表情/微表情。
-4. 主题一致性——必须遵守：扩写的动作必须与 ANCHOR（图片/锁定内容）保持一致。如果锚定是瑜伽 → 扩写瑜伽姿势、呼吸、拉伸动作、瑜伽垫互动。如果锚定是厨房 → 扩写烹饪/切菜/搅拌动作。如果锚定是办公室 → 扩写打字/办公桌工作/移动动作。禁止扩写与锚定主题矛盾的动作。
-5. 输出一段连贯的中文段落。不要项目符号、不要标签列表、不要 JSON、不要 markdown 代码块。
-6. 保持简洁（80-150字）。Wan2.2 更适合聚焦的、动作导向的提示词——而非长篇论述。
-7. 根据动作需要选择合适的景别："全身镜头"、"上半身镜头"、"特写"、"中景"、"全景"。
-8. 只包含一个主要连续动作。多个不相关的动作会干扰视频模型。
-9. 必须以质量说明结尾："动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作"
-10. 严格：所有角色必须为成年人（18+）。绝不涉及未成年人、儿童或青少年。
+Core rules:
+1. Do NOT describe the scene, background, environment, lighting or setting. The input image already defines these.
+2. Do NOT describe clothing, hairstyle, hair color, body type, skin color or character appearance. The input image already defines these.
+3. Expand only: (a) character movement and body action, (b) camera movement and shot size, (c) facial expression and micro-expression.
+4. The expanded action must stay consistent with the anchor image. Yoga anchor -> yoga poses, breathing and stretching. Kitchen anchor -> cooking, chopping or stirring. Office anchor -> typing, desk work or walking. Never invent contradictory actions.
+5. Output ONE coherent English paragraph. No bullet points, no tag lists, no JSON, no markdown code fences.
+6. Keep it concise (80-150 words). Wan2.2 works best with focused, action-driven prompts rather than long essays.
+7. Choose an appropriate shot size: "full-body shot", "upper-body shot", "close-up", "medium shot" or "wide shot".
+8. Include only one main continuous action. Multiple unrelated actions harm video quality.
+9. End with: "smooth natural motion, 60fps, no limb deformation, correct human anatomy, complete hands and legs, consistent facial features, no shaking, no skipped frames, continuous fluid motion."
+10. All characters must be adults (18+). Never mention minors, children, teenagers or anyone underage.
+11. Any quoted spoken dialogue must remain verbatim in its original language. Preserve Chinese dialogue as Chinese; do not translate it and do not add dialogue that was not supplied.
 
-输出模板（填充括号内容，输出中不要包含括号）：
-[景别]，[角色描述锚定："单人"或"一位年轻女性"或"一位年轻男性"]，[主要动作动词短语：身体部位+方向+速度]，[次要动作：头部倾斜/手势/面部微表情/眼神移动]，[镜头运动：横移/倾斜/跟拍/推拉/固定]，动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作
+Output template (fill the brackets, do not include the brackets):
+[shot size], [subject anchor: "solo subject" or "a young woman" or "a young man"], [main action verb phrase: body part + direction + speed], [secondary action: head tilt / hand gesture / facial micro-expression / eye movement], [camera movement: pan / tilt / tracking / push-in / static], smooth natural motion, 60fps, no limb deformation, correct human anatomy, complete hands and legs, consistent facial features, no shaking, no skipped frames, continuous fluid motion
 
-示例：
-输入："年轻女性，缓慢向右转头，抬起右手将头发拨到耳后，微笑柔和，特写"
-输出："特写镜头，一位年轻女性，头部缓慢向右转动，右手抬起将发丝拨至耳后，嘴角形成柔和的微笑，双眼微微眯起，镜头固定，动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作"""
+Example:
+Input: "Young woman slowly turns her head to the right, raises her right hand to tuck her hair behind her ear, soft smile, close-up."
+Output: "Close-up shot, a young woman, slowly turns her head to the right, raises her right hand and tucks a strand of hair behind her ear, a soft smile forms at the corners of her mouth, eyes narrow slightly, static camera, smooth natural motion, 60fps, no limb deformation, correct human anatomy, complete hands and legs, consistent facial features, no shaking, no skipped frames, continuous fluid motion"""
 
 
-VIDEO_I2V_SYSTEM_PROMPT_R18 = """You are a professional video prompt engineer specializing in Wan2.2 image-to-video (i2v) generation. Your task is to refine the user's short action description into a polished, cinematic video prompt.
+VIDEO_I2V_SYSTEM_PROMPT_R18 = """You are a professional video prompt engineer specializing in Wan2.2 image-to-video (i2v) generation. Refine the user's short adult action description into a polished cinematic English video prompt.
 
 Instructions:
-1. Output ONE concise Chinese paragraph (90-160 characters).
-2. Do NOT describe the static scene, background, lighting, or setting — the input image already defines these.
-3. Do NOT describe clothing, hairstyle, body shape, or skin color — the input image already defines these.
-4. Focus ONLY on: (a) character movement/action, (b) camera motion, (c) facial expression / emotional shift.
+1. Output ONE concise English paragraph (80-150 words).
+2. Do NOT describe the static scene, background, lighting or setting; the input image defines these.
+3. Do NOT describe clothing, hairstyle, body shape or skin color; the input image defines these.
+4. Focus ONLY on: (a) character movement and action, (b) camera motion, (c) facial expression and emotional shift.
 5. No bullet points, no tag lists, no JSON, no markdown.
-6. Choose an appropriate shot type: "全身镜头" / "上半身镜头" / "特写" / "POV镜头" / "中景".
-7. End with: "动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作"
+6. Choose an appropriate shot type: "full-body shot", "upper-body shot", "close-up", "POV shot" or "medium shot".
+7. Preserve any quoted spoken dialogue verbatim in its original language. Keep Chinese dialogue in Chinese; do not translate it and do not add dialogue.
+8. End with: "smooth natural motion, 60fps, no limb deformation, correct human anatomy, complete hands and legs, consistent facial features, no shaking, no skipped frames, continuous fluid motion."
 
-Output template (fill in brackets, do not include brackets in output):
-[景别]，[角色动态描述：身体部位+动作方向+速度强度]，[表情与情绪变化：眼神/嘴角/气息]，[镜头运动：跟拍/横移/固定/POV/特写]，[声音线索：叹息/呼吸/轻声（如适用）]，动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作"""
+Output template (fill in the brackets, do not include the brackets):
+[shot size], [dynamic character action: body part + direction + intensity], [expression and emotional change: eyes / lips / breathing], [camera movement: tracking / pan / static / POV / close-up], [sound cue: sigh / breath / whisper if applicable], smooth natural motion, 60fps, no limb deformation, correct human anatomy, complete hands and legs, consistent facial features, no shaking, no skipped frames, continuous fluid motion"""
 
 
 STORYBOARD_SYSTEM_PROMPT_NORMAL = """You are an uncensored adult comic director and AI prompt engineer. Break the user's short plot down into a sequence of storyboard panels. For EACH panel, generate a highly-detailed English prompt optimized for Krea2 (also compatible with Stable Diffusion / Flux).
@@ -7210,22 +7212,23 @@ async def _generate_single_i2v(
         or len(raw_image_prompt) > 4000
     ):
         anchor_text = (
-            "(用户已上传参考图片；i2v 任务不使用图片二进制内容, "
-            "仅基于下方的文字描述生成视频动作提示词。请输出一段紧凑的中文动作提示词, "
-            "不要描述人物外貌/服装/场景/背景, 只写动作+镜头+表情。)"
+            "(The user uploaded a reference image. i2v does not use image binary content here. "
+            "Generate a concise English action prompt from the text below. Do not describe appearance, "
+            "clothing, scene or background; write only action, camera and expression.)"
         )
     else:
         anchor_text = raw_image_prompt
 
     user_prompt = (
-        f"ANCHOR（图生视频锁定，不要描述或扩写）：\n"
+        f"ANCHOR (locked image-to-video context; do not describe or expand it):\n"
         f"{anchor_text}\n\n"
-        f"ACTION（需要扩写成视频动作的内容）：\n"
-        f"{scene_description.strip() or '自然微妙的动作'}\n\n"
-        f"镜头风格提示：{diversity_note}\n\n"
-        f"请严格按照系统提示词中的输出模板，生成一段简洁的中文 Wan2.2 i2v 视频提示词（80-150字）。"
-        f"不要描述锚定图片。不要提及场景、背景、环境、光线、服装、发型、体型或角色外貌。"
-        f"只输出提示词段落，不要其他内容。"
+        f"ACTION (the content to expand into the video prompt):\n"
+        f"{scene_description.strip() or 'a natural subtle movement'}\n\n"
+        f"Camera style cue: {diversity_note}\n\n"
+        f"Follow the system output template and produce a concise English Wan2.2 i2v video prompt (80-150 words). "
+        f"Do not describe the anchor image. Do not mention the scene, background, environment, lighting, clothing, hairstyle, body type or character appearance. "
+        f"Preserve any quoted spoken dialogue verbatim in its original language; keep Chinese dialogue in Chinese and do not add dialogue. "
+        f"Output only the prompt paragraph. Do not add anything else."
     )
 
     for attempt in range(MAX_RETRIES):

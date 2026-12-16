@@ -1,0 +1,141 @@
+import React, { useCallback, useState } from 'react';
+import { DAOTAI_WORKFLOWS, daotaiWorkflowMeta, getDefaultDaotaiWorkflow, type DaotaiWorkflowId } from '../utils/daotaiWorkflow';
+
+export interface VideoModelSettingsValue {
+  workflowId: DaotaiWorkflowId;
+  duration: number;
+  resolution: number;
+  targetSegs: number;
+  shotsPerSeg: number;
+  loopRoutes: number;
+  aspectRatio: '9:16' | '16:9';
+}
+
+const STORAGE_KEY = 'nsfwxo:ai_video_settings';
+const RESOLUTIONS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
+
+export function defaultSettingsForWorkflow(workflowId: DaotaiWorkflowId): VideoModelSettingsValue {
+  if (workflowId === '2117221178451431425') {
+    return { workflowId, duration: 30, resolution: 0.2, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
+  }
+  if (workflowId === '2127021738236506113') {
+    // Pika 单次直出 15s；默认一段，禁止默认拼成 30s。
+    return { workflowId, duration: 15, resolution: 0.2, targetSegs: 1, shotsPerSeg: 1, loopRoutes: 2, aspectRatio: '9:16' };
+  }
+  return { workflowId, duration: 15, resolution: 0.2, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
+}
+
+function readSettings(): VideoModelSettingsValue {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && DAOTAI_WORKFLOWS.some(w => w.id === parsed.workflowId)) {
+        const base = defaultSettingsForWorkflow(parsed.workflowId);
+        return {
+          ...base,
+          duration: Number(parsed.duration) || base.duration,
+          resolution: Number(parsed.resolution) || base.resolution,
+          targetSegs: Math.max(1, Math.min(16, Number(parsed.targetSegs) || base.targetSegs)),
+          shotsPerSeg: Math.max(1, Math.min(4, Number(parsed.shotsPerSeg) || base.shotsPerSeg)),
+          loopRoutes: Math.max(1, Math.min(16, Number(parsed.loopRoutes) || base.loopRoutes)),
+          aspectRatio: parsed.aspectRatio === '16:9' ? '16:9' : '9:16',
+        };
+      }
+    }
+  } catch {}
+  return defaultSettingsForWorkflow(getDefaultDaotaiWorkflow());
+}
+
+export function useVideoModelSettings() {
+  const [settings, setSettingsState] = useState<VideoModelSettingsValue>(readSettings);
+  const update = useCallback((patch: Partial<VideoModelSettingsValue>) => {
+    setSettingsState(prev => {
+      let next: VideoModelSettingsValue = { ...prev, ...patch };
+      if (patch.workflowId && patch.workflowId !== prev.workflowId) {
+        next = defaultSettingsForWorkflow(patch.workflowId);
+      }
+      next = {
+        ...next,
+        duration: next.duration,
+        resolution: Math.max(0.2, Math.min(1, Number(next.resolution) || 0.2)),
+        targetSegs: Math.max(1, Math.min(16, Math.round(Number(next.targetSegs) || 1))),
+        shotsPerSeg: Math.max(1, Math.min(4, Math.round(Number(next.shotsPerSeg) || 1))),
+        loopRoutes: Math.max(1, Math.min(16, Math.round(Number(next.loopRoutes) || 1))),
+        aspectRatio: next.aspectRatio === '16:9' ? '16:9' : '9:16',
+      };
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, []);
+  return { settings, update };
+}
+
+export function VideoModelSettings({
+  value,
+  onChange,
+  disabled = false,
+  compact = false,
+}: {
+  value: VideoModelSettingsValue;
+  onChange: (patch: Partial<VideoModelSettingsValue>) => void;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  const meta = daotaiWorkflowMeta(value.workflowId);
+  const showDuration = meta.segDurations.length > 1;
+  const showTarget = meta.showTargetSegs;
+  const showShots = meta.showShotsPerSeg;
+  return (
+    <div className={compact ? 'flex flex-wrap items-center gap-1.5' : 'rounded-xl bg-bg-surface border border-border p-3 space-y-2'}>
+      <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+        <span>生视频模型</span>
+        <select
+          value={value.workflowId}
+          disabled={disabled}
+          onChange={(e) => onChange({ workflowId: e.target.value as DaotaiWorkflowId })}
+          className="bg-white border border-border rounded px-1.5 py-1 text-[10px] text-text-primary max-w-[190px]"
+        >
+          {DAOTAI_WORKFLOWS.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}
+        </select>
+      </label>
+      {showDuration && (
+        <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+          <span>每段时长</span>
+          <select value={value.duration} disabled={disabled} onChange={(e) => onChange({ duration: Number(e.target.value) })} className="bg-white border border-border rounded px-1.5 py-1 text-[10px]">
+            {meta.segDurations.map(d => <option key={d} value={d}>{d}s</option>)}
+          </select>
+        </label>
+      )}
+      <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+        <span>画幅</span>
+        <select value={value.aspectRatio} disabled={disabled} onChange={(e) => onChange({ aspectRatio: e.target.value as '9:16' | '16:9' })} className="bg-white border border-border rounded px-1.5 py-1 text-[10px]">
+          <option value="9:16">9:16 竖屏</option>
+          <option value="16:9">16:9 横屏</option>
+        </select>
+      </label>
+      <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+        <span>清晰度</span>
+        <select value={value.resolution} disabled={disabled} onChange={(e) => onChange({ resolution: Number(e.target.value) })} className="bg-white border border-border rounded px-1.5 py-1 text-[10px]">
+          {RESOLUTIONS.map(v => <option key={v} value={v}>{v.toFixed(1)}</option>)}
+        </select>
+      </label>
+      {showTarget && (
+        <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+          <span>目标段数</span>
+          <input type="number" min={1} max={16} value={value.targetSegs} disabled={disabled} onChange={(e) => onChange({ targetSegs: Number(e.target.value) })} className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px]" />
+        </label>
+      )}
+      {showShots && (
+        <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+          <span>每段分镜数</span>
+          <input type="number" min={1} max={4} value={value.shotsPerSeg} disabled={disabled} onChange={(e) => onChange({ shotsPerSeg: Number(e.target.value) })} className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px]" />
+        </label>
+      )}
+      <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
+        <span>并发</span>
+        <input type="number" min={1} max={16} value={value.loopRoutes} disabled={disabled} onChange={(e) => onChange({ loopRoutes: Number(e.target.value) })} className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px]" />
+      </label>
+    </div>
+  );
+}

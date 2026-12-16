@@ -618,11 +618,19 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
 
     const poll = async () => {
       try {
-        const resp = await fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/query`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ taskId: task.taskId }),
-        });
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 20000);
+        let resp: Response;
+        try {
+          resp = await fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/query`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId: task.taskId }),
+            signal: ctl.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
         const data = await resp.json();
         if (data.status === 'SUCCESS') {
           const videoUrl = data.video_url || data.url || '';

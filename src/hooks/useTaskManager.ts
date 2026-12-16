@@ -436,6 +436,10 @@ export function useTaskManager({
             // 都能直接复用现有渲染。
             const images = data.images || data.thumbs || data.output?.images || [];
             const isVideo = task.workflowType === 'daotai-video';
+            const videoUrl = data.video_url || data.final_url || data.url || data.output?.video_url || data.output?.final_url || '';
+            const finishedImages = isVideo
+              ? (videoUrl ? [videoUrl] : images)
+              : images;
             unpersistTask(task.id);
             inFlightRef.current.delete(task.id);
             drainPendingQueueRef.current();
@@ -445,7 +449,7 @@ export function useTaskManager({
                   ? {
                       ...t,
                       status: 'FINISHED',
-                      images: isVideo ? t.images : images, // 视频任务保持原 images 字段（只有 video_url 才有意义）
+                      images: finishedImages,
                       error: null,
                     }
                   : t
@@ -460,7 +464,7 @@ export function useTaskManager({
             const updatedTask: QueuedTask = {
               ...task,
               status: 'FINISHED',
-              images: isVideo ? task.images : images,
+              images: finishedImages,
             };
             onTaskCompleteRef.current?.(updatedTask, task.elapsedSeconds);
             return;
@@ -1196,10 +1200,11 @@ export function useTaskManager({
           if (mappedStatus === 'FINISHED') {
             // 导演台任务：直接写入 images，跳过 extractFinishedTaskImages
             if (task.workflowType === 'daotai-img' || task.workflowType === 'daotai-video') {
-              const data = statusResults.find(r => r.entry.id === task.id) as { daotaiData?: { images?: string[]; thumbs?: string[]; output?: { images?: string[] } } } | undefined;
+              const data = statusResults.find(r => r.entry.id === task.id) as { daotaiData?: { images?: string[]; thumbs?: string[]; video_url?: string; final_url?: string; url?: string; output?: { images?: string[]; video_url?: string; final_url?: string } } } | undefined;
               const images = data?.daotaiData?.images || data?.daotaiData?.thumbs || data?.daotaiData?.output?.images || [];
+              const videoUrl = data?.daotaiData?.video_url || data?.daotaiData?.final_url || data?.daotaiData?.url || data?.daotaiData?.output?.video_url || data?.daotaiData?.output?.final_url || '';
               task.status = 'FINISHED';
-              task.images = images;
+              task.images = task.workflowType === 'daotai-video' && videoUrl ? [videoUrl] : images;
               unpersistTask(task.id);
               restoredTasks.push(task);
               continue;

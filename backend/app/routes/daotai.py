@@ -172,41 +172,7 @@ async def submit_video(request: Request):
     prompt = _re.sub(r'大叔|中年男子|中年男人|老年男子|老年男人|老汉|老头|叔叔', '成年男子', prompt)
     prompt = _re.sub(r'\bthe the adult man\b', 'the adult man', prompt, flags=_re.I)
 
-    # ===== 火宝桥接：复用 8765 导演台（已验证可出片），绕开本地 det16 假成功 =====
-    if body.get('use_bridge'):
-        _media = []
-        if body.get('firstFrameUrl'):
-            _media.append({'type': 'first_frame', 'url': body.get('firstFrameUrl')})
-        for m in (body.get('media') or []):
-            if isinstance(m, dict) and m.get('url'):
-                _media.append({'type': m.get('type') or 'reference_image', 'url': m['url']})
-        _p = {
-            'prompt': prompt,
-            'media': _media,
-            'workflow_id': str(body.get('workflow_id') or '2110330160000516098'),
-            'target_segs': int(body.get('target_segs') or 2),
-            'duration': int(body.get('duration') or (30 if str(body.get('workflow_id')) == '2117221178451431425' else 15)),
-            'resolution': float(body.get('resolution') or 0.3),
-            'shots_per_segment': int(body.get('shots_per_seg') or 1),
-            'loop_routes': max(1, int(body.get('loop_routes') or 1)),
-            'generate_audio': True,
-        }
-        try:
-            _req = urllib.request.Request(
-                'http://127.0.0.1:8765/openapi/v2/minimaxh3',
-                data=json.dumps(_p).encode(),
-                headers={'Content-Type': 'application/json',
-                         'Authorization': 'Bearer ' + key})
-            _raw = await asyncio.to_thread(lambda: urllib.request.urlopen(_req, timeout=60).read().decode())
-            _resp = json.loads(_raw)
-            _tid = str(_resp.get('taskId') or _resp.get('task_id') or '')
-            if not _tid:
-                return JSONResponse(status_code=502, content={'error': '8765 未返回 taskId', 'raw': _resp})
-            rh.RH_OPENAPI[_tid] = {'kind': 'video_bridge', 'api_key': key, 'task_id': _tid}
-            return {'taskId': _tid, 'task_id': _tid, 'bridge': True}
-        except Exception as _e:
-            return JSONResponse(status_code=502, content={'error': '8765 桥接提交失败: ' + str(_e)})
-
+    # 5173 独立运行：视频任务始终提交到本进程内的 daotai_runtime，不再转发 8765/8766 火宝桥。
     _wfid = str(body.get('workflow_id') or rh.RH_VIDEO_WFID)
     if not body.get('workflow_id') and rh.MODEL_LOCK.get('video'):
         _wfid = rh.MODEL_LOCK['video']
@@ -231,7 +197,8 @@ async def submit_video(request: Request):
     prompt = _normalize_shot_marks(prompt)
     # det16 工作流：500 需要完整全局提示词（画布按 503 目标段数确定性切分，forLoop 合并），
     # shots_per_seg 对 det16 无意义，裁剪会丢剧情 → 仅非 det16 走裁剪
-    if rh.VIDEO_WFS.get(_wfid, {}).get('mode') not in ('det16', 'h3_chain', 'chain', 'chain_light'):
+    _wfmeta = rh.VIDEO_WFS.get(_wfid, {}) or {}
+    if _wfmeta.get('mode') not in ('det16', 'h3_chain', 'chain', 'chain_light') and not _wfmeta.get('pika_chain'):
         prompt = _clip_shots(prompt, shots_per_seg)
 
     # 参数锁定：开启时跟随导演台参数
@@ -292,6 +259,12 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str):
 
     文件小于 1MB 视为下载中/截断，跳过。"""
     try:
+        _prompt = ''
+        try:
+            with open(os.path.join(run_dir, 'prompt.txt'), 'r', encoding='utf-8') as _pf:
+                _prompt = _pf.read()
+        except Exception:
+            pass
         cands = []
         for _fn in os.listdir(run_dir):
             if not _fn.endswith('.mp4'):
@@ -321,7 +294,7 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str):
         _dir = os.path.basename(run_dir)
         u = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_fn)}')
         return {'status': 'SUCCESS', 'video_url': u, 'output': {'video_url': u}, 'url': u,
-                'restored': True,
+                'prompt': _prompt, 'restored': True,
                 'message': '容器重启后从 run_dir 恢复（>1MB 视为有效产物）'}
     except Exception as e:
         return {'status': 'FAILED', 'message': '扫描 run_dir 失败: %s' % e}
@@ -352,31 +325,7 @@ async def query_task(request: Request):
             return {'status': 'FAILED', 'message': '图片任务失败: ' + str(tid)}
         return {'status': 'PROCESSING', 'taskId': tid}
     if ent.get('kind') == 'video_bridge':
-        try:
-            _req = urllib.request.Request(
-                'http://127.0.0.1:8765/openapi/v2/query',
-                data=json.dumps({'taskId': tid}).encode(),
-                headers={'Content-Type': 'application/json',
-                         'Authorization': 'Bearer ' + (ent.get('api_key') or '')})
-            _raw = await asyncio.to_thread(lambda: urllib.request.urlopen(_req, timeout=30).read().decode())
-            _data = json.loads(_raw)
-        except Exception as _e:
-            return {'status': 'PROCESSING', 'taskId': tid, 'message': '8765 query: ' + str(_e)}
-        _st = str(_data.get('status') or '').upper()
-        if _st in ('SUCCESS', 'COMPLETED', 'FINISHED'):
-            _u = (_data.get('video_url') or _data.get('url')
-                  or (_data.get('output') or {}).get('video_url') or '')
-            if isinstance(_u, str) and _u.startswith('/'):
-                _u = 'http://127.0.0.1:8765' + _u
-            if isinstance(_u, str) and _u:
-                _u = urllib.parse.quote(_u, safe=':/?&=#%')
-            if _u:
-                return {'status': 'SUCCESS', 'video_url': _u, 'output': {'video_url': _u}, 'url': _u}
-            return {'status': 'FAILED', 'message': '8765 返回成功但没有 video_url'}
-        if _st in ('FAILED', 'ERROR', 'STOPPED'):
-            return {'status': 'FAILED', 'message': _data.get('message') or _data.get('error') or '8765 任务失败'}
-        return {'status': 'PROCESSING', 'taskId': tid}
-
+        return {'status': 'FAILED', 'message': '旧版桥接任务已停用，请在 5173 内重新提交视频任务'}
     job = rh.JOBS.get(ent['job_id'])
     if not job:
         # ===== 容器重启兜底：内存 JOBS 没了，但 run_dir 还在 → 扫描目录找视频 =====
@@ -415,6 +364,7 @@ async def query_task(request: Request):
         _videos = list(dict.fromkeys(_videos))
         return {'status': 'SUCCESS', 'video_url': u, 'final_url': u,
                 'videos': _videos, 'segments': _segments,
+                'prompt': (job.cfg or {}).get('global_prompt') or '',
                 'output': {'video_url': u, 'final_url': u, 'videos': _videos, 'segments': _segments},
                 'url': u}
     if stt == 'finished' and not snap.get('final_url'):

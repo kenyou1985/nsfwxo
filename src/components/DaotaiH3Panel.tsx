@@ -91,6 +91,11 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       setDuration(30);
       setTargetSegs('2');
       setLoopRoutes(1);
+    } else if (activeWorkflowId === '2127021738236506113') {
+      // Pika 单次最多 15s：默认 30s 按两段 15s 提交；用户可在目标段数改更多段
+      setDuration(15);
+      setTargetSegs('2');
+      setLoopRoutes(2);
     } else {
       setDuration(15);
       setTargetSegs('4');
@@ -712,7 +717,14 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
               min={1}
               max={16}
               value={targetSegs}
-              onChange={(e) => setTargetSegs(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setTargetSegs(v);
+                // Pika：默认并发路数跟随目标段数（2 分钟 → 8 段 / 8 并发）
+                if (activeWorkflowId === '2127021738236506113') {
+                  setLoopRoutes(Math.max(1, Math.min(16, Number(v) || 1)));
+                }
+              }}
               placeholder="默认 16 段"
               className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary placeholder-slate-600 focus:outline-none focus:border-primary/50"
             />
@@ -747,7 +759,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
           {submitting ? (
             <><Loader2 size={15} className="animate-spin" /> 提交中...</>
           ) : (
-            <><Clapperboard size={15} /> 生成视频（{wfMeta.short === 'Chain30s' ? 'Chain 多段拼接' : '导演台 det16'}）</>
+            <><Clapperboard size={15} /> 生成视频（{wfMeta.short === 'Chain30s' ? 'Chain 多段拼接' : wfMeta.short === 'Pika' ? 'Pika 多段 6 参考' : '导演台 det16'}）</>
           )}
         </button>
       </div>

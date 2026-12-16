@@ -32,6 +32,7 @@ export interface DaotaiPollResponse {
   thumbs?: string[];
   video_url?: string;
   final_url?: string;
+  prompt?: string;
   url?: string;
   videos?: string[];
   segments?: Array<{ index: number | string; url: string; file?: string; status?: string }>;
@@ -97,17 +98,26 @@ export async function pollDaotaiTask(
   apiKey: string,
   taskId: string,
 ): Promise<DaotaiPollResponse> {
-  const resp = await fetch(api('/api/daotai/query'), {
-    method: 'POST',
-    headers: authHeaders(apiKey),
-    body: JSON.stringify({ taskId }),
-  });
-  // 后端在任务失败 / 未知时仍返回 200 + JSON；只有连接错误才 throw
-  const data: DaotaiPollResponse = await resp.json().catch(() => ({
-    status: 'FAILED' as DaotaiStatus,
-    message: 'invalid JSON from /api/daotai/query',
-  }));
-  return data;
+  // 后端重启/进程退出时，旧的 keep-alive 连接可能永远不返回，
+  // 导致页面循环卡在“生成中”。给它一个明确的超时，让上层按网络失败处理并重试。
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const resp = await fetch(api('/api/daotai/query'), {
+      method: 'POST',
+      headers: authHeaders(apiKey),
+      body: JSON.stringify({ taskId }),
+      signal: ctl.signal,
+    });
+    // 后端在任务失败 / 未知时仍返回 200 + JSON；只有连接错误才 throw
+    const data: DaotaiPollResponse = await resp.json().catch(() => ({
+      status: 'FAILED' as DaotaiStatus,
+      message: 'invalid JSON from /api/daotai/query',
+    }));
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function submitDaotaiVideo(

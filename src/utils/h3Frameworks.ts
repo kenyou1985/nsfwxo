@@ -143,20 +143,8 @@ export function enforceH3Speakers(text: string): string {
 export function applyFramework(text: string, framework: H3Framework): string {
   if (!text) return text;
   let out = text;
-
-  // 框架层修正 speaker_mapping，不信任剧本里可能错误的映射。
-  if (framework === 'solo') {
-    out = out.replace(/\(S2\):\s*<d>[\s\S]*?<\/d>/g, '');
-    out = out.replace(/speaker_mapping\s*:\s*\{[\s\S]*?\}/i,
-      'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft"}');
-  } else if (framework === 'lesbian') {
-    out = out.replace(/\(S2\):\s*<d>[\s\S]*?<\/d>/g, (m) => m.replace(/^\(S2\)/i, '(S1)'));
-    out = out.replace(/speaker_mapping\s*:\s*\{[\s\S]*?\}/i,
-      'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Female_Soft"}');
-  } else {
-    out = out.replace(/speaker_mapping\s*:\s*\{[\s\S]*?\}/i,
-      'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}');
-  }
+  if (framework === 'solo') out = out.replace(/\(S2\):\s*<d>[\s\S]*?<\/d>/g, '');
+  if (framework === 'lesbian') out = out.replace(/\(S2\):\s*<d>[\s\S]*?<\/d>/g, (m) => m.replace(/^\(S2\)/i, '(S1)'));
 
   // 按镜头块处理台词，避免跨镜误删。
   const blocks = out.split(/(?=\[Shot\s+\d+\])/);
@@ -187,6 +175,20 @@ export function applyFramework(text: string, framework: H3Framework): string {
       }
       return next;
     }).join('');
+  }
+
+  // speaker_mapping 只在真正有台词时保留，避免无台词 H3 仍发声。
+  const hasDialogue = /<d>[\s\S]*?<\/d>/i.test(out);
+  if (hasDialogue) {
+    const mapping = framework === 'solo'
+      ? 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft"}'
+      : framework === 'lesbian'
+      ? 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Female_Soft"}'
+      : 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}';
+    if (/speaker_mapping\s*:/i.test(out)) out = out.replace(/speaker_mapping\s*:\s*\{[\s\S]*?\}/i, mapping);
+    else out += `\n\n${mapping}`;
+  } else {
+    out = out.replace(/^\s*speaker_mapping\s*:.*$/gim, '').trim();
   }
 
   return out.replace(/\n{3,}/g, '\n\n');

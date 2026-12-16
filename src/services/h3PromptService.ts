@@ -1,3 +1,6 @@
+import { buildPanelBeats, formatTime } from './themeVideoPrompt';
+import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
+
 /**
  * MiniMax-H3 提示词引擎（中文版）
  *
@@ -31,48 +34,12 @@
  * 6. 收尾 (Conclusion) - 激情收尾、颜射后表情、情感余韵
  */
 const R18_SIX_SEGMENT_TEMPLATES = [
-  // Segment 1: 出场 - 角色入场、衣物开始褪去
-  {
-    segment: 'entrance',
-    description: '镜头开场，角色以自信诱惑的姿态走入画面，身着精致蕾丝内衣或部分裸露。她以慵懒的步态移动，与镜头进行强烈的眼神接触，嘴唇亮泽微张。角色开始缓慢脱去剩余衣物，露出裸露肌肤，丰满坚挺的乳房，粉嫩乳头，光滑大腿，私密部位因性兴奋而湿润发亮。撩人的自信微笑转变为诱惑的神情。',
-    framing: '全景建立镜头，展示衣物被褪去时的全身姿态',
-    audio: '柔和的氛围音乐，衣服窸窣声，呼吸声渐起',
-  },
-  // Segment 2: 前戏 - 调情、口交开始、自慰
-  {
-    segment: 'foreplay',
-    description: '角色开始亲密的前戏，自慰挑逗。手指沿着大腿内侧游走，接近私密部位，用缓慢的圆周动作按压阴蒂。一只手揉捏丰满的乳房，用拇指和食指拧弄坚挺的乳头。双眼紧闭沉浸在强烈的快感中，嘴巴张开发出轻柔的呻吟声，性玩具被引入。角色对自己进行口交动作或摆出与伴侣互动的姿势。',
-    framing: '中景镜头捕捉亲密自慰和前戏细节',
-    audio: '湿润的性兴奋声音，渐强的急促呼吸，隐约可闻的亲密接触声',
-  },
-  // Segment 3: 剧情发展 - 深入口交、颜射准备
-  {
-    segment: 'plot',
-    description: '场景发展，角色处于亲密姿势，进行激情口交。头部有节奏地上下移动，嘴唇环绕阴茎拉伸，深喉动作使喉部明显鼓起。每次上抽时舌头绕着龟头打转。角色以顺从的眼神向上看，眼角泛起泪光。场景过渡到颜射准备——嘴巴大开，舌头伸出，摆好接收精液的姿势。',
-    framing: '特写镜头追踪激烈的口交动作和颜射准备',
-    audio: '湿润的吸吮声，混合呻吟的作呕时刻，激情感叹声',
-  },
-  // Segment 4: 激情开始 - 多种姿势性爱开始
-  {
-    segment: 'passion_begins',
-    description: '动作升级为多种性交姿势。角色从站立口交过渡到后背式，背部深弓，臀部高举，镜头从后方捕捉插入。然后转为传教士式，双腿大开环抱伴侣，乳房随着每次抽插弹跳。继而是女上位，角色以向上臀部滚动配合向下冲击的节奏骑乘，大腿用力控制节奏和深度。每个姿势都展示全身动作和镜头角度变化。',
-    framing: '动态特写镜头追踪姿势变换和激情性爱',
-    audio: '达到峰值的响亮呻吟，有节奏的肉体拍打声，湿润的插入声，激情叫喊',
-  },
-  // Segment 5: 高潮性爱 - 5种射精方式之一作为唯一射精（只能有1次射精）
-  {
-    segment: 'peak_sex',
-    description: '场景高潮展现强烈的高潮瞬间。角色阴道剧烈痉挛达到高潮，全身颤抖尖叫，眼神上翻背部拱起，阴道紧紧裹住阴茎。男性低吼着加速抽插，角色在极限高潮中急促喘息，皮肤潮红。高潮余韵中持续抽插，身体痉挛。男性选择以下任意1种方式完成射精（全程唯一1次射精）：口爆（精液射入女性口腔/面部，她张嘴接受并舔食吞下）；体内射精（男性在阴道最深处射出浓稠精液形成体内射精creampie）；射胸部（精液射在女性乳房/胸部/腹部上，男性低吼）；后入特写臀部（背部深弓臀部高举时精液从交合处溢出，镜头从后方捕捉插入与臀部闪烁）；射臀部（精液射在女性臀部/腰窝/臀瓣上）。严禁出现2次或多次射精。',
-    framing: '亲密极限特写捕捉高潮痉挛、唯一射精动作和高峰高潮表情',
-    audio: '达到最大音量的强烈呻吟，激情感叹声，湿润的声音，最终释放声',
-  },
-  // Segment 6: 收尾 - 激情收尾、情感余韵（承接唯一的射精结果，不含新射精动作）
-  {
-    segment: 'conclusion',
-    description: '场景收尾，角色衣衫不整半裸或全裸，身体残留射精痕迹，精液从嘴角、下巴、乳房、私密部位或臀部等处可见。她坐或躺在原位微微喘息，眼神餍足回眸看向镜头。动作流畅，60fps，无肢体畸形，正确人体解剖，五指完整，双腿完整，面部特征一致，无抖动，无跳帧，流畅连续动作。',
-    framing: '中景镜头捕捉事后状态和完全满足感',
-    audio: '满足的深呼吸，渐弱的轻柔呻吟，氛围音恢复',
-  },
+  { segment: 'entrance', description: 'A wide opening shot: the character enters with confident, alluring posture, wearing a refined outfit or partial lingerie, meets the camera with strong eye contact, and slowly removes the remaining outer layer as the camera holds steady.', framing: 'Wide establishing shot showing the full-body entrance and wardrobe.', audio: 'Soft ambient music, fabric rustle, and rising breath.' },
+  { segment: 'foreplay', description: 'A medium shot: the character begins intimate foreplay with slow, deliberate hand movement, deepening breath and a focused expression; the camera stays close enough to catch each reaction.', framing: 'Medium shot capturing foreplay, hand placement, and facial reaction.', audio: 'Intimate skin-contact foley, deepening breath, and soft vocal response.' },
+  { segment: 'plot', description: 'A close shot develops the intimate action with rhythmic movement and controlled pacing; the camera follows the character’s face and hands while maintaining a single clear action.', framing: 'Close-up on the key action and facial expression.', audio: 'Close wet foley, breath, and building tension.' },
+  { segment: 'passion_begins', description: 'The action escalates through several positions or moments of intimacy, with smooth transitions and a changing camera angle that keeps the characters, wardrobe state, and room layout continuous.', framing: 'Dynamic medium-close shot following the position change.', audio: 'Rhythmic body contact, breath, and clear exertion.' },
+  { segment: 'peak_sex', description: 'The scene reaches a clear climax with synchronized movement, breath, and expression; the camera holds on the peak reaction and avoids repeating the culminating action.', framing: 'Intimate close-up on the climax reaction.', audio: 'Peak breath, body contact, and a clear release.' },
+  { segment: 'conclusion', description: 'The scene settles into a calm aftermath: the character rests in place, breath slowing, with a satisfied expression; the camera eases back into a stable final image.', framing: 'Medium shot of the resting aftermath.', audio: 'Deep tired breath, fading ambience, and a satisfied sigh.' },
 ];
 
 /** Known theme keywords for detecting the user's original subject.
@@ -84,40 +51,40 @@ const _THEME_KEYWORDS: Array<{ keywords: string[]; theme: string; safeSegments: 
     keywords: ['yoga', '瑜伽', '瑜伽服', 'yoga mat', '瑜伽垫', 'downward dog', 'warrior', '瑜伽教室', 'yoga studio', '瑜伽动作', '瑜伽姿势'],
     theme: 'yoga',
     safeSegments: [
-      '一位身穿紧身瑜伽运动内衣和黑色瑜伽leggings的女性，站在阳光充足的瑜伽教室里，落地镜前，缓慢流畅地从下犬式过渡到战士二式，双臂伸展，目光向前',
-      '女性流畅过渡到战士三式，身体水平伸展，双臂向前向后伸展，核心肌群发力，一条腿抬起与地面平行',
-      '她进入树式，单腿站立，另一只脚贴在大腿内侧，双臂举过头顶，手指张开，脊柱拉长，表情平静专注',
-      '完成序列后，降低到婴儿式，膝盖折叠在身下，额头放在垫子上，双臂向前伸展，深深的呼气，身体完全放松进入伸展',
+      'A woman in fitted yoga sportswear and black leggings stands in a sunlit yoga studio in front of a full-length mirror, moving slowly and smoothly from Downward-Facing Dog to Warrior II, arms extended, eyes forward.',
+      'She flows into Warrior III, body extended horizontally, arms reaching forward and back, core engaged, one leg lifted parallel to the floor.',
+      'She enters Tree Pose, balancing on one leg with the other foot against her inner thigh, arms raised overhead, fingers spread, spine lengthened, calm focused expression.',
+      'After the sequence she lowers into Child\'s Pose, knees folded beneath her, forehead on the mat, arms reaching forward, exhaling deeply as her body fully relaxes.',
     ],
   },
   {
     keywords: ['massage', '按摩', 'spa', 'massage table', '按摩床', '按摩师', '按摩油', 'massage therapist', 'masseuse'],
     theme: 'massage',
     safeSegments: [
-      '一位身穿白色制服的按摩师站在铺着新鲜白色亚麻布的木质按摩床旁，用长流手法将温热的按摩油涂抹在客户裸露的背部',
-      '按摩师的手深入肩部肌肉，拇指以圆周运动按压和旋转，释放斜方肌和上背部的紧张感，温暖的氛围灯光',
-      '长流手法继续沿背部向下，手掌平贴，压力渐缓进入腰部，客户呼吸缓慢放松，背景中有水疗氛围音乐',
-      '疗程以轻柔的抚摸结束，抚过整个背部，温热的毛巾覆盖客户身体，按摩师的手以最后的放松动作顺滑地抚过织物',
+      'A massage therapist in a white uniform stands beside a wooden massage table covered with fresh white linen, applying warm oil to the client\'s bare back with long flowing strokes.',
+      'The therapist\'s hands sink into the shoulder muscles, the thumbs press and rotate in circles, releasing tension in the trapezius and upper back under warm ambient light.',
+      'The long strokes continue down the back, palms flat, pressure easing toward the lower back; the client breathes slowly and relaxes with spa music in the background.',
+      'The session ends with gentle strokes across the back, a warm towel covering the client, the therapist\'s hands gliding over the fabric in one final relaxing movement.',
     ],
   },
   {
-    keywords: ['chef', 'cooking', '厨房', '厨师', 'cook', 'baking', 'oven', '炉子', '厨房', 'frying', '切菜'],
+    keywords: ['chef', 'cooking', '厨房', '厨师', 'cook', 'baking', 'oven', '炉子', 'frying', '切菜'],
     theme: 'cooking',
     safeSegments: [
-      '一位身穿白色双排扣厨师外套和高帽的主厨站在不锈钢厨房操作台旁，用锋利的厨师刀在砧板上精准地摇滚式切割新鲜蔬菜',
-      '主厨的手将切好的蔬菜转入热锅中，橄榄油滋滋作响，另一只平底锅里搅拌酱汁，蒸汽升起，大蒜和香草的香气弥漫厨房',
-      '主厨熟练地将成品装盘，将蛋白质和蔬菜艺术地摆放在白色陶瓷盘中，以酱汁和新鲜香草点缀收尾，手稳而自信',
-      '主厨擦拭操作台，在水槽洗手，在温暖厨房的灯光下欣赏摆在出餐台的盘子，脸上露出满意的微笑',
+      'A chef in a white double-breasted jacket and tall hat stands at a stainless-steel kitchen counter, precisely rock-chopping fresh vegetables on a cutting board with a sharp chef\'s knife.',
+      'The chef transfers the chopped vegetables into a hot pan, olive oil sizzling, while stirring a sauce in another pan; steam rises and garlic and herb aromas fill the kitchen.',
+      'The chef plates the finished dish with confidence, arranging protein and vegetables on a white ceramic plate and finishing with sauce and fresh herbs.',
+      'The chef wipes the counter, washes hands at the sink, and admires the plated dish under the warm kitchen light with a satisfied smile.',
     ],
   },
   {
     keywords: ['office', '办公室', 'desk', '电脑', 'computer', 'work', '打字', 'typing', '开会', 'meeting room', '写字楼'],
     theme: 'office',
     safeSegments: [
-      '一位身穿专业西装外套和短裙的女性坐在现代玻璃台面办公桌前，手指在背光键盘上快速打字，多个显示器展示电子表格和文档，附近一杯咖啡冒着热气',
-      '她靠在人体工学椅背上，用鼠标滚动画面，短暂瞥一眼手机，然后回到屏幕，表情专注，置身于明亮的办公室荧光灯下',
-      '她站起来，走到俯瞰城市天际线的窗边，双臂举过头顶伸展身体，然后回到办公桌前加入视频会议，对着摄像头清晰专业地讲话，带着职业微笑',
-      '她从抽屉里取出一叠文件，用回形针别好，放入皮革公文包，发出满意的咔哒声，然后关闭显示器，朝办公室门口走去',
+      'A woman in a tailored blazer and skirt sits at a modern glass-top desk, fingers typing quickly on a backlit keyboard, multiple monitors showing spreadsheets and documents, a steaming coffee nearby.',
+      'She leans back in an ergonomic chair, scrolls with the mouse, glances briefly at her phone, and returns to the screen with a focused expression under bright office lighting.',
+      'She stands, walks to a window overlooking the city skyline, stretches with both arms overhead, then returns to the desk for a video meeting, speaking clearly and professionally toward the camera with a professional smile.',
+      'She takes a stack of papers from a drawer, clips them together, puts them in a leather briefcase, clicks it shut with satisfaction, turns off the monitor, and walks toward the office door.',
     ],
   },
 ];
@@ -217,7 +184,7 @@ function computeTimestamps(duration: number, shotCount: number): string[] {
  *  注意：不要在这里截断到 200 字符再追加 "..."——这会让最终提示词里
  *  出现明显的省略号标记。H3 模板需要完整的主体描述。 */
 function extractSubjectFromPrompt(imagePrompt: string): string {
-  if (!imagePrompt) return '主角';
+  if (!imagePrompt) return 'the subject';
   // 移除 @图1 等锚点标记和 [...] 噪声块，但保留完整主体描述
   const cleaned = imagePrompt
     .replace(/@图\d+/g, '')
@@ -225,7 +192,7 @@ function extractSubjectFromPrompt(imagePrompt: string): string {
     .replace(/\[.*?\]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || '主角';
+  return cleaned && !/[\u4e00-\u9fff]/.test(cleaned) ? cleaned : 'the subject';
 }
 
 /** 生成 subject_definitions 段落（精简版，避免与分镜描述重复）
@@ -247,7 +214,7 @@ function buildSubjectDefinitions(
   _r18: boolean
 ): string {
   if (imageUrls.length === 0) {
-    return 'subject_definitions:\n<Subject 1> 是参考图中的主角。';
+    return 'subject_definitions:\n<Subject 1> is the lead character from the reference image.';
   }
 
   const lines: string[] = ['subject_definitions:'];
@@ -255,7 +222,7 @@ function buildSubjectDefinitions(
     const n = i + 1;
     // 精简：每个 Subject 直接指向对应的 Picture，不再重复"全程完整保留..."等冗余信息
     // 详细的特征保留信息已经在 retention_analysis 中给出（更简短）。
-    lines.push(`<Subject ${n}> = <Picture ${n}> 中锚定的角色。`);
+    lines.push(`<Subject ${n}> is the character anchored in <Picture ${n}>.`);
   }
 
   return lines.join('\n');
@@ -271,15 +238,13 @@ function buildSummary(
   r18: boolean,
   sceneDescription?: string
 ): string {
-  const taskType = imageUrls.length > 0 ? '【参考图生成】' : '【文字生成】';
-  const r18Prefix = r18 ? '目标视频呈现亲密成人场景。' : '';
-
+  const taskType = imageUrls.length > 0 ? '[reference generation]' : '[text generation]';
+  const r18Prefix = r18 ? 'The video presents an intimate adult scene. ' : '';
   const scenePart = sceneDescription
-    ? `目标视频展示 ${sceneDescription}。`
+    ? `The video shows ${sceneDescription}`
     : imageUrls.length > 0
-    ? '目标视频以参考角色在自然环境中表演描述动作。'
-    : '目标视频呈现描述场景，动作自然流畅，电影质感。';
-
+    ? 'The video shows the reference character performing the described action in a natural setting.'
+    : 'The video shows the described scene with natural motion and cinematic production quality.';
   return `summary:\n${taskType} ${r18Prefix}${scenePart}`;
 }
 
@@ -298,16 +263,12 @@ function buildSummary(
  * 精简后（一行总结所有 Picture）：
  *   所有 <Picture N> 全程作为角色和构图锚点，外观与身份完全保留。
  */
-function buildRetentionAnalysis(
-  imageUrls: string[],
-  _r18: boolean
-): string {
+function buildRetentionAnalysis(imageUrls: string[], _r18: boolean): string {
   if (imageUrls.length === 0) {
-    return 'retention_analysis:\n<Subject 1>: 完全保留 - 主角由文字生成，全程维持一致。';
+    return 'retention_analysis:\n<Subject 1>: fully_preserved — the lead character is generated from text and stays consistent throughout.';
   }
-
-  const refs = imageUrls.map((_, i) => `<Picture ${i + 1}>`).join('、');
-  return `retention_analysis:\n所有 ${refs} 全程作为角色和构图锚点，外观与身份完全保留。`;
+  const refs = imageUrls.map((_, i) => `<Picture ${i + 1}>`).join(', ');
+  return `retention_analysis:\nAll ${refs} remain character and composition anchors throughout; appearance and identity are fully preserved.`;
 }
 
 /**
@@ -350,7 +311,7 @@ function buildShotsFromImagePrompt(
     segments = R18_SIX_SEGMENT_TEMPLATES.slice(0, shotCount).map(t => t.description);
     while (segments.length < shotCount) {
       const base = R18_SIX_SEGMENT_TEMPLATES[segments.length % R18_SIX_SEGMENT_TEMPLATES.length].description;
-      segments.push(`${base}（延续动作，机位变化）`);
+      segments.push(`${base} (continued action, changed camera angle)`);
     }
   } else if (themeEntry) {
     // 主题检测到但 LLM 漂移 → 使用安全主题片段
@@ -364,8 +325,8 @@ function buildShotsFromImagePrompt(
   }
 
   const introCamera = r18
-    ? '真人实拍，电影级成人片风格，暧昧氛围灯光，浅景深，自然颗粒感画质。'
-    : '真人实拍，电影级风格，自然光照明，浅景深，自然画质。';
+    ? 'Live-action, cinematic adult-film style, intimate mood lighting, shallow depth of field, natural film grain. '
+    : 'Live-action, cinematic style, natural lighting, shallow depth of field, natural texture. ';
 
   const shots: H3Shot[] = [];
 
@@ -378,8 +339,8 @@ function buildShotsFromImagePrompt(
     const audioCue = r18 ? pickR18AudioCue(i, shotCount) : pickAudioCue(i, r18);
 
     const description = i === 0
-      ? `${introCamera}${framing}。${segment}${bodyDetail}镜头保持稳定，角色就位，${audioCue}。`
-      : `${framing}。${segment}${bodyDetail}${cameraMovement}，${audioCue}。`;
+      ? `${introCamera}${framing}. ${segment}${bodyDetail}The camera holds steady as the character enters position. ${audioCue}.`
+      : `${framing}. ${segment}${bodyDetail}${cameraMovement}, ${audioCue}.`;
 
     if (i === 0) {
       shots.push({ index: i + 1, description });
@@ -398,7 +359,7 @@ function buildShotsFromImagePrompt(
  *  - 如果 sceneDescription 为空，返回 subjectText 作为兜底。 */
 function splitSceneIntoSegments(sceneDescription: string, shotCount: number): string[] {
   const cleaned = sceneDescription.trim();
-  if (!cleaned) return Array(shotCount).fill('角色以流畅、连贯的动作表演描述的亲密场景。');
+  if (!cleaned) return Array(shotCount).fill('The character performs the described intimate scene with fluid, continuous motion.');
 
   // 优先：按 [Shot N] / [镜头 N] 标记分割
   const shotPattern = /\[(?:Shot|镜头)\s*\d+\]/gi;
@@ -587,126 +548,91 @@ function normalizeEroticSegments(segments: string[], shotCount: number): string[
  * R18 6段式景别：出场(wide) → 前戏(medium) → 剧情(close) → 激情(mid-close) → 高潮(extreme close) → 收尾(medium)
  */
 function pickFraming(shotIdx: number, totalShots: number, r18: boolean): string {
-  if (totalShots <= 2) {
-    return shotIdx === 0 ? '中景建立镜头' : '特写镜头';
-  }
-
-  // R18 6段式专用景别
+  if (totalShots <= 2) return shotIdx === 0 ? 'Medium establishing shot' : 'Close-up';
   if (r18 && totalShots >= 5) {
-    const r18Framing6 = [
-      '全景镜头展示全身，衣物缓慢褪去，露出裸露肌肤和私密部位',                         // 出场
-      '中景镜头捕捉自慰、乳房戏耍和渐强的情欲表情',                                    // 前戏
-      '特写镜头聚焦口交细节、面部表情和颜射准备',                                      // 剧情
-      '中近景追踪多种性交姿势、身体动作和激情互动',                                     // 激情开始
-      '亲密极限特写捕捉射精冲击、精液覆盖面容和高峰高潮表情',                           // 高潮性爱
-      '中景展示精液覆盖后的状态、满足疲惫的表情和完全满足的状态',                       // 收尾
+    const shots = [
+      'Wide establishing shot showing the full body and wardrobe',
+      'Medium shot capturing foreplay, facial expression, and rising intimacy',
+      'Close-up on the intimate action and the character’s expression',
+      'Medium-close shot following position changes and body movement',
+      'Tight close-up on the climax and the character’s reaction',
+      'Medium shot of the resting aftermath and satisfied expression',
     ];
-    return r18Framing6[shotIdx % r18Framing6.length];
+    return shots[shotIdx % shots.length];
   }
-
   const ratio = shotIdx / Math.max(totalShots - 1, 1);
-  if (ratio < 0.25) return '全景建立镜头';
-  if (ratio < 0.5) return '中景镜头';
-  if (ratio < 0.75) return '特写镜头追踪动作';
-  return r18 ? '亲密极限特写' : '中近景';
+  if (ratio < 0.25) return 'Wide establishing shot';
+  if (ratio < 0.5) return 'Medium shot';
+  if (ratio < 0.75) return 'Close-up tracking the action';
+  return r18 ? 'Tight intimate close-up' : 'Medium-close shot';
 }
 
-/** 不同镜头的机位运动
- * R18 6段式机位运动
- */
 function pickCameraMovement(shotIdx: number, totalShots: number, r18?: boolean): string {
   if (r18 && totalShots >= 5) {
-    const r18Movement6 = [
-      '镜头保持稳定，观察',                                              // 出场
-      '镜头缓慢推进，捕捉亲密感',                                        // 前戏
-      '镜头倾斜跟随浪漫互动',                                            // 剧情
-      '镜头开始随节奏动态移动',                                          // 激情开始
-      '镜头在最激烈时刻保持稳定',                                        // 高潮性爱
-      '镜头缓慢拉远，捕捉事后状态',                                      // 收尾
+    const moves = [
+      'The camera holds steady and observes',
+      'The camera slowly pushes in toward the intimacy',
+      'The camera tilts gently to follow the interaction',
+      'The camera moves dynamically with the rhythm',
+      'The camera holds steady at the peak',
+      'The camera slowly pulls back to the aftermath',
     ];
-    return r18Movement6[shotIdx % r18Movement6.length];
+    return moves[shotIdx % moves.length];
   }
-
   const ratio = shotIdx / Math.max(totalShots - 1, 1);
-  if (ratio < 0.25) return '镜头缓慢推进';
-  if (ratio < 0.5) return '镜头稳定，有轻微手持晃动感';
-  if (ratio < 0.75) return '镜头缓慢倾斜跟随动作';
-  return '镜头停留，关注最终表情';
+  if (ratio < 0.25) return 'The camera pushes in slowly';
+  if (ratio < 0.5) return 'The camera holds steady with a slight handheld feel';
+  if (ratio < 0.75) return 'The camera tilts gently to follow the action';
+  return 'The camera settles on the final expression';
 }
 
-/** 给每个镜头加一句具体身体细节，让画面有更多实质内容 */
 function pickBodyDetail(shotIdx: number, r18: boolean, totalShots?: number): string {
   if (!r18) {
-    const safe = [
-      '肌肤因薄汗微光，肌肉明显发力',
-      '呼吸明显加深，肩膀随动作滚动',
-      '面部表情加剧，目光聚焦动作',
-      '四肢流畅伸展全程幅度，姿态控制有力',
+    const details = [
+      'Skin carries a light sheen, and the muscles visibly engage',
+      'Breathing deepens and the shoulders roll with the movement',
+      'The facial expression intensifies, with focus on the action',
+      'The limbs extend smoothly through the full range, with controlled posture',
     ];
-    return safe[shotIdx % safe.length];
+    return details[shotIdx % details.length];
   }
-
-  // R18 6段式身体细节
-  const r18Details6 = [
-    // 1. 出场 - 衣物褪去、身体展示
-    '角色缓慢脱去衣物，露出裸露肌肤，丰满坚挺的乳房，粉嫩乳头，光滑大腿，私密部位因初始兴奋而湿润，目光与镜头进行强烈接触',
-    // 2. 前戏 - 自慰、口交开始
-    '手指沿大腿内侧游走接近私密部位，以圆周动作按压阴蒂，另一只手揉捏乳房拧弄乳头，嘴巴渐强呻吟，双眼紧闭沉浸在强烈快感中',
-    // 3. 剧情发展 - 深入口交、颜射准备
-    '头部有节奏上下进行口交，嘴唇环绕阴茎拉伸，深喉动作明显，舌头上抽时打转，以顺从的眼神向上看，过渡到嘴巴大开舌头伸出为颜射摆好姿势',
-    // 4. 激情开始 - 多种姿势开始
-    '后背式臀部高举背部深弓，转为传教士双腿大开环抱，乳房弹跳，再转为女上位向上臀部滚动配合向下冲击，身体以急促节奏移动',
-    // 5. 高潮性爱 - 颜射、高潮
-    '白色精液射在脸上，溅入张开的嘴巴和伸出的舌头，顺着脸颊滴落到乳房，脸被可见精液覆盖，眼睛紧闭惊讶后睁开满足表情，身体痉挛高潮',
-    // 6. 收尾 - 颜射后表情
-    '脸上覆盖精液，疲惫满足地深呼吸，眼睛慢慢睁开直视镜头，一手擦去眼中的精液，另一手舔舐手指上的残留精液，身体因完全满足而瘫倒',
+  const details = [
+    'The character moves naturally through the full-body action with visible weight and balance',
+    'Breathing, gaze, and hand placement stay coherent with the described action',
+    'The expression and body tension build continuously without repeating an earlier beat',
+    'The movement reaches its peak with a clear, single culminating action',
   ];
-
-  // 保留原有的 4 段式作为回退
-  const r18Details4 = [
-    '大腿每动一下明显颤抖，臀部以稳定节奏滚动，肌肉在发红皮肤下收缩',
-    '乳房随动作弹跳摇晃，腹肌明显发力，呼吸转为急促短促的喘息',
-    '嘴巴持续张开发出呻吟，眼睛紧闭，手指抓紧垫子借力，腰部深深拱起',
-    '身体动作越来越急促，脊椎拱起，脚趾蜷缩，胸部和面部皮肤泛红',
-  ];
-
-  if (totalShots && totalShots >= 5) {
-    return r18Details6[shotIdx % r18Details6.length];
-  }
-  return r18Details4[shotIdx % r18Details4.length];
+  return details[shotIdx % details.length];
 }
 
-/** 每个镜头的音频线索 */
 function pickAudioCue(shotIdx: number, r18: boolean): string {
   if (!r18) {
-    const safe = [
-      '音频：柔和的工作室环境音',
-      '音频：可控的呼吸声',
-      '音频：有节奏的垫子接触声',
-      '音频：动作结束时单一的持久呼气',
+    const cues = [
+      'Audio: soft ambient room tone',
+      'Audio: controlled breathing',
+      'Audio: rhythmic movement and fabric contact',
+      'Audio: a single sustained exhale as the action settles',
     ];
-    return safe[shotIdx % safe.length];
+    return cues[shotIdx % cues.length];
   }
   const cues = [
-    '音频：轻柔呻吟混合深呼吸',
-    '音频：湿润有节奏的皮肤接触声，渐强的呻吟',
-    '音频：响亮持续的呻吟，喘息，急促呼吸',
-    '音频：最终尖锐的叫喊然后长的颤抖呼气',
+    'Audio: soft breathing mixed with deepening respiration',
+    'Audio: intimate body-contact foley with building breath',
+    'Audio: sustained breathing and natural exertion',
+    'Audio: a final sharp breath followed by a long exhale',
   ];
   return cues[shotIdx % cues.length];
 }
 
-/** R18 6段式音频线索 */
 function pickR18AudioCue(shotIdx: number, totalShots: number): string {
-  const r18Cues6 = [
-    '音频：撩人的氛围音乐，衣服窸窣声，呼吸渐起，脚步声',
-    '音频：湿润的兴奋声，手指接触皮肤声，乳头拧弄声，渐强的轻柔呻吟，隐约的自慰接触声',
-    '音频：口交的湿润吸吮声，混合呻吟的作呕时刻，皮肤接触声，渐强',
-    '音频：达到峰值的响亮呻吟，有节奏的肉体拍打声，湿润插入声，急促感叹',
-    '音频：强烈尖叫呻吟，射精飞溅声，湿润高潮声，激情最终释放感叹',
-    '音频：满足的深呼吸，最终渐弱的呻吟，氛围房间音恢复，疲惫满足的叹息',
-  ];
-  const cues = r18Cues6.slice(0, Math.min(totalShots, 6));
+  const cues = [
+    'Audio: alluring ambient music, fabric rustle, rising breath, and footsteps',
+    'Audio: intimate skin contact, soft breathing, and rising vocal response',
+    'Audio: wet close-contact foley, breathing, and building tension',
+    'Audio: peak exertion, rhythmic body contact, and sharp breath',
+    'Audio: climax release, intense breathing, and a clear final vocal response',
+    'Audio: tired deep breathing, fading ambience, and a satisfied sigh',
+  ].slice(0, Math.min(totalShots, 6));
   return cues[shotIdx % cues.length];
 }
 
@@ -718,35 +644,27 @@ function buildDetailedDescription(
   r18: boolean
 ): string {
   const lines: string[] = ['detailed_description:'];
-
-  // 风格开场
   const styleIntro = r18
-    ? '目标视频采用真实感、电影级成人片风格，暧昧氛围灯光，自然音效。'
-    : '目标视频采用真实感、电影级风格，自然光照明，氛围音效。';
+    ? 'Live-action cinematic adult-film style with intimate mood lighting, shallow depth of field, and natural sound.'
+    : 'Live-action cinematic style with natural lighting, shallow depth of field, and ambient sound.';
   lines.push(styleIntro);
-
-  // 生成镜头
   for (const shot of shots) {
-    if (shot.index === 1) {
-      lines.push(`[镜头 1] ${shot.description}`);
-    } else {
-      lines.push(`[镜头 ${shot.index}] ${shot.timestamp || ''} ${shot.description}`);
-    }
+    if (shot.index === 1) lines.push(`[Shot 1] ${shot.description}`);
+    else lines.push(`[Shot ${shot.index}] ${shot.timestamp || ''} ${shot.description}`);
   }
-
   return lines.join('\n');
 }
 
 /** 生成 overall_soundscape 段落 */
 function buildSoundscape(r18: boolean): string {
   return r18
-    ? 'overall_soundscape: 真实氛围音，自然呼吸声和身体动作声，亲密肢体接触声（亲吻、抚摸），以及角色的反应性发声。全程声音与画面动作一致。'
-    : 'overall_soundscape: 适合场景的自然氛围音。背景环境音，细腻动作声，以及镜头中描述的任何对话或发声。';
+    ? 'overall_soundscape: Natural ambience, breathing, fabric movement, and intimate body-contact foley; all sounds stay in sync with the picture. No extra spoken dialogue.'
+    : 'overall_soundscape: Natural ambience for the setting, subtle movement sounds, and any dialogue or vocalization described in the shots.';
 }
 
 /** 生成 non_diegetic_music 段落 */
 function buildMusic(): string {
-  return 'non_diegetic_music: N/A';
+  return 'non_diegetic_music: None';
 }
 
 // ─── 主导出函数 ──────────────────────────────────────────────────────────────
@@ -772,17 +690,29 @@ export function generateH3Prompt(options: H3PromptOptions = {}): string {
   } = options;
 
   // 优先使用传入的 shots，其次自动生成
+  // Keep the prompt English. If an older caller still supplies free-form Chinese
+  // scene text, convert it to the English extractor; preserve <d> dialogue as-is.
+  const chineseOutsideDialogue = !!sceneDescription && /[\u4e00-\u9fff]/.test(
+    sceneDescription.replace(/<d>[\s\S]*?<\/d>/gi, ''),
+  );
+  const normalizedScene = chineseOutsideDialogue && sceneDescription
+    ? [
+        extractVideoPromptFromImagePrompt({ imagePrompt: imagePrompt || '', sceneDescription, r18Mode: r18 }),
+        ...[...sceneDescription.matchAll(/<d>[\s\S]*?<\/d>/gi)].map((m) => m[0]),
+      ].join(' ')
+    : sceneDescription;
+
   const effectiveShots = shots ?? buildShotsFromImagePrompt(
     imagePrompt || '',
     duration,
     r18,
-    sceneDescription,
+    normalizedScene,
     requestedShotCount,
   );
 
   const parts = [
     buildSubjectDefinitions(imageUrls, subjectDescriptions, r18),
-    buildSummary(imageUrls, r18, sceneDescription),
+    buildSummary(imageUrls, r18, normalizedScene),
     buildRetentionAnalysis(imageUrls, r18),
     buildDetailedDescription(effectiveShots, imageUrls, duration, r18),
     soundscape ?? buildSoundscape(r18),
@@ -1095,8 +1025,8 @@ export function generateH3CommonParts(
     summary: buildSummary(virtualImageUrls, r18, sceneDescription),
     retentionAnalysis: buildRetentionAnalysis(virtualImageUrls, r18),
     detailedDescriptionIntro: r18
-      ? '目标视频采用真实感、电影级成人片风格，暧昧氛围灯光，自然音效。'
-      : '目标视频采用真实感、电影级风格，自然光照明，氛围音效。',
+      ? 'Live-action cinematic adult-film style with intimate mood lighting and natural sound.'
+      : 'Live-action cinematic style with natural lighting and ambient sound.',
     overallSoundscape: buildSoundscape(r18),
     nonDiegeticMusic: buildMusic(),
   };
@@ -1165,149 +1095,73 @@ export function generateH3PromptsForPanelsV2(
  */
 export function buildPanelH3Prompt(
   panel: { image_prompt?: string; scene_description?: string },
-  options: { r18?: boolean; duration?: number; isFinal?: boolean; index?: number; total?: number } = {},
+  options: { r18?: boolean; duration?: number; isFinal?: boolean; index?: number; total?: number; themeTitle?: string; storyOutline?: string } = {},
 ): string {
-  const r18 = options.r18 ?? false;
-  const isFinal = options.isFinal ?? false;
-  const duration = options.duration ?? 15;
-  const zh = (panel.scene_description || '').replace(/\s+/g, ' ').trim();
-  const en = (panel.image_prompt || '').replace(/\s+/g, ' ').trim();
-  const text = `${zh} ${en}`;
-  const sceneZh = (zh || '室内私密场景').slice(0, 160);
-
-  const hasMale = /男人|男性|男主|男伴|男技师|男教练|男球手|男演员|他/.test(zh);
+  const duration = Math.max(5, Number(options.duration) || 15);
+  const index = options.index ?? 0;
+  const total = Math.max(1, options.total ?? 1);
+  const isFinal = options.isFinal ?? index === total - 1;
+  const zh = String(panel.scene_description || '').replace(/\s+/g, ' ').trim();
+  const en = String(panel.image_prompt || '').replace(/\s+/g, ' ').trim();
+  const text = `${zh} ${en}`.toLowerCase();
+  const negatedMale = /\b(?:no|without)\s+(?:men|man|males?)\b/i.test(text)
+    || /无男性|没有男|无男伴|独自|单人/.test(zh);
+  const hasMale = !negatedMale && (/男人|男性|男主|男伴|男技师|男教练|男球手|男演员|男治疗师|男同学|男同事|男医生|男秘书|男孩|男朋友|丈夫|儿子|兄弟|父亲|\bhe\b|\bhim\b|\bmale\b|\bman\b|\bmen\b|\btherapist\s+man\b/.test(text));
   const isOral = /口交|深喉|含住|舔阴|舔弄|吞精|blowjob|fellatio|deepthroat|cunnilingus/i.test(text);
-  const isDoggy = /后入|背后|跪姿后入|doggy|from behind/i.test(text);
-  const isCowgirl = /女上|骑乘|cowgirl|riding/i.test(text);
-  const isMissionary = /传教士|missionary|face.to.face/i.test(text);
-  const isSex = isOral || isDoggy || isCowgirl || isMissionary || /插入|抽插|penetrat|thrust|creampie|内射/i.test(text);
+  const isSex = isOral || /插入|抽插|内射|后入|女上|骑乘|传教士|pend|thrust|creampie|doggy|cowgirl|missionary|penetrat/i.test(text);
 
-  let action2 = hasMale ? 'the woman shifts her posture naturally, breathing deeper, her hands moving along his shoulders' : 'the East Asian woman shifts her posture, breathing deeper, one hand brushing her own collarbone';
-  let action3 = hasMale ? 'the rhythm continues, her breathing sharpens, the scene holds on a cliffhanger instead of resolving' : 'the East Asian woman looks toward the distance, breathing uneven, the scene holds on a cliffhanger';
-  // 台词库：同一动作也轮换不同表达，避免每条视频都是“慢一点/抱紧我”
-  const LINE_POOL: Record<string, string[][]> = {
-    oral: [['看着我……', '别停……', '好舒服……'], ['再深一点……', '舌头……', '我快不行了……'], ['别急……', '慢慢来……', '咽不下去了……']],
-    doggy: [['太深了……', '再快一点……', '不要停……'], ['轻一点……', '后面好烫……', '求你了……'], ['慢一点……', '顶到了……', '我要到了……']],
-    cowgirl: [['我要自己来……', '看着我……', '好舒服……'], ['别动……', '让我来……', '要到了……'], ['抱紧我……', '再深一点……', '不行了……']],
-    missionary: [['抱紧我……', '别出去……', '好舒服……'], ['轻一点……', '吻我……', '我快到了……'], ['不要停……', '再近一点……', '求你了……']],
-    sex: [['轻一点……', '好舒服……', '不要停……'], ['太深了……', '再快一点……', '我要到了……'], ['求求你……', '别停……', '抱紧我……']],
-    foreplay: [['靠近一点……', '别走……', '吻我……'], ['想要你……', '慢一点……', '好痒……'], ['别逗我……', '快点……', '抱我……']],
-  };
-  const stageKey = isOral ? 'oral' : isDoggy ? 'doggy' : isCowgirl ? 'cowgirl' : isMissionary ? 'missionary' : isSex ? 'sex' : 'foreplay';
-  const pool = LINE_POOL[stageKey] || LINE_POOL.sex;
-  const pick = pool[(zh.length + en.length) % pool.length];
-  const naturalLine = /监狱|探视/.test(zh) ? '门上有窗……'
-    : /停车|车库/.test(zh) ? '这里会有人来……'
-    : /熔炉|工坊|锻造/.test(zh) ? '外面还有人……'
-    : /球场|高尔夫/.test(zh) ? '会被人看到……'
-    : /高铁|列车|车厢/.test(zh) ? '乘务员会过来……'
-    : /办公室|公司/.test(zh) ? '门没锁……'
-    : '别留下痕迹……';
-  let line2 = naturalLine;
-  let line3 = pick[0];
-  const isOralEnd = /口爆|嘴里|喉咙/.test(zh);
-  const isFacialEnd = /颜射|脸上/.test(zh);
-  const isAssEnd = /臀部|屁股/.test(zh);
-  const finalLine = isOralEnd ? '咽下去了……' : isFacialEnd ? '别擦……' : isAssEnd ? '射在外面……' : '别动……';
-  const finalMaleLine = isOralEnd ? '吞干净。' : isFacialEnd ? '记住这张脸。' : isAssEnd ? '别动。' : '夹紧。';
-  const finalImpact = /口爆|嘴里|喉咙/.test(zh) ? 'he finishes in her mouth, thick semen on her tongue and lips'
-    : /颜射|脸上/.test(zh) ? 'he pulls out and finishes across her face, thick semen streaking her cheek and lips'
-    : /臀部|屁股/.test(zh) ? 'he pulls out and finishes across her ass and lower back'
-    : 'he buries deep and releases inside her, thick semen overflowing from the joined bodies';
-  // 男主的支配/威胁/辱骂台词：短句、贴合场景，不抢女主台词
-  const MALE_LINES: Record<string, string[][]> = {
-    oral: [['含住，别抬头。', '看着我，继续。', '咽下去，不许吐。'], ['乖一点，别停。', '再深一点。', '不听话就别想停。']],
-    doggy: [['跪好，别乱动。', '夹紧点，贱货。', '再抬高点。'], ['不许躲。', '叫出来。', '不听话就操到你求饶。']],
-    cowgirl: [['自己动。', '看着我。', '别停。'], ['夹这么紧，想让我射？', '再快一点。', '不听话就别想下来。']],
-    missionary: [['看着我。', '叫出来。', '抱紧。'], ['再躲试试。', '再忍一会。', '求我，我就轻点。']],
-    sex: [['乖一点，别乱动。', '叫出来，别装。', '看着我。'], ['不许躲。', '再夹紧点。', '不听话就用力了。']],
-    foreplay: [['过来，别躲。', '听话，把腿分开。', '看着我。'], ['别装。', '想要就求我。', '不听话就绑起来。']],
-  };
-  const malePool = MALE_LINES[stageKey] || MALE_LINES.sex;
-  const malePick = malePool[(zh.length + en.length + 1) % malePool.length];
-  const maleLine2 = malePick[0];
-  const maleLine3 = malePick[1];
-  if (isOral) {
-    action2 = 'she lowers her head and takes him into her mouth, her head moving slowly, one hand braced on his thigh';
-    action3 = 'she looks up without pulling away, eyes wet, lips glossy, the rhythm still going';
-    line2 = '看着我……';
-    line3 = '别停……';
-  } else if (isDoggy) {
-    action2 = 'he enters her from behind, hips thrusting steadily, both hands gripping her waist';
-    action3 = 'the pace turns rougher, her back arches, her hands slip against the wall, the scene cuts before release';
-    line2 = '太深了……';
-    line3 = '再快一点……';
-  } else if (isCowgirl) {
-    action2 = 'she straddles him and rolls her hips, hands braced on his chest, moving up and down';
-    action3 = 'she leans back, hair falling, rhythm breaking, the scene holds before the next beat';
-    line2 = '我要自己来……';
-    line3 = '要到了……';
-  } else if (isMissionary) {
-    action2 = 'he settles between her legs and pushes in slowly, his hips flush against hers';
-    action3 = 'her legs tighten around his waist, breathing sharp, the scene ends before release';
-    line2 = '抱紧我……';
-    line3 = '别出去……';
-  } else if (isSex) {
-    action2 = 'their bodies join, the rhythm moving from slow to urgent, hands gripping arms and waist';
-    action3 = 'the pace deepens, her breathing breaks, the scene cuts on a held tension';
-    line2 = '轻一点……';
-    line3 = '要到了……';
-  } else if (/亲吻|接吻|kiss|抚摸|caress|foreplay/i.test(text)) {
-    action2 = 'she leans in and kisses him, her palm sliding from his neck to his waist';
-    action3 = 'they part just enough to breathe, foreheads touching';
-    line2 = '靠近一点……';
-    line3 = '别走……';
-  }
+  // All descriptive language is English. Chinese is allowed only inside <d> dialogue.
+  const femaleDesc = /韩国|korean/.test(text) ? 'the Korean woman' : /日本|japanese/.test(text) ? 'the Japanese woman' : /中国|chinese/.test(text) ? 'the Chinese woman' : 'the East Asian woman';
+  const maleDesc = /黑人|black man/.test(text) ? 'the Black man' : 'the East Asian man';
+  const safeEnglish = (value: string) => value.replace(/[\u3400-\u9fff]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const sceneEn = safeEnglish(en).slice(0, 420);
+  const sceneLocation = sceneEn || 'the same location, lighting and props as the first frame';
+  const [beat1, beat2, beat3] = buildPanelBeats(panel, index, total);
+  const times = [0, duration / 3, (duration * 2) / 3].map(formatTime);
 
-  const femaleDesc = /韩国/.test(zh) ? 'the Korean woman'
-    : /日本/.test(zh) ? 'the Japanese woman'
-    : /中国/.test(zh) ? 'the Chinese woman'
-    : 'the East Asian woman';
-  const maleDesc = /黑人/.test(zh) ? 'the Black man' : 'the East Asian man';
-  const sceneLocation = (zh.split(/[，。；]/)[0] || 'indoor private scene').slice(0, 60);
-  const clauses = zh.split(/[。；]/).map((x) => x.trim()).filter(Boolean);
-  const actionBeats = clauses.slice(1, 4).map((t) => t
-    .replace(/^她[，,]?\s*/, `${femaleDesc} `)
-    .replace(/^他[，,]?\s*/, `${maleDesc} `)
-    .replace(/她/g, ` ${femaleDesc} `)
-    .replace(/他/g, ` ${maleDesc} `)
-    .replace(/\s{2,}/g, ' ').trim());
+  const phase = isFinal
+    ? 'finale — complete this panel\'s action and reaction without introducing a new act'
+    : index === 0
+      ? 'opening — establish the participants, setting and the panel\'s specific action'
+      : `middle beat ${index + 1}/${total} — continue the panel action and transition naturally into the next panel`;
+  const title = safeEnglish(String(options.themeTitle || '')).slice(0, 120);
+  const panelPlot = safeEnglish(en).slice(0, 420);
+  // Never put the whole-film arc into a single panel prompt: doing so makes H3
+  // jump straight to later acts (e.g. penetration during the opening dance panel).
+  const storyLine = panelPlot || (title ? `${title}; the same coherent scene continues across ${total} panels` : 'the same coherent scene continues across the storyboard');
+
+  const femaleLines = isOral ? ['看着我……', '别停……', '慢一点……'] : isSex ? ['轻一点……', '再快一点……', '我要到了……'] : ['靠近一点……', '别走……', '吻我……'];
+  const finalLine = isOral ? '咽下去了……' : '别动……';
+  const line1 = femaleLines[(index + zh.length) % femaleLines.length];
+  const line2 = isFinal ? finalLine : femaleLines[(index + zh.length + 1) % femaleLines.length];
 
   const subjectLines = [
-    `<Subject 1> is @Woman <Picture 1> — ${femaleDesc} in the first frame; preserve her exact face, hair, body proportions and clothing from <Picture 1>.`,
+    `<Subject 1> is @Woman <Picture 1> — ${femaleDesc} in the first frame; preserve her exact face, hair and body proportions from <Picture 1>; preserve the visible clothing/nudity state of the first frame.`,
   ];
-  if (hasMale) {
-    subjectLines.push(`<Subject 2> is @Man <Picture 1> — ${maleDesc} in the first frame; preserve his exact face, hair and build from <Picture 1>.`);
-  }
+  if (hasMale) subjectLines.push(`<Subject 2> is @Man <Picture 1> — ${maleDesc} in the first frame; preserve his face, hair and build from <Picture 1>; preserve the visible clothing/nudity state of the first frame.`);
   subjectLines.push(`<Subject 3> is @Scene — ${sceneLocation}; keep the same location, lighting and props in every shot.`);
 
-  let shots: string[];
-  if (isFinal) {
-    // 收尾集：不再加入新的性动作，只保留余韵/分离/离别，避免多动作冲突
-    shots = [
-      `[Shot 1] Live-action, cinematic. The first frame is exactly <Picture 1>. Hold the final composition; only subtle breathing, eye movement and a very slow push-in. No new action, no position change. No text, no subtitles.`,
-      `[Shot 2] At 00:07.000, ${femaleDesc} stays in the same position, chest rising and falling, eyes half closed. ${hasMale ? `${maleDesc[0].toUpperCase() + maleDesc.slice(1)} ${finalImpact}. ` : ''}${femaleDesc[0].toUpperCase() + femaleDesc.slice(1)} breathes out (S1): <d>[Chinese] ${finalLine}</d>${hasMale ? ` ${maleDesc[0].toUpperCase() + maleDesc.slice(1)} says low (S2): <d>[Chinese] ${finalMaleLine}</d>` : ''}`,
-    ];
-  } else {
-    shots = [
-      `[Shot 1] Live-action, cinematic. The video MUST start from <Picture 1> as the literal first frame, with no morph, no pre-roll and no cut-in. Hold the same composition, with only subtle breathing, eye movement and a very slow camera push-in. Do not re-describe the scene. No text, no subtitles.`,
-      `[Shot 2] At 00:05.000, handheld medium shot, ${actionBeats[0] || `${femaleDesc} ${action2.replace(/^(the woman|she)\s+/i, '')}`}. ${hasMale ? `${maleDesc[0].toUpperCase() + maleDesc.slice(1)} stays close, hands on her waist. ` : ''}${femaleDesc[0].toUpperCase() + femaleDesc.slice(1)} whispers (S1): <d>[Chinese] ${line2}</d>${hasMale ? ` ${maleDesc[0].toUpperCase() + maleDesc.slice(1)} answers low (S2): <d>[Chinese] ${maleLine2}</d>` : ''}`,
-    ];
-    if (isSex || r18) {
-      shots.push(`[Shot 3] At 00:10.000, low-angle close shot, ${actionBeats[1] || `${femaleDesc} ${action3.replace(/^(the woman|she)\s+/i, '')}`}. ${hasMale ? `${maleDesc[0].toUpperCase() + maleDesc.slice(1)} holds her steady, breathing hard. ` : ''}${femaleDesc[0].toUpperCase() + femaleDesc.slice(1)} breathes out (S1): <d>[Chinese] ${line3}</d>${hasMale ? ` ${maleDesc[0].toUpperCase() + maleDesc.slice(1)} says coldly (S2): <d>[Chinese] ${maleLine3}</d>` : ''}`);
-    }
-  }
+  const makeDialogue = (line: string, beats: string) => {
+    const suffix = `${femaleDesc[0].toUpperCase() + femaleDesc.slice(1)} says (S1): <d>[Chinese] ${line}</d>`;
+    return `${beats} ${suffix}`;
+  };
+  const hasDialogue = /[“"「].{1,80}[”"」]|台词[:：]/.test(zh);
+  const shots = [
+    `[Shot 1] At ${times[0]}, ${beat1}`,
+    hasDialogue ? makeDialogue(line1, `[Shot 2] At ${times[1]}, ${beat2}`) : `[Shot 2] At ${times[1]}, ${beat2} No spoken dialogue in this shot.`,
+    hasDialogue ? makeDialogue(line2, `[Shot 3] At ${times[2]}, ${beat3}`) : `[Shot 3] At ${times[2]}, ${beat3} No spoken dialogue in this shot.`,
+  ];
 
   return `subject_definitions:
 ${subjectLines.join('\n')}
 summary:
-[reference generation] One continuous explicit adult scene with ${femaleDesc}${hasMale ? ` and ${maleDesc}` : ''}; consensual interaction, identity and body proportions preserved. No text, no subtitles, no watermark.
+[reference generation] ${storyLine}. Panel ${index + 1}/${total}; ${phase}. One continuous ${duration}-second adult scene; identity, wardrobe state and location remain continuous from the first frame. No text, no subtitles, no watermark.
 retention_analysis:
-<Subject 1> <Picture 1>: fully_preserved — face, hair and body consistent with the first frame.
-${hasMale ? '<Subject 2> <Picture 1>: fully_preserved — face, hair and build consistent with the first frame.\n' : ''}<Subject 3> @Scene: fully_preserved — same location, lighting and props in all shots.
+<Subject 1> <Picture 1>: fully_preserved — face, hair, body proportions and first-frame clothing/nudity state stay consistent.
+${hasMale ? '<Subject 2> <Picture 1>: fully_preserved — face, hair, build and first-frame clothing/nudity state stay consistent.\n' : ''}<Subject 3> @Scene: fully_preserved — same location, lighting and props in every shot.
 detailed_description:
 ${shots.join('\n')}
-overall_soundscape: room tone, fabric friction, skin contact and breathing. ${hasMale ? 'Only S1 and S2 speak;' : 'Only S1 speaks;'} only the exact lines inside <d> tags may be spoken. Absolutely no improvised dialogue, no whispers, no chatter, no crowd, no narrator, no voice-over.
+Each shot continues the previous action; no reset, no standing introduction, no frozen frame, no repeated shot and no unrelated scene. Do NOT show a storyboard sheet, grid, borders, split screen, multiple images or written dialogue.
+overall_soundscape: room tone, fabric friction, skin contact, breathing and synchronized vocal reactions. Only dialogue inside <d>...</d> may be spoken; no improvised lines, no narrator.
 non_diegetic_music: None`;
-
 }

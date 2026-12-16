@@ -16,6 +16,7 @@
 
 import { fillPosePlaceholders } from '../utils/poseSelector';
 import { H3_REF_FACE_ONLY_LINE, H3_OPENING_HARD_CONSTRAINT } from '../utils/h3FirstFrameConstraint';
+import { englishThemeText, normalizeEnglishBeat, hasChinese as themeHasChinese, countThemeDialogues, stripChineseOutsideDialogues } from '../utils/themeH3English';
 
 export type Intensity = 'light' | 'medium' | 'heavy';
 export type ThemeCategory =
@@ -96,32 +97,32 @@ export const THEME_LIBRARY: ThemeEntry[] = [
     description: '裸露展示：女主在洒满晨光的卧室中穿着比基尼展示身材',
     scenario: '写实电影风格，主光源为清晨斜射阳光，暖色调，女主穿着比基尼在床上、窗边、镜子前自然展示身材和服装，女性裸露或半裸展示身体曲线',
     beat15s: [
-    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入泳池碧蓝水边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在泳池碧蓝水边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入卧室床边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在卧室床边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 3, scene: '近景·姿态', prompt: '近景特写镜头，<Picture 1>褪去外衣露出蕾丝内衣，转过身展示侧身曲线，腰线和臀部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 4, scene: '中景·推进', prompt: '中景镜头，<Picture 1>完全裸露在泳池碧蓝水边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 4, scene: '中景·推进', prompt: '中景镜头，<Picture 1>完全裸露在卧室床边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 5, scene: '近景·表情', prompt: '近景特写镜头，近景特写，<Picture 1>用手轻按胸部展示柔软和肌肤质感，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 6, scene: '特写·高潮', prompt: '特写镜头，近景特写，<Picture 1>手沿腰线滑过展示纤细腰身和腹部线条，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' }
   ],
     beat30s: [
-    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入泳池碧蓝水边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在泳池碧蓝水边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入卧室床边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在卧室床边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 3, scene: '近景·姿态', prompt: '近景特写镜头，<Picture 1>褪去外衣露出蕾丝内衣，转过身展示侧身曲线，腰线和臀部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 4, scene: '中景·推进', prompt: '中景镜头，<Picture 1>继续褪去内衣展示裸体，用手轻轻遮住关键部位，眼神与镜头调情，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 5, scene: '近景·表情', prompt: '近景特写镜头，<Picture 1>完全裸露在泳池碧蓝水边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 6, scene: '中景·动作', prompt: '特写镜头，<Picture 1>在泳池碧蓝水边优雅站姿展示身材比例，S曲线和修长腿部，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 7, scene: '近景·动态', prompt: '近景特写镜头，<Picture 1>在泳池碧蓝水边侧身躺姿展示身体侧面曲线和胸部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 5, scene: '近景·表情', prompt: '近景特写镜头，<Picture 1>完全裸露在卧室床边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 6, scene: '中景·动作', prompt: '特写镜头，<Picture 1>在卧室床边优雅站姿展示身材比例，S曲线和修长腿部，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 7, scene: '近景·动态', prompt: '近景特写镜头，<Picture 1>在卧室床边侧身躺姿展示身体侧面曲线和胸部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 8, scene: '中景·变化', prompt: '中景镜头，近景特写，<Picture 1>展示臀部曲线和肌肤纹理，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 9, scene: '特写·高潮', prompt: '特写镜头，近景特写，<Picture 1>展示修长腿部曲线和脚踝，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' }
   ],
     beat60s: [
-    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入泳池碧蓝水边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在泳池碧蓝水边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 1, scene: '全身·中景·开场', prompt: '全身中景镜头，<Picture 1>穿比基尼泳装走入卧室床边，以诱惑姿势亮相，眼神与镜头强烈接触，撩人微笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 2, scene: '中景·前戏', prompt: '中景镜头，<Picture 1>在卧室床边缓慢解开外衣第一颗扣子，露出肩颈线条，撩发低头一笑，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 3, scene: '近景·姿态', prompt: '近景特写镜头，<Picture 1>褪去外衣露出蕾丝内衣，转过身展示侧身曲线，腰线和臀部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 4, scene: '中景·推进', prompt: '中景镜头，<Picture 1>继续褪去内衣展示裸体，用手轻轻遮住关键部位，眼神与镜头调情，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 5, scene: '近景·表情', prompt: '近景特写镜头，<Picture 1>完全裸露在泳池碧蓝水边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 6, scene: '中景·动作', prompt: '特写镜头，<Picture 1>在泳池碧蓝水边优雅站姿展示身材比例，S曲线和修长腿部，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
-    { shotNumber: 7, scene: '近景·动态', prompt: '近景特写镜头，<Picture 1>在泳池碧蓝水边侧身躺姿展示身体侧面曲线和胸部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 5, scene: '近景·表情', prompt: '近景特写镜头，<Picture 1>完全裸露在卧室床边，面对镜头展示身体曲线，全身线条流畅，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 6, scene: '中景·动作', prompt: '特写镜头，<Picture 1>在卧室床边优雅站姿展示身材比例，S曲线和修长腿部，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
+    { shotNumber: 7, scene: '近景·动态', prompt: '近景特写镜头，<Picture 1>在卧室床边侧身躺姿展示身体侧面曲线和胸部轮廓，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 8, scene: '中景·变化', prompt: '中景镜头，近景特写，<Picture 1>展示臀部曲线和肌肤纹理，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' },
     { shotNumber: 9, scene: '特写·高潮', prompt: '特写镜头，近景特写，<Picture 1>展示修长腿部曲线和脚踝，暖色调灯光氛围感，高清8K，HDR，细节丰富，流畅自然动态，稳定镜头' }
   ],
@@ -20866,7 +20867,19 @@ function 主题是否需要显式裸体(主题: ThemeEntry): boolean {
  * 注意：女同情欲无男性；奇异猎奇使用触手（不是真实男性身体）。
  */
 function 主题是否需要显式男性主体(主题: ThemeEntry): boolean {
-  return ['纯性爱', '户外野战', '多人派对', 'SM重口', '强制凌辱'].includes(主题.category);
+  if (['纯展示露出', '女同情欲'].includes(主题.category)) return false;
+  if (['纯性爱', '户外野战', '多人派对', 'SM重口', '强制凌辱'].includes(主题.category)) return true;
+  // 角色扮演、运动健身、魔幻奇幻等分类里既有单人主题也有双人主题；
+  // 不能再按分类一刀切，改为从主题文本和分镜中判断是否真的出现男性动作。
+  const text = [
+    主题.title,
+    主题.scenario,
+    主题.description,
+    ...主题.beat15s.map(b => b.prompt),
+    ...主题.beat30s.map(b => b.prompt),
+    ...主题.beat60s.map(b => b.prompt),
+  ].join(' ');
+  return /男性|男主|男生|男伴|阴茎|龟头|射精|男女双方|异世界男性/.test(text);
 }
 
 /**
@@ -21053,7 +21066,7 @@ function 规范化分镜(
   return s;
 }
 
-export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): string {
+export function 主题转视频提示词中文版(主题: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): string {
   const isLesbianCategory = 主题.category === '女同情欲';
   const isSoloCategory = 主题.category === '纯展示露出';
   let beats = 根据时长生成分镜(主题, 时长);
@@ -21190,4 +21203,152 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     music,
     speaker,
   ].join('\n\n');
+}
+
+/**
+ * English H3 prompt builder for the 500-theme library.
+ *
+ * The UI and video pipeline use English H3 scaffolding; only on-screen dialogue
+ * inside <d>...</d> is kept in Chinese. The translated beat cache covers every
+ * built-in 15/30/60-second beat; 120/180-second modes reuse the 60-second beats
+ * with a slower timestamp interval so that no Chinese scaffolding leaks out.
+ */
+export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): string {
+  const isLesbian = 主题.category === '女同情欲';
+  const isSolo = 主题.category === '纯展示露出';
+  const isAlien = 主题.category === '奇异猎奇';
+  // Use raw beat source so the translation cache keys match exactly. 120/180s reuse 60s beats.
+  let rawBeats = 时长 === 15 ? 主题.beat15s : 时长 === 30 ? 主题.beat30s : 主题.beat60s;
+
+  // Female-only themes must not leak male body parts/actions after translation.
+  const femaleOnlyCleaning = (s: string): string => {
+    if (!(isLesbian || isSolo)) return s;
+    return s
+      .replace(/[，,；;]?[^，。；;]*?(男性|男主|阴茎|龟头|射精|男女双方|精液)[^，。；;]*/g, '')
+      .replace(/；?男女双方全裸/g, '')
+      .replace(/；?全员全裸/g, '')
+      .replace(/；?两位女性全裸/g, isLesbian ? '；两位女性全裸' : '；女性全裸');
+  };
+
+  const beats = rawBeats.map((b) => ({
+    ...b,
+    prompt: femaleOnlyCleaning(b.prompt),
+  }));
+
+  const needNudity = 主题是否需要显式裸体(主题);
+  const needMale = !isSolo && !isLesbian && 主题是否需要显式男性主体(主题);
+  const titleEn = englishThemeText(主题.title);
+  const scenarioEn = englishThemeText(主题.scenario);
+  const subjectDefs: string[] = ['subject_definitions:'];
+  subjectDefs.push(
+    '<Subject 1> is @Woman <Picture 1> — an adult woman; preserve only her facial features, hairstyle, and hair color; body shape, outfit, and environment follow the shot text.',
+  );
+  let subjectNo = 2;
+  if (needMale) {
+    subjectDefs.push(
+      `<Subject ${subjectNo}> is @Man <Picture 2> — an adult man, 25–35, athletic; do not feature his face in close-ups.`,
+    );
+    subjectNo += 1;
+    if (主题.multiRef) {
+      subjectDefs.push(
+        `<Subject ${subjectNo}> is @Woman 2 <Picture 3> — an adult woman; preserve only her facial features, hairstyle, and hair color.`,
+      );
+      subjectNo += 1;
+    }
+  } else if (isLesbian || (主题.multiRef && !isAlien)) {
+    subjectDefs.push(
+      `<Subject ${subjectNo}> is @Woman 2 <Picture 2> — an adult woman; preserve only her facial features, hairstyle, and hair color.`,
+    );
+    subjectNo += 1;
+  } else if (isAlien) {
+    subjectDefs.push(
+      `<Subject ${subjectNo}> is @Entity — tentacle/alien creature generated from text only; it uses no reference image.`,
+    );
+    subjectNo += 1;
+  }
+  subjectDefs.push(
+    `<Subject ${subjectNo}> is @Scene <Picture ${subjectNo}> — ${scenarioEn}`,
+  );
+  subjectDefs.push('(If a referenced Picture is not uploaded, generate that subject from text.)');
+
+  const lead = isLesbian
+    ? '<Subject 1> and <Subject 2>, two women'
+    : needMale
+      ? (主题.multiRef ? '<Subject 1>, <Subject 2>, and <Subject 3>' : '<Subject 1> and <Subject 2>')
+      : '<Subject 1>';
+  const summary: string[] = [
+    'summary:',
+    `[reference generation] ${lead} in "${titleEn}": ${scenarioEn}`,
+    isSolo ? 'The scene features one consenting adult.' : isLesbian ? 'Both participants are consenting adult women.' : 'Both participants are consenting adults.',
+    isAlien ? 'Alien, tentacle, or other non-human elements follow the shot description and are not bound to a reference image.' : '',
+    needMale
+      ? 'Wardrobe is staged: Shots 1–3 retain the theme outfits; from Shot 4 onward the man is nude and leads, while the woman’s clothing is removed during foreplay.'
+      : '',
+    'No on-screen text, subtitles, captions, logos, or watermarks.',
+  ].filter(Boolean);
+
+  const retention: string[] = [
+    'retention_analysis:',
+    '<Subject 1> <Picture 1>: fully_preserved — facial features, hairstyle, and hair color remain consistent; do not copy the reference outfit, pose, or composition.',
+  ];
+  if (needMale) {
+    retention.push('<Subject 2> <Picture 2>: attribute_transfer — body type and wardrobe follow the shot stages; no close-up of his face.');
+  } else if (isLesbian) {
+    retention.push('<Subject 2> <Picture 2>: fully_preserved — facial features, hairstyle, and hair color remain consistent.');
+  } else if (isAlien) {
+    retention.push('<Subject 2>: tentacle/alien creature generated from text only; no reference image.');
+  }
+  retention.push(`<Subject ${subjectNo}> <Picture ${subjectNo}>: fully_preserved — scene structure and lighting atmosphere remain consistent.`);
+
+  const total = 时长;
+  const interval = total / Math.max(beats.length, 1);
+  const englishNormalized = beats.map((b) => {
+    const s = normalizeEnglishBeat(b.prompt);
+    if (!isSolo && !isLesbian) return s;
+    // Female-only themes: any male wording translated from a shared template is rewritten.
+    return s
+      .replace(/\bmen\b/gi, 'women')
+      .replace(/\bman\b/gi, 'woman')
+      .replace(/\bmale\b/gi, 'female')
+      .replace(/\b(?:penis|cock|scrotum|testicles?)\b[^,.;]*[.,;]?/gi, '');
+  });
+  const shotLines: string[] = [];
+  for (let i = 0; i < englishNormalized.length; i++) {
+    const seconds = i * interval;
+    const mins = Math.floor(seconds / 60);
+    const secs = (seconds % 60).toFixed(3).padStart(6, '0');
+    shotLines.push(`[Shot ${i + 1}] ${String(mins).padStart(2, '0')}:${secs}\n${englishNormalized[i]}`);
+  }
+
+  const description = [
+    'detailed_description:',
+    '[ABSOLUTE OUTPUT CONSTRAINT] The final video must contain no subtitles, no captions, no on-screen text, no typography, no logos, no watermarks, and no translation overlays. Do not render any spoken dialogue as written text; dialogue is audio only.',
+    `[Opening constraint] The first frame begins directly in the first shot of the scene; no static reference-image opening or freeze-frame.`,
+    `Cinematic photorealistic live-action footage, ${scenarioEn}`,
+    ...shotLines,
+  ].join('\n');
+
+  const soundscape = [
+    'overall_soundscape:',
+    isAlien
+      ? 'Ambient room tone, wet organic movement, and low creature resonance; breathing and body sounds stay in sync with the picture. No spoken dialogue.'
+      : needNudity
+        ? 'Ambient room tone, breathing, fabric rustle, and natural body-contact foley; all sounds stay in sync with the picture. No spoken dialogue and no background music.'
+        : 'Ambient room tone, breathing, soft fabric movement, and natural body foley; all sounds stay in sync with the picture. No spoken dialogue and no background music.',
+  ].join('\n');
+
+  const dialogueCount = englishNormalized.reduce((n, s) => n + countThemeDialogues(s), 0);
+  const speaker = dialogueCount > 0
+    ? 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft"}'
+    : '';
+
+  return [
+    subjectDefs.join('\n'),
+    summary.join('\n'),
+    retention.join('\n'),
+    description,
+    soundscape,
+    'non_diegetic_music: None',
+    speaker,
+  ].filter(Boolean).join('\n\n');
 }
