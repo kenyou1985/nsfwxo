@@ -133,24 +133,58 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
     })();
     return () => { cancelled = true; };
   }, [items, apiKey]);
-  // 页面刷新后继续轮询已有的 taskId，任务不会因为组件重挂载而丢失
+  // 页面刷新后继续轮询已有的 taskId，任务不会因为组件重挂载而丢失。
+  // 扫描所有主题的持久化状态（不只是当前主题），切主题也不会丢失轮询。
+  const statesRef = useRef(states);
+  useEffect(() => { statesRef.current = states; }, [states]);
+  const h3PromptsRef = useRef(h3Prompts);
+  useEffect(() => { h3PromptsRef.current = h3Prompts; }, [h3Prompts]);
   useEffect(() => {
-    const pending = Object.entries(items)
-      .filter(([, it]) => it.status === 'running' && it.taskId)
-      .map(([i, it]) => [Number(i), it.taskId!] as const);
-    if (!pending.length) return;
+    if (!apiKey) return;
+    const polling = new Map<string, string>(); // `${themeKey}:${idx}` → taskId
     let cancelled = false;
     const tick = async () => {
-      for (const [idx, tid] of pending) {
+      // 同步当前所有 running 中的任务（跨主题）。
+      Object.entries(statesRef.current).forEach(([tk, s]) => {
+        Object.entries(s.items || {}).forEach(([i, it]) => {
+          const k = `${tk}:${i}`;
+          if (it.status === 'running' && it.taskId) polling.set(k, it.taskId);
+          else polling.delete(k);
+        });
+      });
+      for (const [k, taskId] of Array.from(polling)) {
         if (cancelled) return;
+        const [themeKey, idxStr] = k.split(':');
+        const idx = Number(idxStr);
         try {
-          const st = await pollDaotaiTask(apiKey, tid);
-          const url = st.video_url || st.url || st.output?.video_url || '';
+          const st = await pollDaotaiTask(apiKey, taskId);
+          // 对齐 RunningHub 后台任务 ID：平台返回真实 ID 时替换内部 job.id。
+          const platId = st.taskId && st.taskId !== taskId ? st.taskId : taskId;
+          if (platId !== taskId) {
+            polling.set(k, platId);
+            setStates((prev) => {
+              const s = prev[themeKey];
+              if (!s?.items[idx]) return prev;
+              return { ...prev, [themeKey]: { ...s, items: { ...s.items, [idx]: { ...s.items[idx], taskId: platId } } } };
+            });
+          }
+          const url = st.video_url || st.final_url || st.url || st.output?.video_url || st.output?.final_url
+            || st.videos?.[0] || (st.images || []).find((u) => /\.(mp4|webm)(\?|$)/i.test(u)) || '';
           if (st.status === 'SUCCESS' && url) {
-            setItems(prev => ({ ...prev, [idx]: { ...prev[idx], status: 'done', url } }));
-            saveLinearVideoHistory(url, h3Prompts[idx] || '', tid, `${themeTitle || '线性分镜'} 分镜${idx + 1}`, settings.workflowId);
+            polling.delete(k);
+            setStates((prev) => {
+              const s = prev[themeKey];
+              if (!s?.items[idx]) return prev;
+              return { ...prev, [themeKey]: { ...s, items: { ...s.items, [idx]: { ...s.items[idx], status: 'done', url } } } };
+            });
+            saveLinearVideoHistory(url, h3PromptsRef.current[idx] || '', platId, `${themeTitle || '线性分镜'} 分镜${idx + 1}`, settings.workflowId);
           } else if (st.status === 'FAILED') {
-            setItems(prev => ({ ...prev, [idx]: { ...prev[idx], status: 'error', error: st.message || '视频任务失败' } }));
+            polling.delete(k);
+            setStates((prev) => {
+              const s = prev[themeKey];
+              if (!s?.items[idx]) return prev;
+              return { ...prev, [themeKey]: { ...s, items: { ...s.items, [idx]: { ...s.items[idx], status: 'error', error: st.message || '视频任务失败' } } } };
+            });
           }
         } catch {}
       }
@@ -158,7 +192,8 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
     void tick();
     const timer = setInterval(tick, 5000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [key, items, apiKey, h3Prompts, themeTitle, settings.workflowId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiKey]);
 
   const [portraits, setPortraits] = useState<(string | undefined)[]>([]);
   const abortRef = useRef(false);
@@ -276,7 +311,7 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           }
           const res = await withTimeout(submitDaotaiVideo(apiKey, prompt, {
             firstFrameUrl,
-            media: [{ type: 'reference_image', url: firstFrameUrl }],
+            media: [{ type: 'first_frame', url: firstFrameUrl }],
             workflow_id: settings.workflowId,
             target_segs: settings.targetSegs,
             no_llm: true,
@@ -308,10 +343,21 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
           if (!it.taskId) { pending++; continue; }
           try {
             const st = await pollDaotaiTask(apiKey, it.taskId);
+            // 对齐 RunningHub 后台任务 ID：平台返回真实 ID 时替换内部 job.id。
+            const platId = st.taskId && st.taskId !== it.taskId ? st.taskId : it.taskId;
+            if (platId !== it.taskId) {
+              setItems(prev => ({ ...prev, [i]: { ...prev[i], taskId: platId } }));
+            }
             if (st.status === 'SUCCESS') {
-              const url = st.video_url || st.url || st.output?.video_url || '';
+              const url = st.video_url || st.final_url || st.url || st.output?.video_url || st.output?.final_url
+                || st.videos?.[0] || (st.images || []).find((u) => /\.(mp4|webm)(\?|$)/i.test(u)) || '';
+              if (!url) {
+                // 后台成功但暂未返回视频地址（合并/落盘延迟）：保持 running，继续轮询找回。
+                pending++;
+                continue;
+              }
               setItems(prev => ({ ...prev, [i]: { ...prev[i], status: 'done', url } }));
-              saveLinearVideoHistory(url, h3Prompts[i] || '', it.taskId || '', `${themeTitle || '线性分镜'} 分镜${i + 1}`, settings.workflowId);
+              saveLinearVideoHistory(url, h3Prompts[i] || '', platId, `${themeTitle || '线性分镜'} 分镜${i + 1}`, settings.workflowId);
             } else if (st.status === 'FAILED') {
               setItems(prev => ({ ...prev, [i]: { ...prev[i], status: 'error', error: st.message || '生成失败' } }));
             } else {
@@ -448,10 +494,23 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
         </div>
       )}
       {!finalUrl && doneCount >= 2 && doneCount === panels.length && !busy && (
-        <button
-          type="button"
-          disabled={concatBusy}
-          onClick={async () => {
+        <div className="mt-3 flex gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              // 单格手动生成：只为还没有视频的分镜提交。
+              const missing = panels.map((_, i) => i).filter((i) => items[i]?.status !== 'done' || !items[i]?.url);
+              const targets = missing.length ? missing : panels.map((_, i) => i);
+              void start(targets);
+            }}
+            className="flex-1 py-2 rounded-lg bg-white border border-fuchsia-300 text-fuchsia-700 text-xs font-medium hover:bg-fuchsia-50"
+          >
+            {panels.some((_, i) => items[i]?.status !== 'done' || !items[i]?.url) ? '继续生成缺失分镜' : '重新生成全部分镜'}
+          </button>
+          <button
+            type="button"
+            disabled={concatBusy}
+            onClick={async () => {
             const urls = panels.map((_, i) => items[i]?.url).filter((u): u is string => !!u);
             if (urls.length < 2) { setError('分镜视频不足，无法合成'); return; }
             setError('');
@@ -471,10 +530,11 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
               setConcatBusy(false);
             }
           }}
-          className="w-full mt-3 py-2 rounded-lg bg-fuchsia-600 text-white text-xs font-medium hover:bg-fuchsia-700 disabled:opacity-60"
+          className="flex-1 py-2 rounded-lg bg-fuchsia-600 text-white text-xs font-medium hover:bg-fuchsia-700 disabled:opacity-60"
         >
           {concatBusy ? '合成中…' : '合成最终视频'}
-        </button>
+          </button>
+        </div>
       )}
       {finalUrl && (
         <div className="mt-3">

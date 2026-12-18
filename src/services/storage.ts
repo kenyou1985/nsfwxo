@@ -274,6 +274,10 @@ export interface RandomHistoryItem {
     h3Prompt?: string;
     /** 生成的图片 URL 列表 */
     images?: string[];
+    /** 生成的最终视频 URL */
+    videoUrl?: string;
+    /** 生成的分段视频 URL 列表 */
+    videoUrls?: string[];
   }[];
   timestamp: number;
 }
@@ -309,8 +313,12 @@ export interface StoryboardHistoryItem {
 
 const MAX_HISTORY = 200;
 
+let _idSeq = 0;
 function genId(): string {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  // 单调递增序号 + 时间戳 + 随机串：多主题同一毫秒生成时也不会撞 id，
+  // 避免两个主题的分镜图片缓存键（sb_panel_v2_<historyId>_<idx>）重叠。
+  _idSeq = (_idSeq + 1) % 1296;
+  return Date.now().toString(36) + _idSeq.toString(36).padStart(2, '0') + Math.random().toString(36).slice(2, 6);
 }
 
 function loadHistory<T>(key: string): T[] {
@@ -340,6 +348,18 @@ function saveHistory<T>(key: string, items: T[]): void {
     localStorage.setItem(key, JSON.stringify(dataToSave));
   } catch (err) {
     console.warn('[saveHistory] localStorage write failed, attempting cleanup:', err);
+    // 先释放遗留的 base64 图片缓存（可再生的 img_cache_*），再考虑压缩历史
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith('img_cache_')) continue;
+        const raw = localStorage.getItem(k) || '';
+        if (raw.includes('"dataUrl":"data:')) localStorage.removeItem(k);
+      }
+      localStorage.setItem(key, JSON.stringify(dataToSave));
+      console.warn('[saveHistory] Freed legacy image cache and saved history');
+      return;
+    } catch {}
     try {
       freeStorageSpace();
     } catch {}
@@ -430,10 +450,37 @@ export function getRandomHistory(): RandomHistoryItem[] {
   return loadHistory<RandomHistoryItem>(RANDOM_HISTORY_KEY);
 }
 
-export function addRandomHistory(item: Omit<RandomHistoryItem, 'id' | 'timestamp'>): void {
+export function addRandomHistory(item: Omit<RandomHistoryItem, 'id' | 'timestamp'>): string {
   const history = getRandomHistory();
-  history.unshift({ ...item, id: genId(), timestamp: Date.now() });
+  const id = genId();
+  history.unshift({ ...item, id, timestamp: Date.now() });
   saveHistory(RANDOM_HISTORY_KEY, history);
+  return id;
+}
+
+export function updateRandomHistoryResult(
+  historyId: string,
+  prompt: string,
+  patch: Partial<Pick<RandomHistoryItem['results'][number], 'images' | 'h3Prompt' | 'videoUrl' | 'videoUrls'>>,
+): boolean {
+  const history = getRandomHistory();
+  const target = history.find((h) => h.id === historyId);
+  if (!target) return false;
+  let changed = false;
+  const promptNorm = (prompt || '').trim();
+  for (const r of target.results || []) {
+    if ((r.prompt || '').trim() !== promptNorm) continue;
+    for (const key of ['images', 'h3Prompt', 'videoUrl', 'videoUrls'] as const) {
+      const value = patch[key];
+      if (value === undefined) continue;
+      if (JSON.stringify((r as any)[key]) !== JSON.stringify(value)) {
+        (r as any)[key] = value;
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveHistory(RANDOM_HISTORY_KEY, history);
+  return changed;
 }
 
 export function updateRandomHistoryImages(prompt: string, images: string[]): void {
@@ -516,8 +563,8 @@ export function updateStoryboardHistoryImages(
       const limited = imgs.slice(0, PER_PANEL_CAP);
       const cleaned = limited.map((img) => {
         if (!img) return img;
-        // Keep data:/blob:/http: as-is — valid <img> sources.
-        if (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http')) return img;
+        // Keep data:/blob:/http:/server-relative (/api/...) as-is — valid <img> sources.
+        if (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http') || img.startsWith('/')) return img;
         // Drop orphan hash refs from older broken migrations.
         return '';
       });
@@ -830,8 +877,8 @@ export function migrateLegacyStorageData(): { favoritesCleaned: number; storyboa
           for (const [idx, imgs] of Object.entries(h.panelImages)) {
             const cleaned = imgs.map((img) => {
               if (!img) return img;
-              // Keep data:/blob:/http: URLs as-is — these are valid <img> sources.
-              if (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http')) return img;
+              // Keep data:/blob:/http:/server-relative (/api/...) URLs as-is — these are valid <img> sources.
+              if (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http') || img.startsWith('/')) return img;
               // Anything else is a stale orphan hash from the broken
               // migration. Drop it so the generic cache fallback can
               // repopulate the panel from img_cache_${zipUrlHash}_N.
@@ -896,6 +943,10 @@ export interface RandomSession {
   // in PromptResultCard on mount.
   h3Prompts: Record<number, string>;
   genStates?: Record<number, { loading: boolean; images: string[] }>;
+  /** 当前一批抽卡任务的起始时间，用于过滤上一批任务资产 */
+  batchStartedAt?: number;
+  /** 当前批次对应的历史记录 id，后续生成的图片/视频写回该记录 */
+  activeHistoryId?: string | null;
 }
 
 export interface GeneratedCard {
@@ -1065,6 +1116,16 @@ export function addGridHistory(item: Omit<GridHistoryItem, 'id' | 'timestamp'>):
   return id;
 }
 
+export function touchGridHistory(id: string): void {
+  const history = getGridHistory();
+  const index = history.findIndex((h) => h.id === id);
+  if (index === -1) return;
+  const item = { ...history[index], timestamp: Date.now() };
+  history.splice(index, 1);
+  history.unshift(item);
+  saveHistory(GRID_HISTORY_KEY, history);
+}
+
 export function removeGridHistory(id: string): void {
   const history = getGridHistory().filter((h) => h.id !== id);
   saveHistory(GRID_HISTORY_KEY, history);
@@ -1073,6 +1134,22 @@ export function removeGridHistory(id: string): void {
 
 export function clearGridHistory(): void {
   try { localStorage.removeItem(GRID_HISTORY_KEY); } catch {}
+}
+
+export function clearGridHistoryImages(id: string): void {
+  const history = getGridHistory();
+  const index = history.findIndex((h) => h.id === id);
+  if (index === -1) return;
+  history[index] = {
+    ...history[index],
+    panelImages: undefined,
+    images: undefined,
+    zipUrl: undefined,
+    panelZipUrls: undefined,
+    panelImageCounts: undefined,
+    timestamp: Date.now(),
+  };
+  saveHistory(GRID_HISTORY_KEY, history);
 }
 
 export function updateGridHistoryImages(
@@ -1094,9 +1171,11 @@ export function updateGridHistoryImages(
       // Only keep image refs (cache keys / small refs), strip full data URLs to avoid quota overflow
       const cleaned = limited.map((img) => {
         if (!img) return img;
-        // Full data URLs are too large for localStorage - strip them
+        // Full data URLs are too large for localStorage - strip them.
+        // Keep http(s)/blob URLs and server-relative paths (daotai/MOSS images are
+        // served as `/api/daotai/image/media/...`) so they still render in history.
         if (img.startsWith('data:')) return '';
-        if (img.startsWith('blob:') || img.startsWith('http')) return img;
+        if (img.startsWith('blob:') || img.startsWith('http') || img.startsWith('/')) return img;
         return '';
       });
       // Only include panels with at least one valid ref
@@ -1112,20 +1191,25 @@ export function updateGridHistoryImages(
       }
     }
     const legacyZipUrl = zipUrl ?? history[index].zipUrl;
-    history[index] = {
+    const updatedItem: GridHistoryItem = {
       ...history[index],
       panelImages: { ...(history[index].panelImages || {}), ...normalizedPanelImages },
       images: Object.values({ ...(history[index].panelImages || {}), ...normalizedPanelImages }).flat().slice(0, 12),
       panelZipUrls: mergedPanelZipUrls,
       ...(legacyZipUrl !== undefined ? { zipUrl: legacyZipUrl } : {}),
       ...(panelImageCounts !== undefined ? { panelImageCounts } : {}),
+      timestamp: Date.now(),
     };
+    // Move the updated theme to the top; an edited/generated theme is the latest
+    // history item even when its history id was reused.
+    history.splice(index, 1);
+    history.unshift(updatedItem);
     try {
       saveHistory(GRID_HISTORY_KEY, history);
     } catch {
       // If localStorage write fails, retry without images (keep metadata only)
-      history[index] = {
-        ...history[index],
+      history[0] = {
+        ...history[0],
         panelImages: undefined,
         images: undefined,
       };

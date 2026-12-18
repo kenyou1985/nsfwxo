@@ -69,6 +69,10 @@ class Job:
             _seq = _JOB_ID_SEQ
         # 毫秒时间戳 + 进程内序号：并发提交时不会拿到同一个 taskId
         self.id = str(int(time.time() * 1000)) + f'{_seq % 1000:03d}'
+        # RunningHub 平台真实任务 ID（每段/每路 submit 返回的雪花 ID）。
+        # 前端展示、历史记录、按 ID 找回都必须用这些 ID，而不是内部 job.id，
+        # 否则和 RunningHub 后台的任务 ID 对不上。
+        self.platform_task_ids = []
         self.cfg = cfg
         self.run_dir = os.path.join(VIDEOS_DIR, time.strftime('%Y%m%d') + ''.join(_rnd.choices('0123456789', k=8)))
         os.makedirs(self.run_dir, exist_ok=True)
@@ -106,10 +110,36 @@ class Job:
     def set_status(self, s):
         with self.lock:
             self.status = s
+    def add_platform_task(self, tid):
+        """登记 RunningHub 平台任务 ID（去重），并建立 platform ID → job.id 别名。
+
+        别名让 /api/daotai/query 用平台 ID 也能查到这个 job（刷新后按平台 ID 找回）。
+        同时落盘到 run_dir/platform_task_ids.txt，后端重启后仍可恢复。
+        """
+        tid = str(tid or '')
+        if not tid:
+            return
+        with self.lock:
+            if tid in self.platform_task_ids:
+                return
+            self.platform_task_ids.append(tid)
+        try:
+            with open(os.path.join(self.run_dir, 'platform_task_ids.txt'), 'a', encoding='utf-8') as _f:
+                _f.write(tid + '\n')
+        except Exception:
+            pass
+        try:
+            RH_OPENALIAS[tid] = self.id
+        except Exception:
+            pass
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 VIDEO_JOB_LOCK = threading.Lock()
+# RunningHub 平台任务 ID → 内部 job.id 别名。
+# 前端展示/历史/找回用的是平台 ID（与 RunningHub 后台一致），
+# query/cancel/logs 用平台 ID 查询时必须能映射回 Job。
+RH_OPENALIAS = {}
 
 # ================= RunningHub 核心（开放 API 通道，改造自 rh_h3_parallel_32并发.py） =================
 HOST = 'www.runninghub.ai'
@@ -1919,7 +1949,13 @@ def submit(job, node_info_list):
                                    % (j if j is None else str(j)[:200]))
             if not (j.get('data') or {}).get('taskId'):
                 raise RuntimeError('提交失败: ' + json.dumps(j)[:300])
-            return j['data']['taskId']
+            _tid = j['data']['taskId']
+            # 记录平台真实任务 ID：前端展示/历史/找回与 RunningHub 后台保持一致。
+            try:
+                job.add_platform_task(_tid)
+            except Exception:
+                pass
+            return _tid
         except Exception as e:
             try:
                 conn.close()
@@ -2026,9 +2062,12 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
                         with WS_LOCK:
                             if url not in IMG_FOUND.get(task_id, []):
                                 IMG_FOUND.setdefault(task_id, []).append(url)
+                                # 新图到达：重置兜底计数。否则生成慢时第一张就把
+                                # 轮询次数耗光，第二张还在下载就被判 finished（只返回一张）。
+                                IMG_FOUND_WAIT[task_id] = 0
                         # 立即下载落盘（防后端重启后 outputs 通道拿不到自杀链图片）
                         try:
-                            threading.Thread(target=lambda: _img_download([url], task_id), daemon=True).start()
+                            _img_download_bg([url], task_id)
                         except Exception:
                             pass
                         continue   # 不退出：继续收集多图（batch>1），直到 execution_success
@@ -4854,6 +4893,8 @@ IMG_WAIT = {}     # 图片任务 805 失败等待计数（自杀链预期，等 
 WEB_ROOT = BASE   # 与 IMAGES_DIR/VIDEOS_DIR 对齐（backend/rh_h3_web）
 IMG_DIRS = {}     # 图片任务 task_id -> 本地产物目录（web/image/年月日+8位随机）
 IMG_SHOT = {}     # 图片任务 task_id -> 镜头前缀（批量脚本：镜头1/镜头2…，文件名前缀用）
+IMG_EXPECT = {}   # 图片任务 task_id -> 本次应生成的张数（batch>1 时不能只收到一张就结束）
+IMG_PENDING = {}  # 图片任务 task_id -> 仍在下载中的图片数（>0 时不能判 finished）
 # ===== 音频（VoxCPM2 配音）=====
 AUDIO_DIRS = {}   # 音频任务 task_id -> 产物目录（web/audio/年月日+8位随机）
 AUDIO_FOUND = {}  # 音频任务 task_id -> [urls]（WS 通道抓到）
@@ -5007,8 +5048,38 @@ def _save_state():
         except Exception as e:
             print('[state] 写 rh_state.json 失败: %s' % e)
 
+def recover_platform_aliases():
+    """启动时从各 run_dir/platform_task_ids.txt 恢复「平台任务 ID → 内部 job.id」别名。
+
+    任务级的 job.id → run_dir 映射已由 rh_openapi 状态恢复，这里补齐平台 ID 层，
+    让前端按 RunningHub 后台 ID 找回在重启后依然可用。
+    """
+    n = 0
+    for tid, ent in list(RH_OPENAPI.items()):
+        if not isinstance(ent, dict) or ent.get('kind') != 'video':
+            continue
+        jid = ent.get('job_id')
+        run_dir = ent.get('run_dir')
+        if not jid or not run_dir or not os.path.isdir(run_dir):
+            continue
+        fp = os.path.join(run_dir, 'platform_task_ids.txt')
+        if not os.path.exists(fp):
+            continue
+        try:
+            with open(fp, 'r', encoding='utf-8') as f:
+                for line in f:
+                    ptid = line.strip()
+                    if ptid:
+                        RH_OPENALIAS[ptid] = jid
+                        n += 1
+        except Exception:
+            pass
+    if n:
+        print('[state] 平台任务 ID 别名恢复完成：%d 条' % n)
+
 # 启动时立即恢复（do_POST 接到请求前 RH_OPENAPI/IMG_DIRS 必须就绪）
 _load_state()
+recover_platform_aliases()
 
 def _rh_map_ratio(size):
     s = (size or '').strip().lower()
@@ -5035,14 +5106,18 @@ def _rh_dl_ref(url):
     url = (url or '').strip()
     if not url or not (url.startswith('http://') or url.startswith('https://')):
         return None
-    fp = os.path.join(REFS_DIR, 'rh_api_ref_%d.png' % int(time.time() * 1000))
+    import uuid as _uuid
+    # 唯一文件名：并发提交多格时毫秒时间戳会撞名，后写者覆盖先写者 →
+    # A 格任务加载到 B 格首帧（视频首帧与九宫格错位）。加随机后缀并原子落盘。
+    fp = os.path.join(REFS_DIR, 'rh_api_ref_%d_%s.png' % (int(time.time() * 1000), _uuid.uuid4().hex[:10]))
     errs = []
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         data = urllib.request.urlopen(req, timeout=60).read()
         if len(data) >= 500:
-            with open(fp, 'wb') as f:
+            with open(fp + '.part', 'wb') as f:
                 f.write(data)
+            os.replace(fp + '.part', fp)
             return fp
         errs.append('短响应')
     except Exception as e:
@@ -5065,8 +5140,9 @@ def _rh_dl_ref(url):
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         data = urllib.request.urlopen(req, timeout=60, context=ctx).read()
         if len(data) >= 500:
-            with open(fp, 'wb') as f:
+            with open(fp + '.part', 'wb') as f:
                 f.write(data)
+            os.replace(fp + '.part', fp)
             _emit('  [开放API] 参考图已通过免校验通道下载: %s' % os.path.basename(fp))
             return fp
         errs.append('免校验响应过短')
@@ -5141,40 +5217,49 @@ _MOSS_CLOTH_RE = re.compile(
 def _adapt_moss_prompt(prompt):
     """MOSS is a plain-text T2I model; Krea2's [ANCHOR] wardrobe lock and safety
     clauses are counterproductive. Unwrap anchors and, when the scene explicitly
-    requests nudity/sex, drop contradictory clothing clauses and safety negations."""
+    requests nudity/sex, drop contradictory clothing clauses and safety negations.
+
+    Explicitness is judged PER LINE. A multi-panel sheet mixes clothed opening
+    tiles with explicit later ones; a global test strips the clothing clauses of
+    the clothed tiles too, which is exactly how "出场就全裸" happens (the layout
+    header alone contains the word "nude" and would flip the whole prompt)."""
     text = prompt or ''
     if not text:
         return text
-    explicit = bool(_MOSS_EXPLICIT_RE.search(text))
 
-    def _unwrap(m):
-        inner = m.group(1).strip()
-        if not explicit:
-            return inner
-        parts = []
-        for part in re.split(r"[,;]\s*", inner):
-            part = _MOSS_SAFETY_RE.sub('', part).strip()
-            if not part:
-                continue
-            if _MOSS_CLOTH_RE.search(part) and not re.search(r"\b(undress|removed|off|discarded|nude|naked|topless|bare)\b", part, re.IGNORECASE):
-                continue
-            parts.append(part)
-        return ', '.join(parts)
+    _PANEL_LINE_RE = re.compile(r"^\s*Panel\s*\d+\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\)\s*:", re.IGNORECASE)
+    _KEEP_RE = re.compile(r"\b(undress|removed|off|discarded|nude|naked|topless|bare)\b", re.IGNORECASE)
 
-    text = _MOSS_ANCHOR_RE.sub(_unwrap, text)
-    if explicit:
-        parts = []
-        for part in re.split(r"[,;]\s*", text):
-            part = _MOSS_SAFETY_RE.sub('', part).strip()
-            if not part:
-                continue
-            if _MOSS_CLOTH_RE.search(part) and not re.search(r"\b(undress|removed|off|discarded|nude|naked|topless|bare)\b", part, re.IGNORECASE):
-                continue
-            parts.append(part)
-        text = ', '.join(parts)
-    else:
-        text = _MOSS_SAFETY_RE.sub('', text)
-    text = re.sub(r"\s{2,}", ' ', text)
+    def _strip_clothes(part):
+        part = _MOSS_SAFETY_RE.sub('', part).strip()
+        if not part:
+            return ''
+        if _MOSS_CLOTH_RE.search(part) and not _KEEP_RE.search(part):
+            return ''
+        return part
+
+    def _adapt_line(line):
+        # Structured panel lines carry the per-tile wardrobe state: never strip
+        # their fields, only safety negations.
+        if _PANEL_LINE_RE.match(line):
+            return _MOSS_SAFETY_RE.sub('', line)
+        explicit = bool(_MOSS_EXPLICIT_RE.search(line))
+
+        def _unwrap(m):
+            inner = m.group(1).strip()
+            if not explicit:
+                return inner
+            return ', '.join(p for p in (_strip_clothes(x) for x in re.split(r"[,;]\s*", inner)) if p)
+
+        out = _MOSS_ANCHOR_RE.sub(_unwrap, line)
+        if explicit:
+            out = ', '.join(p for p in (_strip_clothes(x) for x in re.split(r"[,;]\s*", out)) if p)
+        else:
+            out = _MOSS_SAFETY_RE.sub('', out)
+        return out
+
+    text = '\n'.join(_adapt_line(line) for line in text.split('\n'))
+    text = re.sub(r"[ \t]{2,}", ' ', text)
     text = re.sub(r",\s*,+", ', ', text)
     return text.strip(' ,;')
 
@@ -5195,8 +5280,7 @@ def img_submit(cfg):
         if _adapted != prompt_text:
             _em('MOSS 提示词适配：移除 Krea2 安全锚点/冲突服装与否定约束')
             prompt_text = _adapted
-    wf = IMG_WF_CACHE.get(wid)
-    if not wf:
+    def _fetch_wf():
         conn = _conn()
         conn.request('POST', '/api/openapi/getJsonApiFormat',
                      json.dumps({'apiKey': api_key, 'workflowId': wid}),
@@ -5204,230 +5288,238 @@ def img_submit(cfg):
         j = json.loads(conn.getresponse().read().decode())
         if j.get('code') != 0 or not j.get('data', {}).get('prompt'):
             raise RuntimeError('拉取图片工作流失败: ' + json.dumps(j)[:200])
-        wf = json.loads(j['data']['prompt']) if isinstance(j['data']['prompt'], str) else j['data']['prompt']
-        IMG_WF_CACHE[wid] = wf
+        w = json.loads(j['data']['prompt']) if isinstance(j['data']['prompt'], str) else j['data']['prompt']
+        IMG_WF_CACHE[wid] = w
+        return w
+    wf = IMG_WF_CACHE.get(wid)
+    if not wf:
+        wf = _fetch_wf()
         _em('已拉取图片工作流 %s（%d 节点）' % (wid, len(wf)))
-    L = []
-    def push(nid, f, v):
-        L.append({'nodeId': str(nid), 'fieldName': f, 'fieldValue': v})
-    # 0) 提示词：纯 Text 节点优先（老工作流 123.text，widget 直通编码器，避免被 123:0 链接覆盖）
-    _text_injected = False
-    for _kt, _ndt in wf.items():
-        if _ndt.get('class_type') == 'Text' and 'text' in _ndt.get('inputs', {}):
-            push(_kt, 'text', prompt_text)
-            _em('注入 Text(%s).text %d 字（widget 直通，绕过链接覆盖）' % (_kt, len(prompt_text)))
-            _text_injected = True
-            break
-    # 1) 提示词：注册的 prompt_node（按 id）优先；否则按 prompt_classes（1618=TextEncodeQwenImage21 / Krea2=CLIPTextEncode）
-    k, nd = None, None
-    if _reg.get('prompt_node'):
-        k, nd = _img_find(wf, nid=_reg['prompt_node'])
-    if nd is None:
-        for _pc in _reg.get('prompt_classes', ['TextEncodeQwenImage21']):
-            k, nd = _img_find(wf, _pc)
-            if nd is not None:
+    _up_cache = {}
+    def _prepare(wf):
+        L = []
+        def push(nid, f, v):
+            L.append({'nodeId': str(nid), 'fieldName': f, 'fieldValue': v})
+        # 0) 提示词：纯 Text 节点优先（老工作流 123.text，widget 直通编码器，避免被 123:0 链接覆盖）
+        _text_injected = False
+        for _kt, _ndt in wf.items():
+            if _ndt.get('class_type') == 'Text' and 'text' in _ndt.get('inputs', {}):
+                push(_kt, 'text', prompt_text)
+                _em('注入 Text(%s).text %d 字（widget 直通，绕过链接覆盖）' % (_kt, len(prompt_text)))
+                _text_injected = True
                 break
-    if nd is None:
-        raise RuntimeError('未找到提示词节点(%s)' % ','.join(_reg.get('prompt_classes', ['TextEncodeQwenImage21'])))
-    inp = nd.get('inputs', {})
-    tf = None
-    for cand in ('text', 'prompt'):
-        if cand in inp:
-            tf = cand; break
-    if tf is None:
-        for f, v in inp.items():
-            if isinstance(v, str) and len(v) < 5000:
-                tf = f; break
-    if tf:
-        push(k, tf, prompt_text)
-        _em('注入提示词(%s) %d 字' % (tf, len(prompt_text)))
-    for _c_nid, _c_field in (_reg.get('prompt_clean') or {}).items():
-        _cn = wf.get(_c_nid)
-        if _cn and _c_field in _cn.get('inputs', {}):
-            push(_c_nid, _c_field, '')
-            _em('清残留提示词 %s.%s = ""（工作流默认固定提示词已清除，防止覆盖用户提示词）' % (_c_nid, _c_field))
-    # JjkText 兜底：部分工作流 TextEncode.prompt 被上游开关节点链接覆盖（widget 不生效），
-    # JjkText 是纯静态文本入口，注入它保证提示词真正到达编码器
-    for _kj, _ndj in wf.items():
-        if _ndj.get('class_type') == 'JjkText' and 'text' in _ndj.get('inputs', {}):
-            push(_kj, 'text', prompt_text)
-            _em('注入 JjkText(%s).text %d 字（绕过上游开关覆盖）' % (_kj, len(prompt_text)))
-            break
-    # 2) 提示词自动优化开关：QwenPERewriteT8 无独立布尔开关，transparent_rgba 是透明背景参数，
-    #    注入它会触发 121 失败（image references），故不再注入任何 QwenPE 布尔字段。
-    #    优化是否参与生成由画布连接决定（4.prompt 接 123 原文=不生效；接 121 rewritten_prompt=生效）。
-    _em('提示词优化开关: %s（QwenPE 重写由画布连接决定，不影响任务稳定性）' % ('开启' if cfg.get('optimize') else '关闭'))
-    # 3) 文生图/图生图开关（按注册 switch_class；Krea2 纯文生图无开关）
-    mode = cfg.get('mode', 't2i')
-    k3, nd3 = _img_find(wf, _reg['switch_class']) if _reg.get('switch_class') else (None, None)
-    if nd3 is not None and 'switch' in nd3.get('inputs', {}):
-        # 注意：本工作流 switch=true -> EmptySD3LatentImage（文生图）；switch=false -> TextEncode.latent（图生图，含参考图）
-        push(k3, 'switch', mode == 't2i')
-        _em('模式: %s (switch=%s)' % ('文生图' if mode == 't2i' else '图生图', mode == 't2i'))
-    # 4) 参考图（LoadImage 节点）
-    #    文生图：不注入（工作流默认占位图，如 Krea2-muse 296/297/104 已固化白底占位）
-    #    图生图：用户上传多少张就注入多少张，空槽位保留工作流默认占位图（不补中性图/不复制）
-    refs = [r for r in (cfg.get('refs') or []) if r]
-    if not _reg.get('has_ref', True):
-        _em('该工作流无参考图节点（纯文生图），跳过参考图注入')
-        refs = []
-    elif mode == 't2i':
-        refs = []   # 文生图不注入参考图节点：工作流默认已固化为白底占位图
-        _em('文生图模式：不注入参考图（工作流默认占位图）')
-    elif not refs:
-        _em('图生图模式但未上传参考图：全部槽位保留工作流默认占位图')
-    _slots = _reg.get('ref_slots') or {}
-    if _slots:
-        # API 文件接入映射：{LoadImage节点id: refs索引}，同一索引可复用上传结果
-        # （Krea2-muse 实证：296 与 104 同填图1，104 是 grounding 主图+patch source）
-        _up_cache = {}
-        for _sn, _ri in sorted(_slots.items(), key=lambda x: x[1]):
-            if _ri < 0 or _ri >= len(refs) or not refs[_ri]:
-                continue
-            _p = refs[_ri]
-            if _ri not in _up_cache:
-                if _p.startswith('api/') or _p.startswith('http'):
-                    _up_cache[_ri] = _p
+        # 1) 提示词：注册的 prompt_node（按 id）优先；否则按 prompt_classes（1618=TextEncodeQwenImage21 / Krea2=CLIPTextEncode）
+        k, nd = None, None
+        if _reg.get('prompt_node'):
+            k, nd = _img_find(wf, nid=_reg['prompt_node'])
+        if nd is None:
+            for _pc in _reg.get('prompt_classes', ['TextEncodeQwenImage21']):
+                k, nd = _img_find(wf, _pc)
+                if nd is not None:
+                    break
+        if nd is None:
+            raise RuntimeError('未找到提示词节点(%s)' % ','.join(_reg.get('prompt_classes', ['TextEncodeQwenImage21'])))
+        inp = nd.get('inputs', {})
+        tf = None
+        for cand in ('text', 'prompt'):
+            if cand in inp:
+                tf = cand; break
+        if tf is None:
+            for f, v in inp.items():
+                if isinstance(v, str) and len(v) < 5000:
+                    tf = f; break
+        if tf:
+            push(k, tf, prompt_text)
+            _em('注入提示词(%s) %d 字' % (tf, len(prompt_text)))
+        for _c_nid, _c_field in (_reg.get('prompt_clean') or {}).items():
+            _cn = wf.get(_c_nid)
+            if _cn and _c_field in _cn.get('inputs', {}):
+                push(_c_nid, _c_field, '')
+                _em('清残留提示词 %s.%s = ""（工作流默认固定提示词已清除，防止覆盖用户提示词）' % (_c_nid, _c_field))
+        # JjkText 兜底：部分工作流 TextEncode.prompt 被上游开关节点链接覆盖（widget 不生效），
+        # JjkText 是纯静态文本入口，注入它保证提示词真正到达编码器
+        for _kj, _ndj in wf.items():
+            if _ndj.get('class_type') == 'JjkText' and 'text' in _ndj.get('inputs', {}):
+                push(_kj, 'text', prompt_text)
+                _em('注入 JjkText(%s).text %d 字（绕过上游开关覆盖）' % (_kj, len(prompt_text)))
+                break
+        # 2) 提示词自动优化开关：QwenPERewriteT8 无独立布尔开关，transparent_rgba 是透明背景参数，
+        #    注入它会触发 121 失败（image references），故不再注入任何 QwenPE 布尔字段。
+        #    优化是否参与生成由画布连接决定（4.prompt 接 123 原文=不生效；接 121 rewritten_prompt=生效）。
+        _em('提示词优化开关: %s（QwenPE 重写由画布连接决定，不影响任务稳定性）' % ('开启' if cfg.get('optimize') else '关闭'))
+        # 3) 文生图/图生图开关（按注册 switch_class；Krea2 纯文生图无开关）
+        mode = cfg.get('mode', 't2i')
+        k3, nd3 = _img_find(wf, _reg['switch_class']) if _reg.get('switch_class') else (None, None)
+        if nd3 is not None and 'switch' in nd3.get('inputs', {}):
+            # 注意：本工作流 switch=true -> EmptySD3LatentImage（文生图）；switch=false -> TextEncode.latent（图生图，含参考图）
+            push(k3, 'switch', mode == 't2i')
+            _em('模式: %s (switch=%s)' % ('文生图' if mode == 't2i' else '图生图', mode == 't2i'))
+        # 4) 参考图（LoadImage 节点）
+        #    文生图：不注入（工作流默认占位图，如 Krea2-muse 296/297/104 已固化白底占位）
+        #    图生图：用户上传多少张就注入多少张，空槽位保留工作流默认占位图（不补中性图/不复制）
+        refs = [r for r in (cfg.get('refs') or []) if r]
+        if not _reg.get('has_ref', True):
+            _em('该工作流无参考图节点（纯文生图），跳过参考图注入')
+            refs = []
+        elif mode == 't2i':
+            refs = []   # 文生图不注入参考图节点：工作流默认已固化为白底占位图
+            _em('文生图模式：不注入参考图（工作流默认占位图）')
+        elif not refs:
+            _em('图生图模式但未上传参考图：全部槽位保留工作流默认占位图')
+        _slots = _reg.get('ref_slots') or {}
+        if _slots:
+            # API 文件接入映射：{LoadImage节点id: refs索引}，同一索引可复用上传结果
+            # （Krea2-muse 实证：296 与 104 同填图1，104 是 grounding 主图+patch source）
+            pass  # 复用跨次构建的上传缓存 _up_cache
+            for _sn, _ri in sorted(_slots.items(), key=lambda x: x[1]):
+                if _ri < 0 or _ri >= len(refs) or not refs[_ri]:
+                    continue
+                _p = refs[_ri]
+                if _ri not in _up_cache:
+                    if _p.startswith('api/') or _p.startswith('http'):
+                        _up_cache[_ri] = _p
+                    else:
+                        _up_cache[_ri] = _img_upload(api_key, _p) if os.path.exists(_p) else _p
+                push(_sn, 'image', _up_cache[_ri])
+                _em('参考图%d -> 节点%s（注入值 %s）' % (_ri + 1, _sn, str(_up_cache[_ri])[:60]))
+        else:
+            # 兜底：按 LoadImage 遍历顺序注入前 N 张（其他工作流保持原行为）
+            lk = 0
+            for k4, nd4 in wf.items():
+                if not _reg.get('has_ref', True):
+                    break
+                if nd4.get('class_type') == 'LoadImage' and lk < len(refs):
+                    p = refs[lk]
+                    if p.startswith('api/') or p.startswith('http'):
+                        up = p
+                    else:
+                        up = _img_upload(api_key, p) if os.path.exists(p) else p
+                    push(k4, 'image', up)
+                    _em('参考图%d -> %s（注入值 %s）' % (lk + 1, os.path.basename(p), (str(up)[:60] if up else 'None')))
+                    lk += 1
+        # 文生图：不注入 QwenPERewriteT8(121)（task 保持 auto，image 走工作流连接）。
+        # 4.5) 比例（ratio_nodes 工作流：INTConstant value，如 Krea2-muse 172/173=16:9 横屏）
+        _rp = _ratio_pair(cfg.get('ratio', ''))
+        if _reg.get('ratio_nodes') and _rp:
+            for _rn, _rv in _reg['ratio_nodes'].items():
+                _val = _rp[0] if str(_rn) == next(iter(_reg['ratio_nodes'])) else _rp[1]
+                push(_rn, 'value', _val)
+            _em('比例: %s:%s（INTConstant 注入，横屏默认16:9）' % (_rp[0], _rp[1]))
+        # 5) 比例/像素（ResolutionSelector）
+        k5, nd5 = _img_find(wf, 'ResolutionSelector')
+        if nd5 is not None:
+            inp5 = nd5.get('inputs', {})
+            if 'aspect_ratio' in inp5:
+                _ar_v = cfg.get('ratio', '9:16 (Portrait Widescreen)')
+                if _ar_v.startswith('16:9'):
+                    # 实测：注入 '16:9 (Landscape Widescreen)' 触发平台预检假成功(code=0扣费无图)；
+                    # 但注入画布枚举 '16:9 (Widescreen)' 不触发预检（已实测 805 正常），
+                    # 且画布默认可能被改（如 9:16），故横屏也显式注入枚举值保证比例正确
+                    push(k5, 'aspect_ratio', '16:9 (Widescreen)')
+                    _em('比例: 16:9 (Widescreen)（画布枚举注入，避免画布默认9:16 & 平台预检）')
                 else:
-                    _up_cache[_ri] = _img_upload(api_key, _p) if os.path.exists(_p) else _p
-            push(_sn, 'image', _up_cache[_ri])
-            _em('参考图%d -> 节点%s（注入值 %s）' % (_ri + 1, _sn, str(_up_cache[_ri])[:60]))
-    else:
-        # 兜底：按 LoadImage 遍历顺序注入前 N 张（其他工作流保持原行为）
-        lk = 0
-        for k4, nd4 in wf.items():
-            if not _reg.get('has_ref', True):
-                break
-            if nd4.get('class_type') == 'LoadImage' and lk < len(refs):
-                p = refs[lk]
-                if p.startswith('api/') or p.startswith('http'):
-                    up = p
+                    push(k5, 'aspect_ratio', _ar_v)
+                    _em('比例: %s' % _ar_v)
+            if 'megapixels' in inp5:
+                push(k5, 'megapixels', float(cfg.get('megapixels', 2)))
+                _em('像素: %.1fM' % float(cfg.get('megapixels', 2)))
+        # 5.5) 生成张数（batch_nodes：easy int value → RepeatLatentBatch.amount；batch_size_node：EmptyImage.batch_size）
+        if _reg.get('batch_nodes') or _reg.get('batch_size_node'):
+            _bn = int(cfg.get('batch', 1))
+            for _bnid in (_reg.get('batch_nodes') or []):
+                push(_bnid, 'value', _bn)
+            if _reg.get('batch_size_node'):
+                push(_reg['batch_size_node'], 'batch_size', _bn)
+            _em('生成张数: %d（batch_nodes/batch_size_node 注入）' % _bn)
+        # 6) 生成张数（EmptySD3LatentImage.batch_size）
+        k6, nd6 = _img_find(wf, 'EmptySD3LatentImage')
+        if nd6 is None:
+            k6, nd6 = _img_find(wf, 'EmptyLatentImage')
+        if nd6 is not None and 'batch_size' in nd6.get('inputs', {}):
+            push(k6, 'batch_size', int(cfg.get('batch', 1)))
+            _em('生成张数: %d' % int(cfg.get('batch', 1)))
+        # 6.5) 图生图比例：TextEncodeQwenImage21.resolution 枚举注入（0=默认/1=9:16 等，按需校准）
+        if mode == 'i2i' and cfg.get('res4') is not None:
+            for _k4, _nd4 in wf.items():
+                if _nd4.get('class_type') == 'TextEncodeQwenImage21' and 'resolution' in _nd4.get('inputs', {}):
+                    push(_k4, 'resolution', int(cfg['res4']))
+                    _em('图生图 resolution=%d（比例档位）' % int(cfg['res4']))
+        # 7) 自杀链：平台可运行版已内建（SaveImage → easy sleep → PurgeVRAM → 自杀SaveImage 类型错误报错）
+        #    检测到内建自杀链（easy sleep 节点存在）则不动主 SaveImage（保证正常出图+免扣分）；
+        #    非平台版（无内建链）则注入 filename_prefix 超长（保存失败免扣分，备用）
+        # 自杀链识别：a) easy sleep 内建链；b) 自杀 SaveImage 的 images 输入直接连接主 SaveImage 输出
+        #            （主图后必报错版：119 -> 150，150 等主图完成后收到文件名 str → AttributeError → 免扣费+有图）
+        has_suicide_chain = any(nd.get('class_type') == 'easy sleep' for nd in wf.values())
+        if not has_suicide_chain:
+            for _k9, _nd9 in wf.items():
+                if _nd9.get('class_type') in ('SaveImage', 'ComfyMathExpression'):
+                    for _f9, _v9 in (_nd9.get('inputs') or {}).items():
+                        if isinstance(_v9, list) and str(_v9[0]) in wf:
+                            _up9 = wf.get(str(_v9[0]), {})
+                            if _up9.get('class_type') == 'SaveImage':
+                                has_suicide_chain = True
+                            elif _up9.get('class_type') not in ('SaveImage',):
+                                # 两跳：上游（如 PurgeVRAM/easy sleep 等透传节点）的输入追溯到主 SaveImage
+                                for _f9b, _v9b in (_up9.get('inputs') or {}).items():
+                                    if isinstance(_v9b, list) and str(_v9b[0]) in wf and wf.get(str(_v9b[0]), {}).get('class_type') == 'SaveImage':
+                                        has_suicide_chain = True
+                                        break
+                        if has_suicide_chain:
+                            _em('自杀链已内建（主图后必报错：SaveImage→%s→SaveImage），主 SaveImage 正常出图' % _up9.get('class_type'))
+                            break
+                if has_suicide_chain:
+                    break
+        found_save = False
+        for k7, nd7 in wf.items():
+            if nd7.get('class_type') == 'SaveImage':
+                found_save = True
+                if has_suicide_chain:
+                    # 用户手动验证形态：只给自杀 SaveImage（filename_prefix != 主前缀 ComfyUI）注入超长路径，
+                    # 主 SaveImage 正常出图；119 完成后自杀 SaveImage 必保存失败报错 → 免扣费 + 拿图
+                    _pref7 = None
+                    for _f7, _v7 in (nd7.get('inputs') or {}).items():
+                        if _f7 == 'filename_prefix' and not isinstance(_v7, list):
+                            _pref7 = _v7
+                    if _pref7 != 'ComfyUI':
+                        # 自杀 SaveImage(497) 直连主图 487:1(images IMAGE)，必等主图保存完成后执行；
+                        # 注入非法外部路径 ../x*4000 → SaveImage 保存失败报错(805免扣费)，横竖屏均触发，无 easy sleep 时序竞争
+                        push(k7, 'filename_prefix', '../' + 'x' * 4000)
+                        _em('自杀链注入：%s.filename_prefix = ../x*4000（直连主图487:1 images，外部路径必报错免扣费）' % k7)
                 else:
-                    up = _img_upload(api_key, p) if os.path.exists(p) else p
-                push(k4, 'image', up)
-                _em('参考图%d -> %s（注入值 %s）' % (lk + 1, os.path.basename(p), (str(up)[:60] if up else 'None')))
-                lk += 1
-    # 文生图：不注入 QwenPERewriteT8(121)（task 保持 auto，image 走工作流连接）。
-    # 4.5) 比例（ratio_nodes 工作流：INTConstant value，如 Krea2-muse 172/173=16:9 横屏）
-    _rp = _ratio_pair(cfg.get('ratio', ''))
-    if _reg.get('ratio_nodes') and _rp:
-        for _rn, _rv in _reg['ratio_nodes'].items():
-            _val = _rp[0] if str(_rn) == next(iter(_reg['ratio_nodes'])) else _rp[1]
-            push(_rn, 'value', _val)
-        _em('比例: %s:%s（INTConstant 注入，横屏默认16:9）' % (_rp[0], _rp[1]))
-    # 5) 比例/像素（ResolutionSelector）
-    k5, nd5 = _img_find(wf, 'ResolutionSelector')
-    if nd5 is not None:
-        inp5 = nd5.get('inputs', {})
-        if 'aspect_ratio' in inp5:
-            _ar_v = cfg.get('ratio', '9:16 (Portrait Widescreen)')
-            if _ar_v.startswith('16:9'):
-                # 实测：注入 '16:9 (Landscape Widescreen)' 触发平台预检假成功(code=0扣费无图)；
-                # 但注入画布枚举 '16:9 (Widescreen)' 不触发预检（已实测 805 正常），
-                # 且画布默认可能被改（如 9:16），故横屏也显式注入枚举值保证比例正确
-                push(k5, 'aspect_ratio', '16:9 (Widescreen)')
-                _em('比例: 16:9 (Widescreen)（画布枚举注入，避免画布默认9:16 & 平台预检）')
-            else:
-                push(k5, 'aspect_ratio', _ar_v)
-                _em('比例: %s' % _ar_v)
-        if 'megapixels' in inp5:
-            push(k5, 'megapixels', float(cfg.get('megapixels', 2)))
-            _em('像素: %.1fM' % float(cfg.get('megapixels', 2)))
-    # 5.5) 生成张数（batch_nodes：easy int value → RepeatLatentBatch.amount；batch_size_node：EmptyImage.batch_size）
-    if _reg.get('batch_nodes') or _reg.get('batch_size_node'):
-        _bn = int(cfg.get('batch', 1))
-        for _bnid in (_reg.get('batch_nodes') or []):
-            push(_bnid, 'value', _bn)
-        if _reg.get('batch_size_node'):
-            push(_reg['batch_size_node'], 'batch_size', _bn)
-        _em('生成张数: %d（batch_nodes/batch_size_node 注入）' % _bn)
-    # 6) 生成张数（EmptySD3LatentImage.batch_size）
-    k6, nd6 = _img_find(wf, 'EmptySD3LatentImage')
-    if nd6 is None:
-        k6, nd6 = _img_find(wf, 'EmptyLatentImage')
-    if nd6 is not None and 'batch_size' in nd6.get('inputs', {}):
-        push(k6, 'batch_size', int(cfg.get('batch', 1)))
-        _em('生成张数: %d' % int(cfg.get('batch', 1)))
-    # 6.5) 图生图比例：TextEncodeQwenImage21.resolution 枚举注入（0=默认/1=9:16 等，按需校准）
-    if mode == 'i2i' and cfg.get('res4') is not None:
-        for _k4, _nd4 in wf.items():
-            if _nd4.get('class_type') == 'TextEncodeQwenImage21' and 'resolution' in _nd4.get('inputs', {}):
-                push(_k4, 'resolution', int(cfg['res4']))
-                _em('图生图 resolution=%d（比例档位）' % int(cfg['res4']))
-    # 7) 自杀链：平台可运行版已内建（SaveImage → easy sleep → PurgeVRAM → 自杀SaveImage 类型错误报错）
-    #    检测到内建自杀链（easy sleep 节点存在）则不动主 SaveImage（保证正常出图+免扣分）；
-    #    非平台版（无内建链）则注入 filename_prefix 超长（保存失败免扣分，备用）
-    # 自杀链识别：a) easy sleep 内建链；b) 自杀 SaveImage 的 images 输入直接连接主 SaveImage 输出
-    #            （主图后必报错版：119 -> 150，150 等主图完成后收到文件名 str → AttributeError → 免扣费+有图）
-    has_suicide_chain = any(nd.get('class_type') == 'easy sleep' for nd in wf.values())
-    if not has_suicide_chain:
-        for _k9, _nd9 in wf.items():
-            if _nd9.get('class_type') in ('SaveImage', 'ComfyMathExpression'):
-                for _f9, _v9 in (_nd9.get('inputs') or {}).items():
-                    if isinstance(_v9, list) and str(_v9[0]) in wf:
-                        _up9 = wf.get(str(_v9[0]), {})
-                        if _up9.get('class_type') == 'SaveImage':
-                            has_suicide_chain = True
-                        elif _up9.get('class_type') not in ('SaveImage',):
-                            # 两跳：上游（如 PurgeVRAM/easy sleep 等透传节点）的输入追溯到主 SaveImage
-                            for _f9b, _v9b in (_up9.get('inputs') or {}).items():
-                                if isinstance(_v9b, list) and str(_v9b[0]) in wf and wf.get(str(_v9b[0]), {}).get('class_type') == 'SaveImage':
-                                    has_suicide_chain = True
-                                    break
-                    if has_suicide_chain:
-                        _em('自杀链已内建（主图后必报错：SaveImage→%s→SaveImage），主 SaveImage 正常出图' % _up9.get('class_type'))
-                        break
-            if has_suicide_chain:
-                break
-    found_save = False
-    for k7, nd7 in wf.items():
-        if nd7.get('class_type') == 'SaveImage':
-            found_save = True
-            if has_suicide_chain:
-                # 用户手动验证形态：只给自杀 SaveImage（filename_prefix != 主前缀 ComfyUI）注入超长路径，
-                # 主 SaveImage 正常出图；119 完成后自杀 SaveImage 必保存失败报错 → 免扣费 + 拿图
-                _pref7 = None
-                for _f7, _v7 in (nd7.get('inputs') or {}).items():
-                    if _f7 == 'filename_prefix' and not isinstance(_v7, list):
-                        _pref7 = _v7
-                if _pref7 != 'ComfyUI':
-                    # 自杀 SaveImage(497) 直连主图 487:1(images IMAGE)，必等主图保存完成后执行；
-                    # 注入非法外部路径 ../x*4000 → SaveImage 保存失败报错(805免扣费)，横竖屏均触发，无 easy sleep 时序竞争
-                    push(k7, 'filename_prefix', '../' + 'x' * 4000)
-                    _em('自杀链注入：%s.filename_prefix = ../x*4000（直连主图487:1 images，外部路径必报错免扣费）' % k7)
-            else:
-                _em('无内建自杀链：注入 %s 超长文件名（兜底）' % k7)
-                push(k7, 'filename_prefix', 'x' * 4000)
-    if not found_save:
-        raise RuntimeError('未找到 SaveImage 节点（自杀链无法注入）')
-    if has_suicide_chain:
-        _em('自杀链已内建（easy sleep → PurgeVRAM → 自杀SaveImage），主 SaveImage 正常出图')
-    else:
-        _em('自杀链注入：SaveImage.filename_prefix = ../x*4000（免扣费，备用）')
-    # 8) Delay / easy sleep 节点（若有）注入延迟 30s
-    for k8, nd8 in wf.items():
-        inp8 = nd8.get('inputs', {})
-        ct = nd8.get('class_type', '')
-        if 'delay' in inp8 and ct not in ('SaveImage',) and ('Delay' in ct or 'sleep' in ct.lower()):
-            push(k8, 'delay', IMG_SUICIDE_DELAY)
-            _em('自杀链注入：%s.delay = %d（图片专用，>主图生成耗时保证自杀链在主图后触发）' % (k8, IMG_SUICIDE_DELAY))
-    if _is_consumer_cfg(cfg):
-        _cwf = copy.deepcopy(wf)
-        for _e in L:
-            _nid, _fn, _fv = str(_e.get('nodeId')), _e.get('fieldName'), _e.get('fieldValue')
-            if _fn == 'filename_prefix' and (str(_fv).startswith('../') or len(str(_fv)) > 1000):
-                continue
-            if _fn == 'delay':
-                _fv = 0
-            if _nid in _cwf and _fn:
-                _cwf[_nid].setdefault('inputs', {})[_fn] = _fv
-        _strip_suicide_nodes(_cwf)
-        _em('消费级 API：图片改用完整 workflow 并移除自杀链（正常扣费）')
-        payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'workflow': json.dumps(_cwf),
-                              'instanceType': cfg.get('instance', 'plus')})
-    else:
-        payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'nodeInfoList': L,
-                              'instanceType': cfg.get('instance', 'plus')})
+                    _em('无内建自杀链：注入 %s 超长文件名（兜底）' % k7)
+                    push(k7, 'filename_prefix', 'x' * 4000)
+        if not found_save:
+            raise RuntimeError('未找到 SaveImage 节点（自杀链无法注入）')
+        if has_suicide_chain:
+            _em('自杀链已内建（easy sleep → PurgeVRAM → 自杀SaveImage），主 SaveImage 正常出图')
+        else:
+            _em('自杀链注入：SaveImage.filename_prefix = ../x*4000（免扣费，备用）')
+        # 8) Delay / easy sleep 节点（若有）注入延迟 30s
+        for k8, nd8 in wf.items():
+            inp8 = nd8.get('inputs', {})
+            ct = nd8.get('class_type', '')
+            if 'delay' in inp8 and ct not in ('SaveImage',) and ('Delay' in ct or 'sleep' in ct.lower()):
+                push(k8, 'delay', IMG_SUICIDE_DELAY)
+                _em('自杀链注入：%s.delay = %d（图片专用，>主图生成耗时保证自杀链在主图后触发）' % (k8, IMG_SUICIDE_DELAY))
+        if _is_consumer_cfg(cfg):
+            _cwf = copy.deepcopy(wf)
+            for _e in L:
+                _nid, _fn, _fv = str(_e.get('nodeId')), _e.get('fieldName'), _e.get('fieldValue')
+                if _fn == 'filename_prefix' and (str(_fv).startswith('../') or len(str(_fv)) > 1000):
+                    continue
+                if _fn == 'delay':
+                    _fv = 0
+                if _nid in _cwf and _fn:
+                    _cwf[_nid].setdefault('inputs', {})[_fn] = _fv
+            _strip_suicide_nodes(_cwf)
+            _em('消费级 API：图片改用完整 workflow 并移除自杀链（正常扣费）')
+            payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'workflow': json.dumps(_cwf),
+                                  'instanceType': cfg.get('instance', 'plus')})
+        else:
+            payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'nodeInfoList': L,
+                                  'instanceType': cfg.get('instance', 'plus')})
+        return L, payload
+    L, payload = _prepare(wf)
     for attempt in range(1, 6):
         try:
             conn = _conn()
@@ -5445,6 +5537,7 @@ def img_submit(cfg):
                 os.makedirs(_d, exist_ok=True)
                 IMG_DIRS[tid] = _d
                 IMG_SHOT[tid] = (cfg.get('shot_tag') or '').strip()
+                IMG_EXPECT[tid] = max(1, int(cfg.get('batch', 1) or 1))
                 _em('已提交图片任务 id: %s' % tid)
                 _em('图片产物目录: web/image/%s/' % os.path.basename(_d))
                 # 提交即启动 WS 抓主图（响应自带 netWssUrl，不再依赖 outputs 轮询 804，
@@ -5460,6 +5553,13 @@ def img_submit(cfg):
                                      daemon=True).start()
                     _em('提交响应缺 netWssUrl，已启动 outputs 轮询兜底（804 阶段补获 WS 或直取直链）...')
                 return tid, _logs, nw
+            _msg = str(j.get('msg') or '')
+            if j.get('code') == 803 and 'NODE_INFO_MISMATCH' in _msg:
+                _em('工作流节点已变更(%s)，刷新图片工作流 %s 并重建注入参数后重试...' % (_msg[:160], wid))
+                wf = _fetch_wf()
+                _em('已刷新图片工作流 %s（%d 节点）' % (wid, len(wf)))
+                L, payload = _prepare(wf)
+                continue
             raise RuntimeError('提交失败: ' + json.dumps(j)[:300])
         except Exception as e:
             _em('提交异常(%s)，%d 秒后重试 (第%d/5次)...' % (e, 2 * attempt, attempt))
@@ -5503,6 +5603,30 @@ def _img_download(urls, task_id):
     """把生成的图片下载保存到 web/image/年月日+8位随机数/。
     返回 (remote_urls, local_urls, local_thumbs)；local_urls 为 web/ 根下的相对路径（供下载），
     local_thumbs 为缩略图（宽320 JPEG，供前端列表显示，防止 CDN 大图直链导致浏览器内存过高）。"""
+    with WS_LOCK:
+        IMG_PENDING[task_id] = IMG_PENDING.get(task_id, 0) + 1
+    try:
+        return _img_download_inner(urls, task_id)
+    finally:
+        with WS_LOCK:
+            IMG_PENDING[task_id] = max(0, IMG_PENDING.get(task_id, 1) - 1)
+
+
+def _img_download_bg(urls, task_id):
+    """后台下载（WS 多图场景）：先登记 pending 再起线程，
+    保证 img_poll 在「已拿到直链、文件还没落盘」的窗口里不会提前判 finished。"""
+    with WS_LOCK:
+        IMG_PENDING[task_id] = IMG_PENDING.get(task_id, 0) + 1
+    def _run():
+        try:
+            _img_download_inner(urls, task_id)
+        finally:
+            with WS_LOCK:
+                IMG_PENDING[task_id] = max(0, IMG_PENDING.get(task_id, 1) - 1)
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _img_download_inner(urls, task_id):
     out, local, th = [], [], []
     _d = IMG_DIRS.get(task_id)
     if not _d:
@@ -5584,13 +5708,39 @@ def img_poll(task_id, api_key):
         if _d0 and os.path.isdir(_d0):
             _f0 = sorted(f for f in os.listdir(_d0)
                          if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and '_thumb.' not in f)
-            if _f0:
+            # batch>1 时不能只收到一张就判 finished：等齐应生成的张数。
+            # WS 结束（IMG_DONE）时图片下载线程可能还差最后一张，给 2 次宽限；
+            # 兜底窗口：单图约 24s，多图约 60s。
+            _exp0 = max(1, int(IMG_EXPECT.get(task_id, 1) or 1))
+            _w0 = IMG_FOUND_WAIT.get(task_id, 0)
+            _limit0 = 3 if _exp0 <= 1 else 12
+            _grace0 = _w0 - _limit0
+            _done0 = IMG_DONE.get(task_id) and _grace0 >= 2
+            # batch>1：收到至少一张后仍缺图时，绝不在没有 IMG_DONE 的情况下提前结束。
+            # 多给 12 次（约 60s）宽限，让第二张下载/落盘完成；只有持续无新增
+            # 图片才兜底结束（_w0 在每张新图到达时被重置）。
+            _partial0 = _exp0 > 1 and 0 < len(_f0) < _exp0
+            if _partial0 and not _done0 and _w0 < _limit0 * 2:
+                IMG_FOUND_WAIT[task_id] = _w0 + 1
+                return 'running', None, None, None, logs
+            # 还有图片在下载线程里（WS 已拿到直链但文件未落盘）时绝不能判 finished：
+            # 否则 batch=2 只返回已落盘的第一张，第二张下载完时任务已经被判定结束。
+            _pending0 = IMG_PENDING.get(task_id, 0)
+            # 下载线程异常卡死时的硬兜底（约 2 分钟），避免任务永远 running。
+            if _pending0 > 0 and _w0 > 24:
+                _pending0 = 0
+            if _f0 and _pending0 <= 0 and (len(_f0) >= _exp0 or _done0 or _w0 >= _limit0):
                 _lus = ['/' + os.path.relpath(os.path.join(_d0, f), WEB_ROOT).replace(os.sep, '/') for f in _f0]
                 _ths = [os.path.splitext(u)[0] + '_thumb.jpg' for u in _lus]
+                if len(_f0) < _exp0:
+                    _emit('[图片] 任务 %s 只收到 %d/%d 张，兜底结束' % (task_id[-6:], len(_f0), _exp0))
                 return 'finished', list(_lus), list(_lus), _ths, logs
+            IMG_FOUND_WAIT[task_id] = _w0 + 1
+            return 'running', None, None, None, logs
         # WS 仍在收图（batch>1 多图）时先不结束，等 execution_success/监听结束再 finished；
-        # IMG_FOUND_WAIT >=3（约24s）兜底：即使未收到 success/error 也结束
-        if task_id in IMG_FOUND and not IMG_DONE.get(task_id) and IMG_FOUND_WAIT.get(task_id, 0) < 3:
+        # 兜底：单图约24s，多图等更久（新图到达时计数会重置），即使未收到 success/error 也结束
+        _exp1 = max(1, int(IMG_EXPECT.get(task_id, 1) or 1))
+        if task_id in IMG_FOUND and not IMG_DONE.get(task_id) and IMG_FOUND_WAIT.get(task_id, 0) < (3 if _exp1 <= 1 else 12):
             IMG_FOUND_WAIT[task_id] = IMG_FOUND_WAIT.get(task_id, 0) + 1
             return 'running', None, None, None, logs
         urls, local_urls, th = _img_download(IMG_FOUND.get(task_id) or [], task_id)
@@ -6072,6 +6222,7 @@ def job_snapshot(job):
         return {
             'id': job.id,
             'status': job.status,
+            'platform_task_ids': list(job.platform_task_ids),
             'cfg': {k: job.cfg.get(k) for k in
                     ('workflow_id', 'mode', 'duration', 'resolution', 'instance', 'concurrency')
                     if k in job.cfg},

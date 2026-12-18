@@ -59,9 +59,13 @@ def _video_ref_value(u: str):
             _ext = 'png' if 'png' in _hdr else 'jpg' if ('jpeg' in _hdr or 'jpg' in _hdr) else 'webp' if 'webp' in _hdr else 'png'
             _ud = os.path.abspath(os.path.join(rh.WEB_ROOT, 'image', '_uploads'))
             os.makedirs(_ud, exist_ok=True)
-            _fp = os.path.join(_ud, 'video_ref_%s.%s' % (int(time.time() * 1000), _ext))
-            with open(_fp, 'wb') as _f:
+            # 唯一文件名：并发提交多格时，毫秒时间戳会撞名互相覆盖，
+            # 导致 A 格任务读到 B 格的首帧（视频首帧与九宫格错位）。
+            _fp = os.path.join(_ud, 'video_ref_%s_%s.%s' % (int(time.time() * 1000), uuid.uuid4().hex[:10], _ext))
+            _tmp = _fp + '.part'
+            with open(_tmp, 'wb') as _f:
                 _f.write(_b64.b64decode(_data))
+            os.replace(_tmp, _fp)   # 原子落盘：读方不会读到半个文件
             return _fp
         except Exception:
             return None
@@ -94,8 +98,11 @@ def _video_refs(body: dict):
             mu = str(m.get('url') or '')
             if not (mu and m.get('type') in ('first_frame', 'reference_image')):
                 continue
-            # 不按 URL 去重：九宫格逐格任务会把同一格重复填满 5 个参考槽，
-            # 去重会导致只有 ref_0 有图，其余槽沿用画布默认参考图。
+            # firstFrameUrl 与 media 常常是同一张首帧；只注入一次，避免同一格
+            # 重复占满多个参考槽（Pika 会因此把首帧当重复参考，输出首帧漂移/重复）。
+            if str(mu) in seen:
+                continue
+            seen.add(str(mu))
             rf = _video_ref_value(mu)
             if rf:
                 refs.append(rf)
@@ -309,6 +316,14 @@ async def query_task(request: Request):
     tid = str(body.get('taskId') or body.get('task_id') or '')
     ent = rh.RH_OPENAPI.get(tid)
     if not ent:
+        # 前端展示/历史/找回用的是 RunningHub 平台任务 ID（与后台一致）；
+        # 平台 ID 先经别名映射回内部 job.id，再查 RH_OPENAPI。
+        _alias_jid = rh.RH_OPENALIAS.get(tid)
+        if _alias_jid:
+            ent = rh.RH_OPENAPI.get(_alias_jid)
+            if not ent:
+                ent = {'kind': 'video', 'job_id': _alias_jid}
+    if not ent:
         return {'status': 'FAILED', 'message': 'unknown taskId: ' + tid}
     if ent['kind'] == 'image':
         try:
@@ -337,6 +352,16 @@ async def query_task(request: Request):
         return {'status': 'FAILED', 'message': 'job lost（容器已重启且 run_dir 也不在了）'}
     snap = rh.job_snapshot(job)
     stt = snap.get('status')
+    # 平台任务 ID（与 RunningHub 后台一致）：前端用它显示/写历史/找回。
+    _ptids = snap.get('platform_task_ids') or []
+
+    def _with_ids(d):
+        if _ptids:
+            d = dict(d)
+            d['taskId'] = _ptids[0]
+            d['platform_task_ids'] = list(_ptids)
+        return d
+
     if stt == 'finished' and snap.get('final_url'):
         _dir = os.path.basename(job.run_dir) if job.run_dir else ''
         _fname = os.path.basename(snap['final_url'])
@@ -362,11 +387,11 @@ async def query_task(request: Request):
             pass
         # 去重，保持顺序
         _videos = list(dict.fromkeys(_videos))
-        return {'status': 'SUCCESS', 'video_url': u, 'final_url': u,
+        return _with_ids({'status': 'SUCCESS', 'video_url': u, 'final_url': u,
                 'videos': _videos, 'segments': _segments,
                 'prompt': (job.cfg or {}).get('global_prompt') or '',
                 'output': {'video_url': u, 'final_url': u, 'videos': _videos, 'segments': _segments},
-                'url': u}
+                'url': u})
     if stt == 'finished' and not snap.get('final_url'):
         # 段视频已落盘但合并失败：直接在这里补一次 ffmpeg 合并
         try:
@@ -431,12 +456,12 @@ async def query_task(request: Request):
                         })
         except Exception:
             pass
-        _resp = {'status': 'FAILED', 'message': _msg, 'reason': _reason[:500] if _reason else ''}
+        _resp = _with_ids({'status': 'FAILED', 'message': _msg, 'reason': _reason[:500] if _reason else ''})
         if _segs:
             _resp['segments'] = _segs
             _resp['message'] = '%s | 兜底：已返回 %d 段分段视频（多段合成失败时仍可单独播放/下载）' % (_msg, len(_segs))
         return _resp
-    return {'status': 'PROCESSING', 'taskId': tid}
+    return _with_ids({'status': 'PROCESSING', 'taskId': tid})
 
 
 
@@ -450,9 +475,12 @@ async def cancel_video(request: Request):
     tid = str(body.get('taskId') or body.get('task_id') or '')
     prompt = str(body.get('prompt') or '')
     job = None
+    _alias_jid = rh.RH_OPENALIAS.get(tid) if tid else None
     if tid and tid in rh.RH_OPENAPI:
         ent = rh.RH_OPENAPI.get(tid) or {}
         job = rh.JOBS.get(ent.get('job_id'))
+    elif _alias_jid:
+        job = rh.JOBS.get(_alias_jid)
     if job is None:
         for j in list(rh.JOBS.values()):
             if not prompt:
@@ -480,6 +508,9 @@ async def video_logs(request: Request):
         return JSONResponse(status_code=400, content={'error': 'bad json'})
     tid = str(body.get('taskId') or body.get('task_id') or '')
     ent = rh.RH_OPENAPI.get(tid)
+    if not ent and tid in rh.RH_OPENALIAS:
+        _jid = rh.RH_OPENALIAS.get(tid)
+        ent = rh.RH_OPENAPI.get(_jid) or {'kind': 'video', 'job_id': _jid}
     if not ent or ent.get('kind') != 'video':
         return JSONResponse(status_code=404, content={'error': 'unknown taskId: ' + tid})
     job = rh.JOBS.get(ent['job_id'])
@@ -677,32 +708,39 @@ async def split_grid(request: Request):
         return JSONResponse(status_code=400, content={'error': f'图片读取失败: {e}'})
 
     w, h = im.size
-    g = im.convert('L')
-    px = g.load()
-    # 缩略采样检测白色分隔线
-    step_x = max(1, w // 300)
-    step_y = max(1, h // 300)
-    def is_white(x, y):
-        return px[x, y] > 238
-    v_lines, h_lines = [], []
-    for x in range(0, w, step_x):
-        n = sum(1 for y in range(0, h, step_y) if is_white(x, y))
-        if n / max(1, len(range(0, h, step_y))) > 0.65:
-            v_lines.append(x)
-    for y in range(0, h, step_y):
-        n = sum(1 for x in range(0, w, step_x) if is_white(x, y))
-        if n / max(1, len(range(0, w, step_x))) > 0.65:
-            h_lines.append(y)
-    def groups(arr):
-        out = []
-        for n in arr:
-            if not out or n - out[-1] > max(4, step_x):
-                out.append(n)
-        return out
-    cols = max(1, len(groups(v_lines)) - 1)
-    rows = max(1, len(groups(h_lines)) - 1)
-    if not (4 <= cols * rows <= 12):
-        cols, rows = 3, 3
+    # 前端已知分镜布局（4/6/9/12 格）时直接采用，避免白色分隔线漏检
+    # 把 12 宫格误判成 3×3、只裁出 9 个首帧。
+    hint_cols = int(body.get('cols') or 0)
+    hint_rows = int(body.get('rows') or 0)
+    if hint_cols > 0 and hint_rows > 0 and 4 <= hint_cols * hint_rows <= 12:
+        cols, rows = hint_cols, hint_rows
+    else:
+        g = im.convert('L')
+        px = g.load()
+        # 缩略采样检测白色分隔线
+        step_x = max(1, w // 300)
+        step_y = max(1, h // 300)
+        def is_white(x, y):
+            return px[x, y] > 238
+        v_lines, h_lines = [], []
+        for x in range(0, w, step_x):
+            n = sum(1 for y in range(0, h, step_y) if is_white(x, y))
+            if n / max(1, len(range(0, h, step_y))) > 0.65:
+                v_lines.append(x)
+        for y in range(0, h, step_y):
+            n = sum(1 for x in range(0, w, step_x) if is_white(x, y))
+            if n / max(1, len(range(0, w, step_x))) > 0.65:
+                h_lines.append(y)
+        def groups(arr):
+            out = []
+            for n in arr:
+                if not out or n - out[-1] > max(4, step_x):
+                    out.append(n)
+            return out
+        cols = max(1, len(groups(v_lines)) - 1)
+        rows = max(1, len(groups(h_lines)) - 1)
+        if not (4 <= cols * rows <= 12):
+            cols, rows = 3, 3
 
     out_dir = os.path.join(rh.IMAGES_DIR, 'grid_' + uuid.uuid4().hex[:10])
     os.makedirs(out_dir, exist_ok=True)

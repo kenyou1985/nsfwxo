@@ -410,7 +410,8 @@ export function useTaskManager({
   }, []);
 
   // 3. Poll a single task
-  const pollTask = useCallback(async (task: QueuedTask) => {
+  const pollTask = useCallback(async (_task: QueuedTask) => {
+    let task = _task;
     const currentApiKey = apiKeyRef.current;
     if (!currentApiKey || !task.taskId) return;
 
@@ -423,6 +424,19 @@ export function useTaskManager({
       if (task.workflowType === 'daotai-img' || task.workflowType === 'daotai-video') {
         try {
           const data = await pollDaotaiTask(currentApiKey, task.taskId);
+          // 对齐 RunningHub 后台任务 ID：后端返回平台真实任务 ID 时替换内部 job.id，
+          // 之后展示、历史、找回都用与后台一致的 ID。
+          if (data.taskId && data.taskId !== task.taskId) {
+            const _ptid = data.taskId;
+            setTasks((prev) =>
+              prev.map((t) => (t.id === task.id ? { ...t, taskId: _ptid } : t))
+            );
+            persistTask({ id: task.id, taskId: _ptid, prompt: task.prompt, workflowType: task.workflowType,
+              workflowIdOverride: task.workflowIdOverride, nodeInfoList: task.nodeInfoList, timestamp: Date.now(),
+              zipUrl: task.zipUrl, storyboardInfo: task.storyboardInfo, source: task.source,
+              themeTitle: task.themeTitle, panelNumber: task.panelNumber, daotaiConfig: task.daotaiConfig });
+            task = { ...task, taskId: _ptid };
+          }
           if (data.status === 'PROCESSING') {
             setTasks((prev) =>
               prev.map((t) => (t.id === task.id ? { ...t, status: 'RUNNING' } : t))
@@ -437,6 +451,16 @@ export function useTaskManager({
             const images = data.images || data.thumbs || data.output?.images || [];
             const isVideo = task.workflowType === 'daotai-video';
             const videoUrl = data.video_url || data.final_url || data.url || data.output?.video_url || data.output?.final_url || '';
+            if (!isVideo && images.length === 0) {
+              // 后端报成功但图片还没落盘（WS 落盘与状态之间有时间差）：
+              // 不能当成“已完成但没图”直接丢掉，否则刷新/断线后这次结果永久丢失。
+              // 保持 RUNNING，下一轮继续按 taskId 查询，直到本地目录出现图片。
+              setTasks((prev) =>
+                prev.map((t) => (t.id === task.id ? { ...t, status: 'RUNNING' } : t))
+              );
+              onTaskStatusChangeRef.current?.(task.id, 'RUNNING');
+              return;
+            }
             const finishedImages = isVideo
               ? (videoUrl ? [videoUrl] : images)
               : images;
@@ -1205,8 +1229,23 @@ export function useTaskManager({
               const videoUrl = data?.daotaiData?.video_url || data?.daotaiData?.final_url || data?.daotaiData?.url || data?.daotaiData?.output?.video_url || data?.daotaiData?.output?.final_url || '';
               task.status = 'FINISHED';
               task.images = task.workflowType === 'daotai-video' && videoUrl ? [videoUrl] : images;
+              if (task.workflowType === 'daotai-img' && images.length === 0) {
+                // 后端刚报 SUCCESS 但图片还没落盘：保持运行中继续轮询，不要当成已完成丢弃。
+                task.status = 'RUNNING';
+                restoredTasks.push(task);
+                immediatePollTasks.push(task);
+                inFlightRef.current.add(task.id);
+                continue;
+              }
               unpersistTask(task.id);
               restoredTasks.push(task);
+              // 刷新后找回：任务在后台已完成，但页面刷新丢了结果。
+              // 必须把 images 重新注册回 FinishedTaskImagesContext，并补存历史，
+              // 否则九宫格/线性分镜永远收不到这批图片。
+              if (task.workflowType === 'daotai-img' && images.length > 0) {
+                onTaskImagesReadyRef.current?.(task.id, images, task.storyboardInfo ?? undefined, task.zipUrl ?? undefined);
+              }
+              onTaskCompleteRef.current?.(task, task.elapsedSeconds || 0);
               continue;
             }
             // Set QUEUEING initially — polling interval will skip it while we extract images

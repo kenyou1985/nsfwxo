@@ -109,6 +109,23 @@ export function createRecord(
   };
 }
 
+/** 清理遗留的 base64 img_cache_* 缓存，给 localStorage 历史腾出空间。 */
+function cleanupLegacyImageCache(): number {
+  let freed = 0;
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith('img_cache_')) continue;
+      const raw = localStorage.getItem(key) || '';
+      if (raw.includes('"dataUrl":"data:')) {
+        freed += raw.length * 2;
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {}
+  return freed;
+}
+
 export function saveRecord(record: HistoryRecord): void {
   // Strip data URLs from the record — they are retrieved from zip URL via cache on demand.
   // This prevents localStorage QuotaExceededError.
@@ -128,14 +145,23 @@ export function saveRecord(record: HistoryRecord): void {
       return true;
     } catch (e) {
       if (e instanceof DOMException && e.name === 'QuotaExceededError') {
-        // Evict oldest records until it fits
-        if (recordsToSave.length > 1) {
-          recordsToSave.splice(1); // Keep the new record, evict all old ones first
+        // 先清理旧的 base64 图片缓存（可再生数据），别让缓存把历史记录逐条挤掉
+        try {
+          if (cleanupLegacyImageCache() > 0) {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(recordsToSave));
+            return true;
+          }
+        } catch {}
+        // Evict oldest records ONE BY ONE until it fits. Previously we dropped
+        // every old record at once (splice(1)), which collapsed the whole
+        // history to a single entry after one quota overflow.
+        while (recordsToSave.length > 1) {
+          recordsToSave.pop(); // oldest is at the end (newest unshifted to front)
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(recordsToSave));
             return true;
           } catch {
-            // Still too large even with only 1 record — record itself is the problem
+            // still too large — evict one more
           }
         }
         console.warn('Failed to save history (quota exceeded even after eviction):', e);
@@ -205,7 +231,25 @@ export function renameRecord(id: string, newName: string): void {
 export function saveTaskToHistory(task: QueuedTask): void {
   if (task.status !== 'FINISHED') return;
   const records = getRecords();
-  if (task.taskId && records.some((r) => r.taskId === task.taskId)) return;
+  if (task.taskId && records.some((r) => r.taskId === task.taskId)) {
+    // 记录已存在：如果它是“有任务无图片”的空记录（之前 SUCCESS 早于落盘时写入的），
+    // 现在有了图片就补回去，否则历史里永远是一张空卡片。
+    if (task.taskId && (task.images || []).length > 0) {
+      let changed = false;
+      for (const r of records) {
+        if (r.taskId !== task.taskId) continue;
+        if ((r.images || []).length === 0 && r.workflowType !== 'daotai-video') {
+          r.images = task.images!;
+          if (!r.zipUrl) r.zipUrl = task.images![0] || null;
+          changed = true;
+        }
+      }
+      if (changed) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(records)); } catch {}
+      }
+    }
+    return;
+  }
 
   const images = task.images || [];
 

@@ -71,7 +71,7 @@ EN_STYLES: Tuple[str, ...] = (
 
 # ── 服装 / 配饰名词（长词优先匹配）──────────────────────────────────────────
 ZH_GARMENTS: Tuple[str, ...] = (
-    "浴袍", "睡袍", "浴巾", "浴衣", "睡衣", "居家服", "家居服", "和服", "旗袍",
+    "浴袍", "睡袍", "浴巾", "浴衣", "睡衣", "居家服", "家居服", "和服", "旗袍", "汉服",
     "衬衫", "衬衣", "polo衫", "T恤", "背心", "胸衣", "文胸", "胸罩", "抹胸",
     "毛衣", "针织衫", "西装", "职业装", "女仆装", "白大褂", "护士服", "护士装",
     "警服", "警察制服", "空姐制服", "空姐装", "军装", "学生制服", "水手服",
@@ -89,7 +89,7 @@ ZH_GARMENTS: Tuple[str, ...] = (
 )
 
 EN_GARMENTS: Tuple[str, ...] = (
-    "robe", "bathrobe", "kimono", "nightgown", "pajamas", "pyjamas", "sleepwear",
+    "robe", "bathrobe", "kimono", "yukata", "hanbok", "sari", "qipao", "cheongsam", "hanfu", "tunic", "nightgown", "pajamas", "pyjamas", "sleepwear",
     "shirt", "blouse", "t-shirt", "tank top", "bra", "bikini top", "crop top",
     "sweater", "cardigan", "suit", "blazer", "uniform", "maid outfit",
     "lab coat", "nurse uniform", "police uniform", "flight attendant uniform",
@@ -419,7 +419,8 @@ def _zh_modifier_span(text: str, noun_start: int) -> Tuple[int, str]:
 
 
 def _zh_color_of(run: str) -> str:
-    for color in ZH_COLORS:
+    # Longest match wins so "深紫色" / "浅紫色" are not truncated to "紫色".
+    for color in sorted(ZH_COLORS, key=len, reverse=True):
         if color in run:
             return color
     return ""
@@ -665,7 +666,12 @@ def enforce_outfit_lock(text: str, lock: OutfitLock) -> Tuple[str, List[str]]:
                 conflicts.append(f"「{noun}」款式漂移：{local_style} → {canonical_style}")
                 new_run = new_run.replace(local_style, canonical_style, 1)
             elif not local_style:
-                if local_color and canonical_color and local_color == canonical_color:
+                # Do not duplicate a style already written right before the
+                # color word (e.g. "宽宽松松紫色浴衣" + canonical "宽松").
+                _ctx = result[max(0, run_start - 6):run_start]
+                if canonical_style in _ctx:
+                    pass
+                elif local_color and canonical_color and local_color == canonical_color:
                     new_run = new_run.replace(local_color, local_color + canonical_style, 1)
                 else:
                     new_run = canonical_style + new_run
@@ -851,6 +857,166 @@ def _expand_allowed(allowed: Iterable[str]) -> Set[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 4.5) 中英服装颜色对齐（中文 scene_description 为权威）
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM 生成 storyboard panel 时，中文 scene_description 和英文 image_prompt
+# 是分开写的，常出现「中文写紫色浴衣、英文写成 ivory-cream yukata」的颜色漂移。
+# 下游虽然分别锁了中文和英文，但两套锁彼此独立，英文锁以英文首现颜色为锚，
+# 中文改了颜色也同步不过去。这里统一以中文提示词为准，把英文 image_prompt
+# 中对应服装前的颜色改写为中文明示的颜色。
+ZH_COLOR_TO_EN: Dict[str, str] = {
+    "白色": "white", "黑色": "black", "红色": "red", "蓝色": "blue",
+    "绿色": "green", "黄色": "yellow", "橙色": "orange", "粉色": "pink",
+    "紫色": "purple", "金色": "gold", "银色": "silver", "灰色": "gray",
+    "米色": "beige", "棕色": "brown", "咖啡色": "brown", "酒红色": "burgundy",
+    "藏青色": "navy blue", "藏蓝色": "navy blue", "墨绿色": "dark green",
+    "浅蓝色": "light blue", "浅蓝": "light blue", "深蓝色": "navy blue",
+    "深蓝": "dark blue", "裸色": "nude", "透明": "transparent",
+    "米白色": "off-white", "香槟色": "champagne", "象牙白": "ivory",
+    "浅灰色": "light gray", "深灰色": "dark gray", "浅粉色": "light pink",
+    "深红色": "dark red", "天蓝色": "sky blue", "军绿色": "army green",
+    "卡其色": "khaki", "奶油色": "cream", "燕麦色": "oatmeal",
+    "深紫色": "deep purple", "浅紫色": "lavender", "银白色": "silver-white",
+    "暗红色": "dark red", "正红色": "crimson red", "玫瑰色": "rose",
+    "裸粉色": "nude pink", "蜜桃色": "peach", "海蓝色": "ocean blue",
+    "酒红": "burgundy", "深绿": "dark green", "浅绿": "light green",
+    "浅紫": "light purple", "深紫": "deep purple",
+}
+
+_FALLBACK_ZH_GARMENT_EN: Dict[str, str] = {
+    "浴衣": "yukata", "和服": "kimono", "汉服": "hanfu", "旗袍": "qipao",
+    "浴袍": "bathrobe", "睡袍": "robe", "浴巾": "bath towel", "睡衣": "pajamas",
+    "衬衫": "shirt", "T恤": "t-shirt", "毛衣": "sweater", "连衣裙": "dress",
+    "裙子": "dress", "短裙": "short skirt", "迷你裙": "mini skirt",
+    "长裙": "long dress", "吊带裙": "slip dress", "西装": "suit",
+    "外套": "coat", "大衣": "coat", "风衣": "trench coat", "夹克": "jacket",
+    "制服": "uniform", "女仆装": "maid outfit", "泳衣": "swimsuit",
+    "泳装": "swimsuit", "比基尼": "bikini", "内衣": "lingerie",
+    "文胸": "bra", "胸罩": "bra", "内裤": "panties", "丁字裤": "thong",
+    "丝袜": "stockings", "长筒袜": "stockings", "连裤袜": "pantyhose",
+    "高跟鞋": "high heels", "凉鞋": "sandals", "木屐": "geta sandals",
+    "靴子": "boots", "帽子": "hat", "手套": "gloves", "长手套": "long gloves",
+    "围巾": "scarf", "领带": "necktie", "领结": "bow tie", "丝带": "ribbon",
+    "薄纱": "sheer tulle", "短裤": "shorts", "长裤": "pants", "牛仔裤": "jeans",
+    "紧身衣": "bodysuit", "连体衣": "bodysuit", "运动服": "tracksuit",
+    "职业装": "professional suit", "护士服": "nurse uniform", "白大褂": "lab coat",
+    "学生制服": "sailor uniform", "水手服": "sailor uniform",
+}
+
+# 英文颜色词 + 深浅修饰；按「一整段颜色短语」匹配，避免
+# “ivory-cream yukata” 只替换 cream 后留下 “ivory-purple yukata”。
+_EN_COLOR_TOKEN = (
+    r"(?:white|black|red|blue|green|pink|purple|gold|golden|silver|grey|gray|"
+    r"beige|brown|cream|ivory|navy|teal|burgundy|crimson|scarlet|coral|peach|"
+    r"mint|olive|maroon|champagne|rose|magenta|violet|indigo|khaki|tan|emerald|"
+    r"ruby|sapphire|charcoal|azure|lavender|lilac|nude|off-white|silver-white)"
+)
+_EN_COLOR_MOD = r"(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby)"
+_EN_COLOR_RUN_RE = re.compile(
+    rf"\b(?:{_EN_COLOR_MOD}[\s-]+)?{_EN_COLOR_TOKEN}(?:[\s-]+{_EN_COLOR_TOKEN}){{0,2}}\b",
+    re.IGNORECASE,
+)
+
+
+def _zh_garment_to_en_map() -> Dict[str, str]:
+    mapping = dict(_FALLBACK_ZH_GARMENT_EN)
+    try:
+        from app.services.theme_costume_canon import EN_GARMENT
+        for zh, en in EN_GARMENT.items():
+            if zh and en:
+                mapping.setdefault(zh, en)
+    except Exception:
+        pass
+    return mapping
+
+
+def _find_en_color_phrase(text: str, noun_start: int) -> Optional[Tuple[int, int, str]]:
+    """Find the color phrase immediately preceding ``text[noun_start]``."""
+    clause_start = 0
+    for i in range(noun_start - 1, max(-1, noun_start - 120), -1):
+        if text[i] in ",.;\n":
+            clause_start = i + 1
+            break
+    win_start = max(clause_start, noun_start - 90)
+    window = text[win_start:noun_start]
+    matches = list(_EN_COLOR_RUN_RE.finditer(window))
+    for m in reversed(matches):
+        gap = window[m.end():]
+        if len(gap) <= 40 and re.fullmatch(r"[\sA-Za-z0-9-]*", gap) and len(gap.split()) <= 4:
+            return win_start + m.start(), win_start + m.end(), m.group(0)
+    return None
+
+
+def align_en_outfit_colors_to_zh(
+    panels: List[dict],
+    zh_field: str = "scene_description",
+    en_field: str = "image_prompt",
+) -> List[str]:
+    """Make English garment colors follow the Chinese description per panel.
+
+    Only replaces a color phrase sitting right before the matching English
+    garment noun (or inserts the Chinese color when the English garment has no
+    color), so unrelated objects/garments are never touched.
+    """
+    conflicts: List[str] = []
+    garment_map = _zh_garment_to_en_map()
+    if not panels:
+        return conflicts
+    for idx, panel in enumerate(panels):
+        zh = str(panel.get(zh_field) or "")
+        en = str(panel.get(en_field) or "")
+        if not zh or not en:
+            continue
+        pairs: Dict[str, str] = {}
+        for noun, _rs, _ns, _ne, run in _zh_mentions(zh):
+            color_zh = _zh_color_of(run)
+            if not color_zh:
+                continue
+            en_noun = garment_map.get(noun)
+            if not en_noun:
+                continue
+            pairs.setdefault(en_noun, color_zh)
+        for en_noun, color_zh in pairs.items():
+            wanted = ZH_COLOR_TO_EN.get(color_zh)
+            if not wanted:
+                continue
+            pat = re.compile(r"\b" + re.escape(en_noun) + r"\b", re.IGNORECASE)
+            pieces: List[str] = []
+            last = 0
+            pos = 0
+            changed = False
+            while True:
+                m = pat.search(en, pos)
+                if not m:
+                    break
+                found = _find_en_color_phrase(en, m.start())
+                if found:
+                    s, e, phrase = found
+                    if phrase.lower().replace("-", " ") != wanted.lower().replace("-", " "):
+                        conflicts.append(
+                            f"panel {idx + 1} / {en_field}: '{en_noun}' 颜色对齐中文提示词: '{phrase}' → '{wanted}'"
+                        )
+                        pieces.append(en[last:s])
+                        pieces.append(wanted)
+                        last = e
+                        changed = True
+                else:
+                    conflicts.append(
+                        f"panel {idx + 1} / {en_field}: '{en_noun}' 缺少颜色，补入中文提示词颜色: '{wanted}'"
+                    )
+                    pieces.append(en[last:m.start()])
+                    pieces.append(wanted + " ")
+                    last = m.start()
+                    changed = True
+                pos = m.end()
+            if changed:
+                pieces.append(en[last:])
+                en = re.sub(r"\s{2,}", " ", "".join(pieces)).strip()
+        panel[en_field] = en
+    return conflicts
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 5) 对外入口
 # ─────────────────────────────────────────────────────────────────────────────
 def enforce_outfit_consistency(
@@ -879,6 +1045,13 @@ def enforce_outfit_consistency(
     allowed = _expand_allowed(allowed_garments) if allowed_garments else None
 
     for field in fields:
+        # Align English garment colors to the Chinese description BEFORE the
+        # English outfit lock is built, so the lock anchors on the corrected
+        # colors instead of the LLM's drifted English colors.
+        if field == "image_prompt" and "scene_description" in fields:
+            all_conflicts.extend(
+                align_en_outfit_colors_to_zh(panels, "scene_description", "image_prompt")
+            )
         texts = [str(p.get(field) or "") for p in panels]
         if not any(texts):
             continue
@@ -908,5 +1081,10 @@ def enforce_outfit_consistency(
                 )
             if new_text != original:
                 p[field] = new_text
+
+    if "scene_description" in fields and "image_prompt" in fields:
+        all_conflicts.extend(
+            align_en_outfit_colors_to_zh(panels, "scene_description", "image_prompt")
+        )
 
     return panels, all_conflicts

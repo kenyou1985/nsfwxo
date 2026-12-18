@@ -31,5 +31,6 @@ test_det16_4seg_1route.py
 
 # 本地临时截图/调试产物（不入库）
 .tmp_shots/
+.artifacts/
 scripts/_tmp_*
 src/data/_head_themeLibrary.ts

@@ -13,7 +13,7 @@ export interface GridTemplate {
 }
 
 // 分类：都市夜景 / 自然野外 / 猎奇恐怖 / 凌羞露出 / 角色扮演 / 运动健身 / 著名景点
-export const GRID_TEMPLATES: GridTemplate[] = [
+const RAW_GRID_TEMPLATES: GridTemplate[] = [
   // ═══════════════════════════════════════════════════════════════════════════
   // 分类：都市夜景（10个）
   // ═══════════════════════════════════════════════════════════════════════════
@@ -2503,3 +2503,146 @@ export const GRID_TEMPLATES: GridTemplate[] = [
     ]
   },
 ];
+
+
+
+const BACK_VIEW_ZH =
+  '【第4镜 · 背后低位仰拍近景· 展示】成年女性背对镜头弯腰前倾，臀部与阴部清晰朝向镜头，双腿微张，近景特写，镜头从下方向上仰拍；保持同一人物、场景、光线与服装/裸露连续性，不插入。';
+const ROLE_LOCK_EN =
+  'Anatomical role lock: both are adult. The adult man is the insertive partner and the adult woman is the receiving partner. His erect penis enters her vagina; her vulva/buttocks and body receive him; her face, hair and body remain female. Never show the adult man being penetrated, never show a penis entering a man\'s anus, never swap their roles or sexes, and never show the woman with a penis.';
+
+const BACK_VIEW_EN =
+  'Vertical tight low-angle close-up from behind, camera positioned below the hips and tilted upward: the adult woman is bent forward with her back to the camera, buttocks and vulva clearly presented toward the lens, legs slightly parted; explicit anatomical detail, same character identity, location, lighting and wardrobe/nudity continuity as the other panels, no penetration and no other person blocking the view.';
+
+const hasAdultMan = (t: GridTemplate): boolean =>
+  /\b(?:man|men|male|boyfriend|guy)\b/i.test(t.basePrompt);
+
+const hasTwoWomen = (t: GridTemplate): boolean =>
+  /\b(?:two|2|both)\s+(?:young\s+)?(?:asian\s+)?women\b|\blesbian\b|\btwo\s+female\b/i.test(t.basePrompt);
+
+const sceneSurfacePattern = /\b(?:bed|table|desk|counter|floor|mat|rug|sofa|couch|bench|pool edge|rock|ground|stage|backdrop|mirror|railing|saddle|sand|boat|seat|barre)\b/gi;
+const sceneSupportPattern = /\b(?:table|desk|chair|sofa|couch|bench|seat|rock|crate|wall|pillar|window ledge|pool edge|bed|mat|backdrop|door frame|door|mirror|railing|pole|column|barre)\b/gi;
+const extractSceneProps = (t: GridTemplate): [string, string] => {
+  const source = `${t.basePrompt} ${t.panels.map((p) => p.image_prompt).join(' ')}`;
+  const unique = (re: RegExp): string[] => {
+    const found: string[] = [];
+    for (const m of source.matchAll(re)) {
+      const word = m[0].toLowerCase();
+      if (!found.includes(word)) found.push(word);
+    }
+    return found;
+  };
+  const supports = unique(sceneSupportPattern);
+  const surfaces = unique(sceneSurfacePattern);
+  const prop1 = supports.find((p) => !/^(?:floor|ground)$/.test(p)) || surfaces.find((p) => !/^(?:floor|ground)$/.test(p)) || supports[0] || surfaces[0] || 'nearest surface';
+  const prop2 = surfaces.find((p) => p !== prop1) || surfaces[0] || 'floor';
+  return [prop1, prop2];
+};
+
+// ── 主题剧情/对白 ────────────────────────────────────────────────────
+// 只按本主题的场景文本匹配「道具/活动」，不为某个主题写专用分支。
+// 前两格是正常剧情（拍照、问租、交谈…），台词贴合主题、与情色无关。
+const TOPIC_SCRIPT: Array<{ re: RegExp; zhAction: string; enAction: string; zhLine: string; enLine: string }> = [
+  { re: /camera|photograph|photo shoot|lens|flash|softbox|tripod|backdrop|studio|拍摄|拍照|相机|镜头|闪光|摄影/i, zhAction: '男人举着相机调整角度和灯光，女人按他的指示摆姿势', enAction: 'the man raises the camera and adjusts the angle and lighting while the woman poses as he directs', zhLine: '看镜头，肩膀放松一点。', enLine: 'Look at the lens, relax your shoulders.' },
+  { re: /\brent\b|\blandlord\b|\btenant\b|\blease\b|\bdeposit\b|房租|房东|房客|租金|押金/i, zhAction: '男人拿着钥匙和账单站在门口，女人开门请他进来谈', enAction: 'the man stands at the doorway holding keys and a bill while the woman opens the door and lets him in to talk', zhLine: '这个月的房租，怎么说？', enLine: 'About this month\'s rent, what do you say?' },
+  { re: /office|desk|boss|secretary|interview|work|办公室|老板|秘书|面试|工作/i, zhAction: '男人坐在办公桌后翻看文件，女人站在桌前汇报', enAction: 'the man sits behind the desk reviewing documents while the woman stands before it giving a report', zhLine: '把材料放到桌上。', enLine: 'Put the papers on the desk.' },
+  { re: /doctor|patient|clinic|hospital|诊室|医生|病人|医院/i, zhAction: '男人穿着白大褂听诊，女人坐在检查床边回答', enAction: 'the man in a white coat listens with a stethoscope while the woman sits on the exam bed answering', zhLine: '哪里不舒服？', enLine: 'Where does it hurt?' },
+  { re: /police|officer|suspect|interrogat|审讯|警察|嫌疑人/i, zhAction: '男人把卷宗摊在桌上，女人坐在对面', enAction: 'the man spreads the case file on the table while the woman sits across from him', zhLine: '那天晚上你在哪里？', enLine: 'Where were you that night?' },
+  { re: /maid|master|butler|别墅|女仆|主人|管家/i, zhAction: '女人端着托盘走进客厅，男人坐在沙发上放下茶杯', enAction: 'the woman carries a tray into the living room while the man on the sofa sets down his teacup', zhLine: '先生，茶来了。', enLine: 'Your tea, sir.' },
+  { re: /mechanic|garage|\bcar\b|修理工|车库|汽车/i, zhAction: '男人从车底滑出，擦着手上的机油，女人递上账单', enAction: 'the man slides out from under the car wiping grease from his hands while the woman hands him the invoice', zhLine: '这车还能修好吗？', enLine: 'Can this car still be fixed?' },
+  { re: /chef|kitchen|restaurant|厨师|后厨|餐厅/i, zhAction: '男人在灶台前翻锅，女人在旁切配食材', enAction: 'the man works a pan at the stove while the woman chops ingredients beside him', zhLine: '火候到了，装盘。', enLine: 'It\'s ready, plate it.' },
+  { re: /painter|artist|canvas|画家|画室|画布/i, zhAction: '男人握着画笔退后打量画布，女人坐在模特台上保持姿势', enAction: 'the man steps back from the canvas holding his brush while the woman holds her pose on the model stand', zhLine: '别动，就这个姿势。', enLine: 'Hold still, exactly like that.' },
+  { re: /trainer|client|gym|workout|fitness|教练|学员|健身房|训练/i, zhAction: '男人示范动作，女人跟着调整呼吸和姿势', enAction: 'the man demonstrates the movement while the woman follows, adjusting her breathing and posture', zhLine: '再来一组，注意呼吸。', enLine: 'One more set, watch your breathing.' },
+  { re: /subway|\btrains?\b|\bbus\b|elevator|carriage|地铁|列车|车厢|公交|电梯/i, zhAction: '两人站在车厢里，女人扶着扶手，男人从旁边靠近', enAction: 'both stand in the carriage, the woman holding the rail while the man steps closer beside her', zhLine: '这趟车人真少。', enLine: 'It\'s quiet on this train.' },
+  { re: /pool|swim|beach|water|jacuzzi|poolside|泳池|游泳|沙滩|水|温泉/i, zhAction: '两人站在水边，女人伸手试水温，男人在旁看着', enAction: 'both stand at the water\'s edge, the woman dips her hand in while the man watches', zhLine: '水还挺凉的。', enLine: 'The water\'s still cold.' },
+  { re: /rope|shibari|bondage|绳|绑/i, zhAction: '男人把绳子在手里展开，女人伸出手腕', enAction: 'the man uncoils the rope in his hands while the woman offers her wrists', zhLine: '手放好，别挣。', enLine: 'Keep your hands still.' },
+];
+
+const topicScriptFor = (text: string) => TOPIC_SCRIPT.find((s) => s.re.test(text)) || null;
+
+const normalizePresetGridTemplate = (t: GridTemplate): GridTemplate => {
+  const withMan = hasAdultMan(t);
+  const twoWomen = !withMan && hasTwoWomen(t);
+  const [prop1, prop2] = extractSceneProps(t);
+  const sceneAnchor = `Use the existing ${prop1} and ${prop2} from the same location as physical anchors; do not introduce unrelated props.`;
+  const themeText = `${t.title} ${t.titleZh} ${t.description} ${t.basePrompt} ${t.panels.map((p) => `${p.scene_description} ${p.image_prompt}`).join(' ')}`;
+  const script = topicScriptFor(themeText);
+  const actionZh = script?.zhAction || '两人在同一场景里正常交谈、走动';
+  const actionEn = script?.enAction || 'both talk and move naturally through the same setting';
+  const lineZh = script?.zhLine || '';
+  const lineEn = script?.enLine || '';
+  const panel = (i: number, zhLabel: string, zh: string, en: string) => {
+    const target = t.panels[i];
+    if (!target) return;
+    target.scene_description = `【第${i + 1}镜 · ${zhLabel}】${zh}`;
+    target.image_prompt = (withMan && [5, 6, 7, 8].includes(i + 1)) ? `${en} ${sceneAnchor} ${ROLE_LOCK_EN}` : en;
+  };
+
+  // 顺序固定：第1格保留模板自己的出场建立（人物/地点/服装），
+  // 第2格贴合主题的日常互动，第3格冲突/试探，第4格背对展示，
+  // 第5格起进入性行为，第9格保留模板自己的收尾。
+  // 第1格：出场建立。模板原本的 P1 常写着「按在墙上/推到墙前」甚至已脱衣，
+  // 统一改为中性建立：场所里两人照面，衣着完整，动作贴合主题。
+  const locationZh = t.basePrompt.match(/[\u4e00-\u9fff]{2,}(?:里|内|中|上|边|旁|门口|平台|车厢|走廊|房间)/)?.[0];
+  const locationEn = (t.basePrompt.match(/(?:in|at|inside|on)\s+(?:an?\s+|the\s+)?([a-z][a-z\s,'-]{3,60}?)(?=,\s*(?:cinematic|photorealistic|8k|shallow|warm|cool|dim|soft|moonlight|neon|rain|city|leather|water)|\.)/i)?.[1] || '').trim();
+  const whereZh = locationZh ? `在${locationZh}` : '在同一场景';
+  const whereEn = locationEn ? `in the ${locationEn}` : 'in the same setting';
+  const sayZh = lineZh ? `，说：“${lineZh}”` : '';
+  const sayEn = lineEn ? `; he says "${lineEn}"` : '';
+  if (twoWomen) {
+    panel(0, '出场建立', `两名成年女性${whereZh}见面，${actionZh}，衣着完整`, `Two adult women meet ${whereEn}; ${actionEn}; fully clothed.`);
+  } else if (withMan) {
+    panel(0, '出场建立', `成年女性与成年男性${whereZh}见面，${actionZh}${sayZh}，衣着完整`, `The adult woman and adult man meet ${whereEn}; ${actionEn}${sayEn}; both fully clothed.`);
+  } else {
+    panel(0, '出场建立', `成年女性独自${whereZh}，${actionZh}，衣着完整`, `The adult woman is alone ${whereEn}; ${actionEn}; fully clothed.`);
+  }
+
+  // 第3格：拉近距离、气氛转变，仍不裸露。
+  panel(1, '拉近距离', withMan
+    ? `成年男性向前一步，两人距离拉近${sayZh}，女人抬头看他，气氛开始变化，衣着完整`
+    : '两人站得很近低声交谈，一人伸手理了理对方的头发，气氛开始变化，衣着完整',
+  withMan
+    ? `The adult man steps forward and closes the distance${sayEn}; the woman looks up at him as the mood shifts; both fully clothed.`
+    : 'The two stand close, speaking in low voices; one tucks a strand of hair behind the other\'s ear as the mood shifts; both fully clothed.');
+
+  // 第4格：冲突/试探，手抓住手腕，衣服仍在。
+  panel(2, '试探', withMan
+    ? `成年男性把成年女性抵在${prop1}旁，攥住她的手腕，衣服仍在`
+    : '一人攥住另一人的手腕，把对方抵在墙边，呼吸交缠，衣服仍在',
+  withMan
+    ? `The adult man backs the adult woman against the ${prop1}, gripping her wrist; clothes still on.`
+    : 'One grips the other\'s wrist and pins her against the wall, breath mingling; clothes still on.');
+
+  // 第5格：背对展示。
+  panel(3, '背后低位仰拍近景', '成年女性背对镜头弯腰前倾，臀部与阴部清晰朝向镜头，双腿微张，近景特写，镜头从下方向上仰拍，不插入', BACK_VIEW_EN);
+
+  if (twoWomen) {
+    panel(4, '手指插入', `一名成年女性俯身趴在${prop1}上，另一名女性从身后用手指插入她的阴部，同一场景`, `One adult woman bends over the ${prop1} while the other inserts her fingers into her wet pussy from behind; explicit fingering, same setting.`);
+    panel(5, '侧面爱抚', `两名成年女性侧躺在${prop2}上，互相亲吻并抚摸胸部、大腿和阴部，同一场景`, `The two adult women lie on their sides on the ${prop2}, kissing and caressing breasts, thighs and vulvas; explicit lesbian foreplay, same setting.`);
+    panel(6, '69互口', '两名成年女性面对面倒置呈69姿势，互相舔舐阴部，舌头接触清晰可见，同一场景', 'The two adult women lie in a 69 position and lick each other\'s vulvas, explicit tongue contact and mutual reactions; same setting, no penetration.');
+    panel(7, '磨镜', `两名成年女性在${prop1}旁阴部相贴进行磨镜，腰部有节奏地摇动，同一场景`, `The two adult women press their vulvas together beside the ${prop1} in scissoring/tribbing, hips moving rhythmically; explicit lesbian sex, same setting.`);
+  } else if (withMan) {
+    panel(4, '自慰前戏', `成年女性独自在${prop1}旁，手指揉弄阴蒂并探入体内，呼吸渐重，同一场景`, `The adult woman is alone beside the ${prop1}, her fingers circling her clit and dipping inside, breath quickening; same setting.`);
+    panel(5, '站立后入', `成年女性手扶${prop1}弯下腰，背部和臀部朝向镜头，成年男性站在她身后，先用手掌拍打她的臀部，再扣住她的腰将阴茎从后方插入她的阴道；后入式插入，交合处清晰可见，同一场景`, `The adult woman is bent forward over the ${prop1} with her back, buttocks and vulva toward the camera, hands gripping it; the adult man stands directly behind her, spanks her buttocks once with his palm, then grips her waist and inserts his erect penis into her vagina from behind; rear-entry intercourse with clear visible insertion, same setting and wardrobe continuity.`);
+    panel(6, '仰卧传教士', `成年女性仰躺在${prop2}上，双腿抬起分开，成年男性跪在她双腿之间，以传教士体位将阴茎插入她的阴道；交合处清晰，同一场景`, `The adult woman lies on her back on the ${prop2} with her knees raised and thighs parted; the adult man kneels between her legs and penetrates her vagina in missionary position; clear visible insertion, same setting and wardrobe continuity.`);
+    panel(7, '侧入抬腿', `成年女性侧身站在${prop1}旁，一只腿抬起踩在上面，成年男性站在她身侧，将阴茎从侧面插入她的阴道；侧入式插入，交合处清晰，同一场景`, `The adult woman stands sideways beside the ${prop1} with one leg lifted and supported on it; the adult man stands close at her side and inserts his erect penis into her vagina from a side angle; side-entry intercourse with visible insertion, same setting and wardrobe continuity.`);
+  } else {
+    panel(4, '手指自慰', '成年女性将手指插入阴道并揉弄阴蒂，臀部抬起，同一场景', 'The adult woman inserts her fingers into her pussy while rubbing her clitoris, hips lifting; same setting, explicit solo pleasure.');
+    panel(5, '快感加强', '成年女性继续以更深的节奏自慰，双腿分开，呼吸加重，同一场景', 'The adult woman continues masturbating with deeper finger movements, thighs parted and breathing heavier; same setting.');
+    panel(6, '自慰高潮', '成年女性加快揉弄阴蒂，背部弓起、身体颤抖，接近高潮，同一场景', 'The adult woman rubs her clitoris faster, back arching and body trembling as she nears orgasm; same setting, explicit close-up.');
+    panel(7, '余韵自慰', '成年女性放慢手指动作，双腿仍分开，呼吸沉重，皮肤泛红，同一场景', 'The adult woman slows her fingers, thighs still parted, breathing heavy and skin flushed; same setting.');
+  }
+
+  // 第9格：收尾必须是明确的性爱收束，而不是模板自带的「男人坐在沙发上玩遥控器」这类闲散画面。
+  if (twoWomen) {
+    panel(8, '潮吹收尾', '两名成年女性叠在一起，一人用手指快速抽插另一人，被插入者身体绷紧喷出透明液体，交合处特写，同一场景', 'The two adult women stacked together, one thrusting her fingers fast into the other; the receiving woman\'s body locks and she squirts clear fluid, close-up on the joined point, same setting.');
+  } else if (withMan) {
+    panel(8, '内射收尾', '成年男性保持插入成年女性体内，深深一顶后体内射精，精液从交合处溢出，交合处近景特写，两人的脸或上半身在画面内，同一场景', 'The adult man stays fully inserted in the adult woman, thrusts deep one last time and ejaculates inside her, semen overflowing at the joined point; close-up on the joined bodies with her face or upper body in frame, same setting.');
+  } else {
+    panel(8, '潮吹收尾', '成年女性手指快速揉弄并抽插，身体绷紧喷出透明液体，特写，同一场景', 'The adult woman rubs and thrusts her fingers fast, her body locking as she squirts clear fluid, close-up; same setting.');
+  }
+
+  return t;
+};
+
+export const GRID_TEMPLATES: GridTemplate[] = RAW_GRID_TEMPLATES.map(normalizePresetGridTemplate);

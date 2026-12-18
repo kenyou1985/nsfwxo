@@ -1,4 +1,4 @@
-import { buildPanelBeats, formatTime } from './themeVideoPrompt';
+import { buildLinearPanelBeats, cleanPanelText, detectLinearPanelAct, detectWardrobe, formatTime, plotDialogueLine, wardrobeWord } from './themeVideoPrompt';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 
 /**
@@ -658,8 +658,8 @@ function buildDetailedDescription(
 /** 生成 overall_soundscape 段落 */
 function buildSoundscape(r18: boolean): string {
   return r18
-    ? 'overall_soundscape: Natural ambience, breathing, fabric movement, and intimate body-contact foley; all sounds stay in sync with the picture. No extra spoken dialogue.'
-    : 'overall_soundscape: Natural ambience for the setting, subtle movement sounds, and any dialogue or vocalization described in the shots.';
+    ? 'overall_soundscape: Natural ambience, breathing, fabric movement, and intimate body-contact foley; all sounds stay in sync with the picture. Only the short lines inside <d>...</d> are spoken.'
+    : 'overall_soundscape: Natural ambience for the setting, subtle movement sounds, and the short lines inside <d>...</d>.';
 }
 
 /** 生成 non_diegetic_music 段落 */
@@ -1105,18 +1105,27 @@ export function buildPanelH3Prompt(
   const en = String(panel.image_prompt || '').replace(/\s+/g, ' ').trim();
   const text = `${zh} ${en}`.toLowerCase();
   const negatedMale = /\b(?:no|without)\s+(?:men|man|males?)\b/i.test(text)
-    || /无男性|没有男|无男伴|独自|单人/.test(zh);
+    || /无男性|没有男|无男伴|只有她|只有女性|两名女性|两个女人|女同|独自|单人/.test(zh);
   const hasMale = !negatedMale && (/男人|男性|男主|男伴|男技师|男教练|男球手|男演员|男治疗师|男同学|男同事|男医生|男秘书|男孩|男朋友|丈夫|儿子|兄弟|父亲|\bhe\b|\bhim\b|\bmale\b|\bman\b|\bmen\b|\btherapist\s+man\b/.test(text));
-  const isOral = /口交|深喉|含住|舔阴|舔弄|吞精|blowjob|fellatio|deepthroat|cunnilingus/i.test(text);
-  const isSex = isOral || /插入|抽插|内射|后入|女上|骑乘|传教士|pend|thrust|creampie|doggy|cowgirl|missionary|penetrat/i.test(text);
+  const { oral: isOral, explicit: isSex } = detectLinearPanelAct(panel);
 
   // All descriptive language is English. Chinese is allowed only inside <d> dialogue.
   const femaleDesc = /韩国|korean/.test(text) ? 'the Korean woman' : /日本|japanese/.test(text) ? 'the Japanese woman' : /中国|chinese/.test(text) ? 'the Chinese woman' : 'the East Asian woman';
   const maleDesc = /黑人|black man/.test(text) ? 'the Black man' : 'the East Asian man';
   const safeEnglish = (value: string) => value.replace(/[\u3400-\u9fff]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const sceneEn = safeEnglish(en).slice(0, 420);
-  const sceneLocation = sceneEn || 'the same location, lighting and props as the first frame';
-  const [beat1, beat2, beat3] = buildPanelBeats(panel, index, total);
+  const containsCjk = (value: string) => /[\u3400-\u9fff]/.test(value);
+  // <Subject 3> is the SCENE, not the action. Feeding the whole image_prompt in
+  // here (a) duplicated the subject line and (b) got sliced mid-word. Pull out
+  // only location-ish phrases, at a word boundary, and drop body-part/clothing
+  // fragments ("on the thighs under the gym shorts" is not a scene).
+  const enClean = cleanPanelText(safeEnglish(en));
+  const sceneCleanEn = cleanPanelText(safeEnglish(zh));
+  const locationCandidates = (enClean.match(/\b(?:in|at|inside|on)\s+(?:the|a|an)?\s*[a-z][a-z\s-]{2,60}?(?=,|\.|;|$)/gi) || [])
+    .map((s) => s.trim())
+    .filter((s) => !/penis|vagina|thrust|nudity|nude|climax|thigh|waist|hip|hips|chest|breast|breasts|arm|arms|hand|hands|leg|legs|shoulder|shoulders|neck|face|lips|mouth|back|butt|buttocks|ass|skin|shorts|shirt|pants|skirt|dress|bra|panties|underwear|clothes|clothing|knee|knees|feet|foot|stomach|belly|wrist|hair|missionary|position|penetrat|intercourse|sex\b|panic|fear|angry|nervous|trembl|breath|glanc|stare|whisper|moan|scream|cry|tears|desire|pleasure|nightgown|pajamas|pyjamas|lingerie|silk|lace|heels|coat|jacket|uniform|suit\b|tie\b|gloves|stockings|boots|robe|gown|outfit|wardrobe|wearing|dressed/i.test(s));
+  const preferredLocations = locationCandidates.filter((s) => /^(?:in|inside|at)\b/i.test(s));
+  const sceneLocation = (preferredLocations.length ? preferredLocations : locationCandidates).slice(0, 2).join(', ') || 'the same location, lighting and props as the first frame';
+  const [beat1, beat2, beat3] = buildLinearPanelBeats(panel, index, total);
   const times = [0, duration / 3, (duration * 2) / 3].map(formatTime);
 
   const phase = isFinal
@@ -1125,43 +1134,80 @@ export function buildPanelH3Prompt(
       ? 'opening — establish the participants, setting and the panel\'s specific action'
       : `middle beat ${index + 1}/${total} — continue the panel action and transition naturally into the next panel`;
   const title = safeEnglish(String(options.themeTitle || '')).slice(0, 120);
-  const panelPlot = safeEnglish(en).slice(0, 420);
+  // Keep the summary short: a plot line, never the entire panel prompt again.
+  // Prefer an English scene_description (expanded animation prompt) when present;
+  // otherwise use the cleaned English image_prompt. Strip [ANCHOR:...] first.
+  // Prefer whichever field survives as real English prose after CJK stripping.
+  const enWordCount = (t: string) => (t.match(/[A-Za-z]{2,}/g) || []).length;
+  const plotSource = enWordCount(sceneCleanEn) >= enWordCount(enClean) && enWordCount(sceneCleanEn) > 6 ? sceneCleanEn : enClean;
+  const clipAtWord = (value: string, max: number): string => {
+    if (value.length <= max) return value;
+    const cut = value.slice(0, max);
+    const space = cut.lastIndexOf(' ');
+    return `${(space > max * 0.5 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`;
+  };
+  const panelPlot = (() => {
+    const first = clipAtWord(plotSource.split(/(?<=\.)\s/)[0], 180);
+    // 去掉只剩标点的碎片（中英混杂剥离后常留下「， ， 、」），避免 summary 变成空话。
+    const cleaned = first.replace(/[\s，、,;；。.]+/g, ' ').trim();
+    if ((cleaned.match(/[A-Za-z]{2,}/g) || []).length < 3) return '';
+    return first.replace(/^[\s，、,;；。.]+|[\s，、,;；。.]+$/g, '');
+  })();
   // Never put the whole-film arc into a single panel prompt: doing so makes H3
   // jump straight to later acts (e.g. penetration during the opening dance panel).
   const storyLine = panelPlot || (title ? `${title}; the same coherent scene continues across ${total} panels` : 'the same coherent scene continues across the storyboard');
 
-  const femaleLines = isOral ? ['看着我……', '别停……', '慢一点……'] : isSex ? ['轻一点……', '再快一点……', '我要到了……'] : ['靠近一点……', '别走……', '吻我……'];
-  const finalLine = isOral ? '咽下去了……' : '别动……';
-  const line1 = femaleLines[(index + zh.length) % femaleLines.length];
-  const line2 = isFinal ? finalLine : femaleLines[(index + zh.length + 1) % femaleLines.length];
+  // 台词：非情色阶段说贴合主题的剧情对白（拍照、绑绳、开门…），进入性行为后才说情色台词。
+  // 台词已经写在每个 beat 里（剧情段是主题对白，激情段是情色对白），这里不再重复追加，
+  // 只在收尾 shot 补一句高潮/铺垫收束的台词。
+  const closingLine = isSex || isOral
+    ? isFinal
+      ? `(S1): <d>${isOral ? '咽下去了……' : '别动……'}</d>`
+      : ''
+    : '';
+  // 铺垫段：只把情绪推到临界点，让下一格的激情接得上；不写说明性文字。
+  const buildUpTail = isSex || isOral
+    ? ''
+    : index === 0
+      ? ' End on a held look and a shaky breath.'
+      : index === 1
+        ? ' End with her not pulling away, breath catching.'
+        : ' End with her wrist held, bodies nearly pressed together, breathing hard.';
 
+  // 逐人衣着状态：首帧女穿男裸时要分开描述，不能一句 "clothing/nudity state" 笼统带过。
+  const linearWardrobe = detectWardrobe(`${zh} ${en}`);
+  const womanState = wardrobeWord(linearWardrobe.woman, 'wardrobe shown in the first frame');
+  const manState = wardrobeWord(linearWardrobe.man, 'wardrobe shown in the first frame');
   const subjectLines = [
-    `<Subject 1> is @Woman <Picture 1> — ${femaleDesc} in the first frame; preserve her exact face, hair and body proportions from <Picture 1>; preserve the visible clothing/nudity state of the first frame.`,
+    `<Subject 1> is @Woman <Picture 1> — ${femaleDesc} in the first frame; preserve her exact face, hair and body proportions from <Picture 1>; preserve her visible ${womanState} of the first frame.`,
   ];
-  if (hasMale) subjectLines.push(`<Subject 2> is @Man <Picture 1> — ${maleDesc} in the first frame; preserve his face, hair and build from <Picture 1>; preserve the visible clothing/nudity state of the first frame.`);
+  if (hasMale) subjectLines.push(`<Subject 2> is @Man <Picture 1> — ${maleDesc} in the first frame; preserve his face, hair and build from <Picture 1>; preserve his ${manState} of the first frame.`);
   subjectLines.push(`<Subject 3> is @Scene — ${sceneLocation}; keep the same location, lighting and props in every shot.`);
 
-  const makeDialogue = (line: string, beats: string) => {
-    const suffix = `${femaleDesc[0].toUpperCase() + femaleDesc.slice(1)} says (S1): <d>[Chinese] ${line}</d>`;
-    return `${beats} ${suffix}`;
-  };
-  const hasDialogue = /[“"「].{1,80}[”"」]|台词[:：]/.test(zh);
+  const hasDialogue = /[“"「].{1,80}[”"」]|台词[:：]|<d>/.test(`${zh} ${en}`);
   const shots = [
     `[Shot 1] At ${times[0]}, ${beat1}`,
-    hasDialogue ? makeDialogue(line1, `[Shot 2] At ${times[1]}, ${beat2}`) : `[Shot 2] At ${times[1]}, ${beat2} No spoken dialogue in this shot.`,
-    hasDialogue ? makeDialogue(line2, `[Shot 3] At ${times[2]}, ${beat3}`) : `[Shot 3] At ${times[2]}, ${beat3} No spoken dialogue in this shot.`,
+    `[Shot 2] At ${times[1]}, ${beat2}`,
+    `[Shot 3] At ${times[2]}, ${beat3}${closingLine ? ` ${closingLine}` : ''}${buildUpTail}`,
   ];
+  const spoken = /<d>[\s\S]*?<\/d>/.test(shots.join('\n'));
+  const soundLine = spoken
+    ? `${isSex ? 'room tone, fabric friction, skin contact, breathing and synchronized vocal reactions' : 'room tone, natural ambient sounds, subtle movement and breathing'}. Only the short lines inside <d>...</d> are spoken; no narration, no gibberish.`
+    : `${isSex ? 'room tone, fabric friction, skin contact and breathing' : 'room tone, natural ambient sounds, subtle movement and breathing'} only; no spoken lines, no narration, no gibberish.`;
+  const speakerLine = hasDialogue && spoken
+    ? `\nspeaker_mapping: ${hasMale ? '{(S1): the adult woman; (S2): the adult man}' : '{(S1): the adult woman}'}`
+    : '';
 
   return `subject_definitions:
 ${subjectLines.join('\n')}
 summary:
-[reference generation] ${storyLine}. Panel ${index + 1}/${total}; ${phase}. One continuous ${duration}-second adult scene; identity, wardrobe state and location remain continuous from the first frame. No text, no subtitles, no watermark.
+[reference generation] ${storyLine}${/[.!?…]$/.test(storyLine) ? '' : '.'} Panel ${index + 1}/${total}; ${phase}. One continuous ${duration}-second scene; identity, clothing state and location remain continuous from the first frame.
 retention_analysis:
-<Subject 1> <Picture 1>: fully_preserved — face, hair, body proportions and first-frame clothing/nudity state stay consistent.
-${hasMale ? '<Subject 2> <Picture 1>: fully_preserved — face, hair, build and first-frame clothing/nudity state stay consistent.\n' : ''}<Subject 3> @Scene: fully_preserved — same location, lighting and props in every shot.
+<Subject 1> <Picture 1>: fully_preserved — face, hair, body proportions and first-frame ${womanState} stay consistent.
+${hasMale ? `<Subject 2> <Picture 1>: fully_preserved — face, hair, build and first-frame ${manState} stay consistent.\n` : ''}<Subject 3> @Scene: fully_preserved — same location, lighting and props in every shot.
 detailed_description:
 ${shots.join('\n')}
-Each shot continues the previous action; no reset, no standing introduction, no frozen frame, no repeated shot and no unrelated scene. Do NOT show a storyboard sheet, grid, borders, split screen, multiple images or written dialogue.
-overall_soundscape: room tone, fabric friction, skin contact, breathing and synchronized vocal reactions. Only dialogue inside <d>...</d> may be spoken; no improvised lines, no narrator.
+Each shot continues the previous action.
+overall_soundscape: ${soundLine}${speakerLine}
 non_diegetic_music: None`;
 }

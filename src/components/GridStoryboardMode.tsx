@@ -1,20 +1,22 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutList, Wand2, Loader2, Check, X, Film, Sparkles,
-  RotateCcw, Zap, History, Trash2, AlertCircle, ChevronDown,
+  RotateCcw, Zap, History, Trash2, ChevronDown,
   ChevronUp, ChevronLeft, ChevronRight, Grid3X3, LayoutGrid,
   BookTemplate, ArrowLeft, Settings,
   Download, Heart, Copy, RefreshCw, ZoomIn, Shuffle, XCircle,
 } from 'lucide-react';
 import { GridPanelEditor } from './GridPanelEditor';
 import { reconcileImagePromptColors } from '../utils/imagePromptColor';
+import { _ensureSync, deleteCachedStoryboardPanelImages } from '../services/imageCacheService';
 import { GRID_TEMPLATES, type GridTemplate } from '../data/gridTemplates';
 import type { GridPanel, GridHistoryItem } from '../services/storage';
 import {
-  getGridHistory, addGridHistory, removeGridHistory, clearGridHistory, updateGridHistoryImages,
+  getGridHistory, addGridHistory, touchGridHistory, removeGridHistory, clearGridHistory, clearGridHistoryImages, updateGridHistoryImages,
   getGridSession, saveGridSession, clearGridSession,
   cacheStoryboardPanelImages, getCachedStoryboardPanelImages,
   addFavorite, removeFavorite, getFavorites, isFavorited as isFavoritedFn,
+  resolvePanelImages,
   getBackendUrl,
 } from '../services/storage';
 import {
@@ -33,7 +35,7 @@ import { withQualityBoost, sanitizePromptForClip } from '../constants';
 import { normalizeMossPrompt } from '../utils/mossPrompt';
 import { WORKFLOW, uploadImage } from '../services/runninghub';
 import { composeGridStoryboard } from '../utils/gridComposite';
-import { buildGridH3VideoPrompt, buildGridCellH3Prompt } from '../services/themeVideoPrompt';
+import { buildGridH3VideoPrompt, buildGridCellH3Prompt, detectWardrobe, detectLinearPanelAct, detectLinearSexPosition } from '../services/themeVideoPrompt';
 import { VideoModelSettings, useVideoModelSettings } from './VideoModelSettings';
 import { submitDaotaiVideo, pollDaotaiTask, concatDaotaiVideos } from '../services/daotai';
 import { publishExternalVideoTask } from '../services/videoTaskBridge';
@@ -72,6 +74,120 @@ function getGridLayout(panelCount: number): { cols: number; rows: number; label:
   const cols = Math.max(2, Math.ceil(Math.sqrt(panelCount)));
   const rows = Math.ceil(panelCount / cols);
   return { cols, rows, label: `${cols}×${rows}` };
+}
+
+const PANEL_PREFIX_RE = /^\s*Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]\s*/i;
+const SHOT_PREFIX_RE = /^\s*SHOT\s*\d+\s*[—–-]\s*([^:\n]{1,100}):\s*/i;
+
+function stripPanelLabel(text: string): string {
+  let out = String(text || '').trim();
+  out = out.replace(PANEL_PREFIX_RE, '');
+  const shot = out.match(SHOT_PREFIX_RE);
+  if (shot) out = out.replace(SHOT_PREFIX_RE, `${shot[1].trim()}. `);
+  return out.trim();
+}
+
+function extractPanelBody(raw: string, panelNumber?: number): string {
+  const label = panelNumber
+    ? new RegExp(`Panel\\s*${panelNumber}(?:\\s*\\(\\s*row\\s*\\d+\\s*,\\s*column\\s*\\d+\\s*\\))?\\s*[:：]`, 'i')
+    : /Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]/i;
+  const m = raw.match(label) || raw.match(/Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]/i);
+  if (!m || m.index === undefined) return stripPanelLabel(raw);
+  const after = raw.slice(m.index + m[0].length);
+  const next = after.match(/\n\s*Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]/i);
+  return stripPanelLabel(next ? after.slice(0, next.index) : after);
+}
+
+function detectPanelPeople(text: string): number {
+  const explicit = text.match(/\b(one|two|three|four|1|2|3|4)\s+(?:person|people|persons|characters?|figures?|women|men|girls?|boys?)\b/i);
+  if (explicit) {
+    const map: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, '1': 1, '2': 2, '3': 3, '4': 4 };
+    return map[explicit[1].toLowerCase()] || 0;
+  }
+  if (/\b(couple|both people|both characters|two-shot)\b|两个人|两人|双人/i.test(text)) return 2;
+  const hasWoman = /\b(woman|female|girl|bride|actress|model|she|her)\b|女人|女性|女主/i.test(text);
+  const hasMan = /\b(man|male|boy|guy|coach|he|him|his)\b|男人|男性|男主|教练/i.test(text);
+  if (hasWoman && hasMan) return 2;
+  return hasWoman || hasMan ? 1 : 0;
+}
+
+function detectPanelShot(text: string): string {
+  const m = text.match(/\b(extreme close-up|medium close-up|medium two-shot|medium full-body|full-body|wide establishing|establishing shot|wide shot|medium shot|close-up|over-the-shoulder|side profile|rear three-quarter|three-quarter|low angle|high angle|bird['’]?s?-?eye|top-down|macro|POV)\b/i);
+  return m ? m[0] : '';
+}
+
+function detectPanelSetting(text: string): string {
+  const m = text.match(/\b(?:inside|within|in|at|on)\s+(?:the\s+|a\s+|an\s+)?[^.;,\n]{2,80}/i);
+  return m ? m[0].trim() : '';
+}
+
+function detectPanelLighting(text: string): string {
+  const m = text.match(/\b(?:warm|dim|cool|bright|soft|harsh|natural|dramatic|neon|golden|sunset|lantern|candlelight|moonlight|sunlight|low-key|high-key)\b[^.;,\n]{0,60}\b(?:light|lighting|glow|sunlight|lantern|shadow)\b[^.;,\n]*/i)
+    || text.match(/\blighting\b[^.;,\n]*/i);
+  return m ? m[0].trim() : '';
+}
+
+function structureGridPanelText(text: string, index: number, previousPeople: number): { text: string; missing: string[]; people: number } {
+  const clean = stripPanelLabel(text).replace(/\s+/g, ' ').trim();
+  const missing: string[] = [];
+  let people = detectPanelPeople(clean);
+  if (!people) {
+    people = previousPeople || 2;
+    missing.push('人物数');
+  }
+  const shot = detectPanelShot(clean);
+  if (!shot) missing.push('景别');
+  let action = clean || 'a transitional moment in the same scene';
+  if (shot && action.toLowerCase().startsWith(shot.toLowerCase())) {
+    action = action.slice(shot.length).replace(/^[\s.:：,—-]+/, '');
+  }
+  action = action.replace(/^vertical\s+medium shot,\s*/i, '').trim() || 'a transitional moment in the same scene';
+  const shotValue = shot || 'medium shot';
+  // Keep the tile line readable, like a storyboard caption ("Medium shot,
+  // woman in ... , coach ..."). Repeating "Setting:/Lighting:" in every tile
+  // re-states the same room and light 9 times and dilutes the grid
+  // instruction, so the tile only carries what is unique to it: shot + action.
+  return {
+    text: `${shotValue.charAt(0).toUpperCase()}${shotValue.slice(1)}, ${action}`,
+    missing,
+    people,
+  };
+}
+
+const GRID_PANEL_LINE_RE = /^Panel\s+\d+\s+\(row\s+\d+,\s*column\s+\d+\)\s*(?:\[[^\]]*\])?\s*:/;
+
+function validateGridPrompt(prompt: string, expectedCount: number, rows: number, cols: number): string[] {
+  const warnings: string[] = [];
+  const panelLines = prompt.split('\n').filter((line) => GRID_PANEL_LINE_RE.test(line));
+  if (panelLines.length !== expectedCount) warnings.push(`九宫格校验：Panel 数量 ${panelLines.length} ≠ ${expectedCount}`);
+  const layoutHits = prompt.match(/OUTPUT (?:LAYOUT\s*[—-]\s*MANDATORY|FORMAT):/g) || [];
+  if (layoutHits.length !== 1) warnings.push(`九宫格校验：布局说明 ${layoutHits.length} 处（应为 1 处）`);
+  if (!new RegExp(`strict ${rows} rows × ${cols} columns|strict ${cols}x${rows} grid`, 'i').test(prompt)) warnings.push(`九宫格校验：缺少 ${cols}×${rows} 布局声明`);
+  if (/SHOT\s*\d+\s*[—–-]/i.test(prompt)) warnings.push('九宫格校验：仍含旧 SHOT 头');
+  for (let i = 0; i < panelLines.length; i++) {
+    const body = panelLines[i].replace(/^Panel\s+\d+\s+\(row\s+\d+,\s*column\s+\d+\)\s*(?:\[[^\]]*\])?\s*:\s*/i, '').trim();
+    if (!body) warnings.push(`九宫格校验：第 ${i + 1} 格为空`);
+  }
+  return warnings;
+}
+
+function countStructuredGridPanels(prompt: string): number {
+  return prompt.split('\n').filter((line) => GRID_PANEL_LINE_RE.test(line)).length;
+}
+
+/**
+ * Structural gate before submitting a composite grid prompt to the image model.
+ * Prevents stale editor text / legacy builder output (e.g. 8 Panel blocks with
+ * SHOT headers, or 12-panel sheets) from being sent for a selected grid size.
+ */
+function isGridPromptStructureValid(prompt: string, expectedCount: number, rows: number, cols: number): boolean {
+  if (!prompt.trim()) return false;
+  if (countStructuredGridPanels(prompt) !== expectedCount) return false;
+  const layoutHits = prompt.match(/OUTPUT (?:LAYOUT\s*[—-]\s*MANDATORY|FORMAT):/g) || [];
+  if (layoutHits.length !== 1) return false;
+  if (!new RegExp(`strict ${rows} rows × ${cols} columns|strict ${cols}x${rows} grid`, 'i').test(prompt)) return false;
+  if (/SHOT\s*\d+\s*[—–-]/i.test(prompt)) return false;
+  return true;
 }
 
 // All available categories for built-in templates
@@ -166,11 +282,14 @@ async function cropGridCell(url: string, index = 0, cols = 3, rows = 3): Promise
 
 function dedupeGridPanels(panels: GridPanel[]): GridPanel[] {
   const seen = new Set<string>();
-  const picks = ['low-angle close-up', 'over-the-shoulder medium shot', 'tight macro detail', 'side-profile medium close-up', 'high-angle wide shot'];
+  const picks = ['a different pose and moment', 'a changed gesture and body angle', 'a new arrangement of hands and action', 'a different moment in the same sequence', 'a subtle change in expression and pose'];
   return panels.map((p, i) => {
     let img = (p.image_prompt || '').trim();
     // 每格都塞一遍 [ANCHOR] 会产生互相冲突的服装/裸露状态；逐格生成只靠参考图锁人物
     img = img.replace(/\[ANCHOR:[^\]]*\]/gi, '');
+    // 把旧 SHOT N — ...: 头化为镜头描述，不再追加 SHOT 编号头覆盖全局布局
+    const shotHeader = img.match(SHOT_PREFIX_RE);
+    if (shotHeader) img = img.replace(SHOT_PREFIX_RE, `${shotHeader[1].trim()}. `).trim();
     const hasCostume = /costume|leotard|dress|lingerie|thong|stockings|heels|tuxedo|tailcoat/i.test(img);
     if (hasCostume) img = img.replace(/\bfully nude\b/gi, 'partially undressed');
     if (i === panels.length - 1) {
@@ -178,26 +297,11 @@ function dedupeGridPanels(panels: GridPanel[]): GridPanel[] {
         .replace(/\bfacial\b/gi, 'thick white semen streaking across her cheek and open mouth')
         .replace(/tongue[^.]*\.?/gi, 'only her own tongue visible, no other person\'s tongue or mouth on her face.');
     }
-    // 每格强制不同机位/动作，避免模板库 9 格都是同一个跑步机正面
-    const variations = [
-      'SHOT 1 — WIDE ESTABLISHING: full body, entire room and furniture visible, character small in frame',
-      'SHOT 2 — MEDIUM TWO-SHOT: both people from knees up, environment visible behind them',
-      'SHOT 3 — CLOSE FACE AND SHOULDERS: emotional expression, hands near face, one single close-up only',
-      'SHOT 4 — MEDIUM SIDE PROFILE: full torso, clear body angle change, hands visible',
-      'SHOT 5 — WIDE LOW ANGLE: full body from floor level, room context visible',
-      'SHOT 6 — CONTACT DETAIL: tight close-up on hands, skin contact or clothing being pulled, no face',
-      'SHOT 7 — REAR THREE-QUARTER WIDE: full body from behind, environment visible',
-      'SHOT 8 — OVER-THE-SHOULDER MEDIUM: one person foreground shoulder, the other full torso visible',
-      'SHOT 9 — WIDE ENDING: full body, both people and entire room visible, clear ending pose',
-    ];
-    if (!/SHOT \d+ —/i.test(img)) {
-      img = `${variations[i % variations.length]}. ${img}. Unique camera angle and pose, not a duplicate of any other panel.`;
-    }
     const key = img.replace(/\s+/g, ' ').trim().toLowerCase();
     if (!key) return { ...p, image_prompt: img };
     if (!seen.has(key)) { seen.add(key); return { ...p, image_prompt: img }; }
     const extra = picks[i % picks.length];
-    return { ...p, image_prompt: `${img}, ${extra}, different framing and action from the previous panel` };
+    return { ...p, image_prompt: `${img}, ${extra}, different moment and action from the previous panel` };
   });
 }
 
@@ -258,6 +362,184 @@ const HE_CLOTHES = [
 ];
 const CLOTHING_RE = /\b(wearing|in a|in her|in his|in the|dressed in|dressed as|clothed|穿着|blouse|sweater|dress|skirt|shirt|jeans|suit|jacket|coat|lingerie|bikini|underwear|pants|t-shirt|hoodie|gown|apron|uniform|corset|silk|leather)/i;
 
+function enforceGridPanelContinuity(text: string, idx: number, total: number): string {
+  let out = text.trim();
+  if (!out || total < 9) return out;
+  const hasSexAction = /(sex|penetrat|thrust|riding|enters? her|insert|插入|进入|交合|性交|抽插)/i.test(out);
+  // 每一格都必须有人：空镜、只有道具、没有身体或脸的画面都要补回人物。
+  // 特写只允许「对着人的身体部位」并保留她的脸或上半身，不允许解剖剖面图或脱离人体的器官。
+  const hasPerson = /\b(?:woman|man|she|her|he|his|body|face|breasts?|thighs?|hips?)\b|女人|女性|男人|男性|她|他|身体|脸/i.test(out);
+  if (!hasPerson) {
+    out = `${out} The adult woman's body and her face stay in frame: ${out}`;
+  }
+  if (/(cross[- ]section|anatomical diagram|cutaway|剖面|解剖图)/i.test(out)) {
+    out = out.replace(/\b(?:cross[- ]section(?: view)?|anatomical diagram|cutaway(?: view)?)\b/gi, 'macro close-up on the joined bodies')
+      .replace(/剖面(?:图|视角)?|解剖图/g, '交合处微距特写');
+    out += ' Frame it on the two people, never as a medical diagram: her face or upper body is visible above the joined point.';
+  }
+
+  // Panel 4 (idx 3) in a 9/12-grid is a fixed passive buttocks display tile:
+  // tight rear close-up, back to camera, buttocks toward the lens, no man in frame.
+  // The video prompt later starts from this exact frame (male POV) and has the man
+  // strip any remaining clothing, crouch behind her, spank her buttocks and lick her vulva.
+  // Strip negated clauses first so "no penetration" is not read as insertion.
+  const positive = out.replace(/\b(?:no|without|never)\s+(?:[a-z]+\s+){0,3}(?:penetration|insertion|inserting|thrusting|intercourse|man'?s?\s+genitals)\b/gi, ' ');
+  if ((total === 9 || total === 12) && idx === 3) {
+    out = 'Vertical tight rear close-up from behind at hip height, male POV: the adult woman\'s buttocks fill the frame, her back fully to the camera, legs slightly apart, buttocks presented toward the lens; if any clothing covers her lower body, it is pulled down or lifted aside enough to expose her buttocks, no man in frame, no penetration, no male genitals; same character, location, lighting and wardrobe/nudity continuity as the adjacent panels.';
+  }
+
+  // Panel 6 (idx 5) in a 9-grid is the oral beat: heterosexual → fellatio with
+  // deep-throat, two women → cunnilingus, solo → clitoral masturbation.
+  // The replacement text is deliberately plain: it names only the act itself,
+  // never "no insertion / same undress state / 69 options" style boilerplate.
+  if ((total === 9 || total === 12) && idx === 5) {
+    const hasOral = /(oral|fellatio|blowjob|cunnilingus|69|lick|口交|舔)/i.test(out);
+    const hasInsertion = /(penetrat|thrust|enters? her|insert|插入|抽插)/i.test(positive);
+    const hasMale = /\b(?:man|men|he|his|him|male|guy)\b|男人|男性|男子|他/i.test(out);
+    if (!hasOral || hasInsertion) {
+      out = hasMale
+        ? `Vertical medium close-up of the adult woman on her knees, the adult man standing over her as she takes his shaft into her mouth, lips sealed around it, tongue circling the head; he gathers her hair and pushes deeper until her nose meets his pelvis, her throat working around him, saliva on her chin.`
+        : `Vertical medium close-up of the adult woman alone, lying back with her legs spread, two fingers circling her clit and dipping inside, hips rocking into her own hand.`;
+    }
+  }
+
+  // Panel 5: overhead/bird's-eye shots are often so wide that the joined
+  // bodies become tiny. Keep the overhead angle but make it a tight
+  // close-up of the point of penetration.
+  if (idx === 4 && hasSexAction && /(overhead|bird['’]?s?-?eye|top[- ]down|俯拍|鸟瞰)/i.test(out)) {
+    out = out
+      .replace(/overhead\s+bird['’]?s?-?eye\s+wide\s+shot/gi, 'tight high-angle overhead close-up')
+      .replace(/overhead\s+wide\s+shot/gi, 'tight high-angle overhead close-up')
+      .replace(/bird['’]?s?-?eye\s+wide\s+shot/gi, 'tight high-angle overhead close-up')
+      .replace(/wide shot/gi, 'medium close-up');
+    out += ' Framing is tight on the two joined bodies: hips, thighs and the point of penetration fill most of the frame, with clear visible insertion; keep the same partners, position and lighting as the adjacent panels.';
+  }
+
+  // Panel 5 fixed beat: female masturbation fitting the scene (standing in the
+  // space or lying on its surface), no male insertion and no squirting.
+  if (idx === 4 && (total === 9 || total === 12)) {
+    out = 'Vertical medium close-up of the adult woman alone, masturbating: she stands leaning back against the scene\'s railing/wall or lies back on the scene\'s bench/seat, one hand spreading her thighs, two fingers working her clit and dipping inside in a fast rhythm, her other hand on her breast, mouth open, breath ragged, hips lifting into her own hand; same character, location, lighting and wardrobe continuity as the adjacent panels, no man, no penis, no penetration, no squirting.';
+  }
+
+  // Panel 8 in a 9-grid: a reflection/expression description alone easily
+  // collapses to a solo portrait. Force the partner and the ongoing action to remain.
+  if (total === 9 && idx === 7) {
+    const hasMale = /\b(man|male|his|him|he)\b|男人|男性|男主/i.test(out);
+    const hasOngoing = /(thrust|enter|insert|riding|fuck|sex|penetrat|插入|抽插|进入)/i.test(out);
+    if (!hasMale || !hasOngoing) {
+      out += ' The same male partner from panel 7 stays in frame with her, same undress state, same ongoing sexual position and body contact; both partners together, never a solo clothed woman or an empty hallway.';
+    }
+    if (/(fully clothed|wearing|dressed|穿衣|穿着)/i.test(out)) {
+      out += ' Do not revert to clothed clothing: preserve the same nude/half-undressed state as panel 7.';
+    }
+  }
+
+  // Panel 9: the final cell must land on one explicit climax state: creampie
+  // close-up (still inserted) or oral facial. Keep it to ONE state, with the
+  // people in frame, and do not stack extra actions like pulling out.
+  if (total === 9 && idx === 8) {
+    const oralEnding = /(oral|blowjob|fellatio|suck|口交|口爆)/i.test(out);
+    if (oralEnding) {
+      out += ' Final panel: explicit oral facial climax — he ejaculates into or onto her open mouth, with visible semen on her tongue and lips; keep the same partners, action and undress state, her face clearly in frame.';
+    } else {
+      out = out
+        .replace(/\b(?:man\s+)?(?:pulls?\s+out|withdraws?|pulled\s+out|withdrawing)\b/gi, 'keeps his penis inserted')
+        .replace(/\bonto (?:her lower back|the glass|her back)[^.]*\.?/gi, 'inside her vagina');
+      out += ' Final panel: one unambiguous climax close-up with his penis still fully inserted in her vagina — he thrusts deep and ejaculates inside her, semen visibly overflowing at the joined point (creampie close-up), her face or upper body visible above the joined point; keep the same male and female partners, position and undress state. Never pull out, never withdraw before or during the shot. Do not switch to a soft afterglow, a clothed ending, or a non-explicit standing shot.';
+    }
+  }
+  return out;
+}
+
+const UNDRESS_REQUEST_RE = /脱衣|脱掉|脱下|褪下|剥去|解开|掀|撩起|全裸|裸体|赤裸|露胸|露乳|undress|strip|takes? off|pulls? off|pulls? (?:down|up|aside)|pushes? (?:it )?aside|slips? off|sliding off|slides? (?:down|off)|lift(?:s|ed)? (?:her|the) (?:skirt|dress|shirt|top)|bunched|torn|ripped|unbutton|unzip|remove[sd]? (?:her|his|the) (?:clothes|shirt|dress|bra|panties|skirt|top)|nude|naked|topless|bare breasts|half[- ]undressed/i;
+
+// Explicit acts that already imply exposed genitals, so the clothed lock must
+// stop there (genital contact, oral, insertion). Kissing/caressing alone does
+// NOT count: that is the foreplay that stays dressed.
+const EXPOSED_ACT_RE = /\b(?:oral|fellatio|blowjob|cunnilingus|69|erect penis|his penis|her vulva|her vagina|her clitoris|her clit|buttocks (?:presented|exposed|toward)|spread(?:s|ing)? her (?:thighs|legs|pussy)|fingers? (?:into|inside) her|lick(?:s|ing)? (?:her|his) (?:vulva|vagina|pussy|clit))\b|口交|舔阴|阴茎|阴道|阴部|插(?:入|进)|交合/i;
+
+/**
+ * Positive wardrobe lock for opening / foreplay tiles.
+ * The state is carried from tile to tile: 穿衣状态延续，直到剧本第一次明确脱衣
+ * 或出现裸体描述为止（脱衣后不回穿，之后的格子不再加穿衣锁）。
+ * Does not change the story and does not know any theme, location or outfit:
+ * it only states "this tile is still dressed", the same way the made-nude
+ * carry states "this tile is nude".
+ */
+function enforceEarlyPanelWardrobe(
+  text: string,
+  state: { woman: 'clothed' | 'nude' | 'unknown'; man: 'clothed' | 'nude' | 'unknown'; undressed: boolean },
+): string {
+  const out = text.trim();
+  if (!out) return out;
+  const wardrobe = detectWardrobe(out);
+  // Strip negated clauses first: "no penetration yet" must not read as insertion.
+  const positive = out.replace(/\b(?:no|without|never|not)\s+(?:[a-z]+\s+){0,3}(?:penetration|insertion|inserting|thrusting|intercourse|sex|nudity|nude|undress\w*|clothing removal)\b/gi, ' ')
+    .replace(/(?:无|没有|不|未|禁止|避免|无需|不需要)(?:任何)?(?:插入|抽插|内射|性交|做爱|口交|裸体|全裸|脱衣|露点)/g, ' ');
+  const asksUndress = UNDRESS_REQUEST_RE.test(positive)
+    // Genital contact / oral / insertion implies the undress point has passed:
+    // do not lock "fully clothed" onto an explicit sex panel.
+    || EXPOSED_ACT_RE.test(positive);
+  if (asksUndress || wardrobe.woman === 'nude' || wardrobe.man === 'nude') {
+    state.undressed = true;
+    if (wardrobe.woman === 'nude') state.woman = 'nude';
+    if (wardrobe.man === 'nude') state.man = 'nude';
+  } else {
+    // Nothing undressed yet: clothing carries forward to the next tile.
+    if (wardrobe.woman === 'clothed') state.woman = 'clothed';
+    if (wardrobe.man === 'clothed') state.man = 'clothed';
+  }
+  if (state.undressed) return out;
+
+  const hasWoman = /\b(?:woman|women|she|her|female|girl)\b|女人|女性|女子|她|女孩|<Picture\s*1>/i.test(out);
+  const hasMan = /\b(?:man|men|he|his|him|male|guy)\b|男人|男性|男子|他|壮硕男性/i.test(out);
+  // A tile that only describes the man (e.g. "the man presses her from behind")
+  // still contains the woman, and a tile that only describes her still contains
+  // him in a two-person sheet: lock everyone who is still dressed and present.
+  const mentionsPartner = /\b(?:behind her|against her|from behind|her waist|her hips|her breasts?|into her|between her)\b|从背后|环抱|搂住|抱住|按住|压住|贴近/i.test(out);
+  const locks: string[] = [];
+  if ((hasWoman || mentionsPartner) && state.woman === 'clothed') {
+    locks.push('the adult woman wears the outfit described above, fully on');
+  }
+  if ((hasMan || mentionsPartner) && state.man === 'clothed') {
+    locks.push('the adult man wears his outfit described above, fully on');
+  }
+  if (!locks.length) return out;
+  // Also forbid the shared-sheet bleed: keep this tile dressed like the
+  // previous tile, stated positively (no "not nude" negation for the model).
+  return `${out} Wardrobe lock for this panel only: ${locks.join('; ')}. This tile stays fully dressed like the previous tile.`;
+}
+
+const normalizeGridPanelPrompt = (panel: GridPanel, idx: number, total: number) => {
+  const raw = panel.image_prompt || panel.scene_description || '';
+  const text = extractPanelBody(raw, panel.panel_number || idx + 1);
+  const normalized = enforceGridPanelContinuity(text, idx, total);
+  return normalized;
+};
+
+// 九宫格第 6 格固定为口交节拍：图片提示词、界面展示、视频首帧必须同源，
+// 避免大纲里原始的第 6 格文本（例如“站立后入”）残留在 scene_description 中，
+// 导致视频脚本把口交首帧误判成插入动作。
+const GRID_ORAL_SCENE_ZH =
+  '【第6镜·口交】成年女性跪在成年男性身前，含住并吞吐他的性器，随后深喉；同一场景与人物，首帧为口交姿势，视频结尾口爆（射在口腔与面部）。';
+const GRID_MASTURBATION_SCENE_ZH =
+  '【第5镜·自慰】成年女性独自在场景中自慰：倚靠墙边或坐在/躺在场景座椅上，双腿微张，一只手揉弄阴蒂并探入手指自慰，另一只手抚摸胸部，呼吸急促、神情沉醉；同一场景与人物，服装与相邻分镜保持连续，首帧无男性。';
+
+/**
+ * 视频提示词必须与首帧图同源：九宫格/十二宫格图片是经过 enforceGridPanelContinuity
+ * 修正后生成的，视频若用原始 panel 文本，就会出现「首帧是自慰/背对特写、提示词却是插入」的错位。
+ */
+function alignPanelWithGridImage(panel: GridPanel, index: number, total: number): GridPanel {
+  const normalized = normalizeGridPanelPrompt(panel, index, total);
+  if ((total === 9 || total === 12) && index === 4) {
+    return { ...panel, scene_description: GRID_MASTURBATION_SCENE_ZH, image_prompt: normalized };
+  }
+  if ((total === 9 || total === 12) && index === 5) {
+    return { ...panel, scene_description: GRID_ORAL_SCENE_ZH, image_prompt: normalized };
+  }
+  return { ...panel, image_prompt: normalized };
+}
+
 export interface GridPromptBuildResult {
   prompt: string;
   warnings: string[];
@@ -267,136 +549,112 @@ function buildFullGridPrompt(panels: GridPanel[], gridSize: number): string {
   return buildFullGridPromptDetailed(panels, gridSize).prompt;
 }
 
-function buildFullGridPromptDetailed(
+export function buildFullGridPromptDetailed(
   panels: GridPanel[],
   gridSize: number,
   options?: { anchorText?: string },
 ): GridPromptBuildResult {
   if (panels.length === 0) return { prompt: '', warnings: [] };
 
-  // Extract base prompt from first panel (everything before "Panel1:").
-  // This is the user's photographic base prompt (e.g. "realistic
-  // photography, natural skin texture, ... 50mm prime lens, ... high
-  // detail,") — kept AS-IS per the working format. Previous experiments
-  // rewrote "shallow depth of field" / "50mm prime lens" keywords but
-  // the user's working format uses these unchanged and it works. Don't
-  // touch them.
-  const firstPanelPrompt = panels[0].image_prompt;
-  const baseMatch = firstPanelPrompt.match(/^(.*?)(?=Panel\d+:|$)/s);
-  const basePart = baseMatch ? baseMatch[1].trim() : firstPanelPrompt;
-
-  // Determine the actual layout for this prompt — derived from the
-  // panel count the user has chosen (2×2 / 2×3 / 3×3 / 3×4). Without
-  // this, even when the user picks 2×2 the prompt still says "9-panel
-  // 3×3 grid" and the model obediently renders 9 panels.
   const layout = getGridLayout(gridSize);
   const cols = layout.cols;
   const rows = layout.rows;
   const panelTotal = cols * rows;
   const layoutLabel = layout.label;
 
-  // Build the list of forbidden panel counts so the model doesn't
-  // render 1, 2, 4, 6 or 9 panels when we only want 4 / 6 / etc.
-  const forbiddenCounts = [1, 2, 3, 4, 6, 9, 12]
-    .filter((n) => n !== panelTotal)
-    .join(', ');
+  const promptPanels: GridPanel[] = panels.slice(0, panelTotal).map((p, i) => ({ ...p, panel_number: i + 1 }));
+  while (promptPanels.length < panelTotal) {
+    const i = promptPanels.length;
+    const prev = promptPanels[i - 1];
+    const next = panels[i];
+    const prevText = prev ? extractPanelBody(prev.image_prompt || prev.scene_description || '', prev.panel_number) : null;
+    const nextText = next ? extractPanelBody(next.image_prompt || next.scene_description || '', next.panel_number) : null;
+    const filled = autoFillPanelContent(i + 1, prevText, nextText);
+    promptPanels.push({ panel_number: i + 1, scene_description: filled, image_prompt: filled });
+  }
 
-  // LAYOUT_BLOCK — the working format the user has confirmed produces
-  // correct 9-panel grids. Uses the original "OUTPUT LAYOUT — MANDATORY"
-  // + "WIDE SHOT / MEDIUM SHOT" wording that the model responds to.
-  //
-  // The previous revisions tried various reorderings + extra blocks
-  // (FRAMING & COMPOSITION at position 1, TALL PORTRAIT RECTANGLE,
-  // 24mm short lens, per-tile camera assignments, GRID COMPOSITION
-  // OVERRIDE, etc.) — all of them regressed the output: either to
-  // 3 landscape tiles stacked vertically (the "变成 3 宫格" issue) or
-  // to 9 face close-ups. This is the exact wording that works.
+  const rawPrompts = panels.slice(0, panelTotal).map((p) => (p.image_prompt || p.scene_description || '').trim());
+  const firstLabel = rawPrompts[0]?.match(/Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]/i);
+  let basePart = firstLabel && firstLabel.index !== undefined
+    ? rawPrompts[0].slice(0, firstLabel.index).trim()
+    : '';
+  if (!basePart && rawPrompts.length > 1) {
+    let commonPrefix = rawPrompts[0] || '';
+    for (const raw of rawPrompts.slice(1)) {
+      let n = commonPrefix.length;
+      while (n > 0 && !raw.startsWith(commonPrefix.slice(0, n))) n--;
+      commonPrefix = commonPrefix.slice(0, n);
+      if (!commonPrefix) break;
+    }
+    if (commonPrefix.length >= 40 && commonPrefix.includes('\n')) basePart = commonPrefix.trim();
+  }
+
   const LAYOUT_BLOCK =
-    `OUTPUT LAYOUT — MANDATORY: render a ${panelTotal}-PANEL STORYBOARD SHEET in strict ${rows} rows × ${cols} columns grid format (${layoutLabel}). ` +
-    `Each of the ${panelTotal} tiles is an EQUAL-SIZED rectangular panel separated by thin white borders, each tile occupies ONLY 1/${panelTotal} of the image area. ` +
-    `Total image: strict 9:16 vertical aspect ratio (taller than wide), single coherent narrative across all ${panelTotal} panels, cinematic movie storyboard. ` +
-    `Each panel is its own distinct moment separated by thin borders. ` +
-    `Each of the ${panelTotal} panels must contain the same female character with the same face in a different pose/action, ` +
-    `and the same male character (if present) with consistent appearance. ` +
-    `The female face is identical in all ${panelTotal} panels and must not change, consistent lighting style across all ${panelTotal} panels. ` +
-    `FORBIDDEN: do not render ${forbiddenCounts} panels, single portrait, horizontal strip, blank tiles, or face scaled to dominate the image. ` +
-    `REQUIRED: exactly ${panelTotal} filled tiles in ${layoutLabel} grid. ` +
-    `SHOT TYPE: Each tile MUST show a WIDE SHOT or MEDIUM SHOT of the ENTIRE SCENE - the environment, setting, and full body of characters in context. ` +
-    `AVOID portrait close-ups, face close-ups, or headshot compositions. ` +
-    `The character face should appear SMALL within each tile, showing the complete scene moment, not a portrait. `;
+    `strict ${cols}x${rows} grid, exactly ${panelTotal} equal-sized panels, ${rows} rows and ${cols} columns, perfectly aligned, clear thin black borders between every panel, no missing panels, no extra panels, no overlapping, no merged panels, cinematic storyboard layout. ` +
+    `OUTPUT FORMAT: ONE single image containing a COLLAGE of exactly ${panelTotal} separate picture tiles (${layoutLabel}), equal-sized rectangular tiles, thin black gaps between tiles. ` +
+    `This is a multi-panel contact sheet, NOT one scene: each tile is a complete independent picture with its own composition, camera and framing. ` +
+    `Total image: strict 9:16 vertical aspect ratio (taller than wide), cinematic movie storyboard. ` +
+    `Keep the same female character with the same face, and the same male character (if present) with consistent appearance, across all ${panelTotal} panels; consistent lighting style. ` +
+    `REQUIRED: exactly ${panelTotal} filled tiles in ${layoutLabel} grid. COUNT CHECK: exactly ${rows} rows and exactly ${cols} columns, ${cols} × ${rows} = ${panelTotal} tiles, no extra row and no extra column. ` +
+    `PANEL BOUNDARIES OVERRIDE CONTENT: a panel text asking for a wide establishing shot, close-up or full room view applies ONLY INSIDE its own tile; the tile border, tile size and ${layoutLabel} grid stay fixed, a wide shot never makes a tile grow or merge. ` +
+    `WARDROBE IS PER TILE: each tile has its own clothing state taken from its own description; tiles that describe clothes are fully dressed, only tiles that describe undress or nudity are nude, no shared nudity across the sheet. ` +
+    `Each panel below describes one tile's content; the grid layout and panel count are fixed by this header and must not be changed by per-panel shot descriptions. ` +
+    `Keep the grid boundaries and tile count fixed. `;
 
-  // Strip any pre-existing layout headers from basePart (older templates
-  // might embed "cinematic storyboard grid ... 9 panels arranged in 3×3
-  // grid" or "output layout — mandatory ... " tokens). We don't want
-  // them duplicated before our LAYOUT_BLOCK.
   const LEGACY_HEADER_PATTERN =
     /^\s*(?:cinematic\s+storyboard\s+grid\s+in\s+strict[^,]*,\s*\d*\s*panel[s]?\s*arranged\s+in\s*\d*\s*[×x*]\s*\d*\s*grid\s*,?\s*|output\s+layout\s*[—-]\s*mandatory[^.]*\.|important\s*[—-]\s*layout\s+requirement[^.]*\.)/i;
   let cleanedBase = basePart
     .replace(LEGACY_HEADER_PATTERN, '')
-    // Also strip a trailing "no grid layout" / "no multiple panels"
-    // / "no storyboard split" token from the end of the base prompt
-    // if a previous LLM generation left it there.
+    .replace(/(?:^|\n)\s*SHOT\s*\d+\s*[—–-]\s*[^:\n]{1,100}:\s*[^\n]*/gi, '')
+    .replace(/OUTPUT LAYOUT\s*[—-]\s*MANDATORY:[^\n]*/gi, '')
+    .replace(/SHOT TYPE:[^\n]*/gi, '')
     .replace(/,\s*no\s+grid\s+layout\s*,?\s*$/gi, '')
     .replace(/,\s*no\s+multiple\s+panels\s*,?\s*$/gi, '')
     .replace(/,\s*no\s+storyboard\s+split\s*,?\s*$/gi, '')
     .replace(/^[\s,]+/g, '')
     .trim();
 
-  // Assemble the prompt in the working format:
-  //   <base prompt> <LAYOUT_BLOCK>
-  //   <blank line>
-  //   [ANCHOR: <anchor>] <main scene = Panel1 content>      ← unnumbered intro
-  //   Panel1: [ANCHOR: <anchor>] <main scene>              ← Panel 1 with anchor
-  //   Panel2: <panel2 content>                             ← Panel 2-9 without anchor
-  //   ...
-  //   PanelN: <panelN content>
-  //
-  // Two structural notes:
-  //   1. The base prompt + LAYOUT_BLOCK are concatenated with a single
-  //      space (no newline). The working format has them joined
-  //      seamlessly, e.g. "...high detail, OUTPUT LAYOUT — MANDATORY:
-  //      render a 9-PANEL..." — the base prompt's trailing comma
-  //      directly precedes the LAYOUT_BLOCK.
-  //   2. The "[ANCHOR: ...] <main scene>" line BEFORE Panel1 is the
-  //      "global intro" — it states the anchor + scene once without a
-  //      "Panel1:" prefix. Then Panel1 immediately repeats the same
-  //      content with the "Panel1:" prefix + anchor. This duplication
-  //      is intentional in the working format and locks both the
-  //      character and the establishing shot into the model's
-  //      attention before Panel2 onwards.
   const anchor = options?.anchorText?.trim() || '';
   const anchorTag = anchor ? `[ANCHOR: ${anchor}]` : '';
+  // Layout FIRST. Diffusion attention weights leading tokens hardest: when the
+  // base/scene text (e.g. "SHOT 1 — WIDE ESTABLISHING: ...") leads, the model
+  // composes the whole canvas as that single shot and ignores the grid block.
+  // Keeping the grid header at index 0 makes "one canvas = N tiles" the
+  // dominant instruction regardless of what the panel texts ask for.
+  let fullPrompt = cleanedBase ? LAYOUT_BLOCK + ' SCENE CONTEXT: ' + cleanedBase : LAYOUT_BLOCK;
 
-  let fullPrompt = cleanedBase + ' ' + LAYOUT_BLOCK;
-
-  // First pass: extract sanitized per-panel text + detect empties.
-  // Empty panels (e.g. user typed "Panel3: ") would leave a blank tile
-  // in the 3×3 grid. We auto-fill empty panels from their neighbors
-  // and run every panel through sanitizePanelContent to fix obvious
-  // logical errors (male breast, wrong race, etc.).
   const allWarnings: string[] = [];
   const panelTexts: string[] = [];
-  for (let i = 0; i < panels.length; i++) {
-    const panel = panels[i];
-    const panelPrompt = reconcileImagePromptColors(panel.image_prompt || '', panel.scene_description || '');
-    const panelSpecificMatch = panelPrompt.match(/Panel\d+:\s*(.*)/s);
-    let panelSpecific = panelSpecificMatch ? panelSpecificMatch[1].trim() : panelPrompt;
-
-    const MIN_PANEL_CONTENT = 30; // chars
+  let previousPeople = 0;
+  const wardrobeState: { woman: 'clothed' | 'nude' | 'unknown'; man: 'clothed' | 'nude' | 'unknown'; undressed: boolean } = {
+    woman: 'unknown',
+    man: 'unknown',
+    undressed: false,
+  };
+  for (let i = 0; i < promptPanels.length; i++) {
+    const panel = promptPanels[i];
+    const reconciled = reconcileImagePromptColors(panel.image_prompt || '', panel.scene_description || '');
+    const withoutBase = basePart && reconciled.startsWith(basePart) ? reconciled.slice(basePart.length).trim() : reconciled;
+    let panelSpecific = extractPanelBody(withoutBase, i + 1);
+    const MIN_PANEL_CONTENT = 30;
     if (panelSpecific.length < MIN_PANEL_CONTENT) {
       const prev = i > 0 ? panelTexts[i - 1] : null;
-      const next = i < panels.length - 1
-        ? (() => {
-            const np = panels[i + 1].image_prompt || '';
-            const m = np.match(/Panel\d+:\s*(.*)/s);
-            return m ? m[1].trim() : np;
-          })()
+      const next = i < promptPanels.length - 1
+        ? extractPanelBody(promptPanels[i + 1].image_prompt || promptPanels[i + 1].scene_description || '', i + 2)
         : null;
       const filled = autoFillPanelContent(i + 1, prev, next);
       console.warn(`${GRID_LOG_PREFIX} Panel${i + 1} was empty, auto-filled with: ${filled.slice(0, 80)}…`);
       allWarnings.push(`第${i + 1}镜为空 → 已自动续写`);
       panelSpecific = filled;
     }
+    panelSpecific = enforceGridPanelContinuity(panelSpecific, i, promptPanels.length);
+
+    // Opening / foreplay tiles: if the panel's own text still describes clothing
+    // (no undress or nudity asked for), positively lock the character into it.
+    // A 9-panel sheet shares one prompt, so explicit later tiles bleed nudity
+    // backwards; without a positive lock on the early tiles they render nude
+    // from the first frame even though their text says "in a coat and skirt".
+    panelSpecific = enforceEarlyPanelWardrobe(panelSpecific, wardrobeState);
 
     const { text: sanitized, warnings } = sanitizePanelContent(panelSpecific);
     if (warnings.length > 0) {
@@ -405,65 +663,64 @@ function buildFullGridPromptDetailed(
     }
     panelSpecific = sanitized;
 
-    panelTexts.push(panelSpecific);
+    const structured = structureGridPanelText(panelSpecific, i, previousPeople);
+    if (structured.missing.length > 0) {
+      allWarnings.push(`第${i + 1}镜缺${structured.missing.join('/')} → 已自动补齐`);
+    }
+    previousPeople = structured.people;
+    panelTexts.push(stripPanelLabel(structured.text));
   }
 
-  // Strip a leading "PanelN:" / "Panel N:" from the panel text so we
-  // don't get "Panel 1: ... Panel 1: ..." when we re-prepend "PanelN:".
-  for (let i = 0; i < panelTexts.length; i++) {
-    panelTexts[i] = panelTexts[i].replace(/^\s*Panel\s*\d+\s*[:：]\s*/i, '').trim();
-  }
-
-  // Drop the unnumbered "global intro" line — the working format has
-  // "[ANCHOR: ...] <main scene>" before Panel1 with the same anchor
-  // prepended. We only emit it when an anchor is present, since the
-  // unnumbered intro without an anchor would just duplicate Panel1
-  // text and add no signal.
   if (panelTexts.length > 0 && anchorTag) {
     fullPrompt += `\n\n${anchorTag} ${panelTexts[0]}`;
   }
 
-  // Emit each panel line. Only Panel1 gets the [ANCHOR: ...] prefix
-  // prepended — Panel2 through PanelN do not, matching the working
-  // format exactly.
   for (let i = 0; i < panelTexts.length; i++) {
-    const panelSpecific = panelTexts[i];
-    if (i === 0 && anchorTag) {
-      fullPrompt += `\nPanel${panels[i].panel_number}: ${anchorTag} ${panelSpecific}`;
-    } else {
-      fullPrompt += `\nPanel${panels[i].panel_number}: ${panelSpecific}`;
-    }
+    const row = Math.floor(i / cols) + 1;
+    const col = (i % cols) + 1;
+    // Position words are what the working reference prompt uses ("Top-left
+    // panel 1"): the model anchors a tile by its place on the sheet, not by
+    // index. For 4-row sheets "Top/Middle/Bottom" is ambiguous, so the row and
+    // column counts are always written out. The canonical
+    // "Panel N (row R, column C):" prefix is kept intact because the validators
+    // and the MOSS panel protection key on it.
+    const vPos = row === 1 ? 'Top' : row === rows ? 'Bottom' : 'Middle';
+    const hPos = col === 1 ? 'left' : col === cols ? 'right' : (cols % 2 === 1 ? 'center' : 'middle');
+    const anchorPrefix = i === 0 && anchorTag ? ` ${anchorTag}` : '';
+    fullPrompt += `\nPanel ${i + 1} (row ${row}, column ${col}) [${vPos}-${hPos} tile, row ${row} of ${rows}, column ${col} of ${cols}]:${anchorPrefix} ${panelTexts[i]}`;
   }
 
+  // Repeat the grid contract at the END too: the working reference prompt closes
+  // with it, and MOSS drifts to fewer rows when the reminder is only leading.
+  fullPrompt += `\nstrict ${cols}x${rows} grid, exactly ${panelTotal} panels, ${rows} rows of ${cols}, equal size, clear borders, no missing or extra panels`;
+
+  allWarnings.push(...validateGridPrompt(fullPrompt, panelTotal, rows, cols));
   return { prompt: fullPrompt, warnings: allWarnings };
 }
 
-// Apply clothing progression to generated panels
-// Early panels: clothed, Middle: semi-nude, Late: nude (no clothing descriptions)
+// Keep wardrobe continuity driven by the script itself, never by panel index.
+// Previously the last 40% of panels had their clothing descriptions DELETED by
+// index, which both violated "服装来自当前主题剧本" and let nude late panels
+// contaminate the whole sheet. Now each panel keeps its own wording; a person
+// is only made nude once, and after that the nude state is carried forward
+// (脱衣后不回穿), while panels that still describe clothing keep it.
 function applyClothingProgression(panels: GridPanel[]): GridPanel[] {
-  const totalPanels = panels.length;
-  const nudeStart = Math.floor(totalPanels * 0.6);
+  let womanNude = false;
+  let manNude = false;
+  return panels.map((panel) => {
+    const text = `${panel.scene_description || ''} ${panel.image_prompt || ''}`;
+    const wardrobe = detectWardrobe(text);
+    if (!womanNude && wardrobe.woman === 'nude') womanNude = true;
+    if (!manNude && wardrobe.man === 'nude') manNude = true;
+    if (!womanNude && !manNude) return panel;
 
-  return panels.map((panel, i) => {
-    const { scene_description, image_prompt } = panel;
-
-    // For late panels (intimate scenes), remove clothing descriptions
-    if (i >= nudeStart) {
-      const cleanedPrompt = removeClothingFromPrompt(image_prompt);
-      return { ...panel, image_prompt: cleanedPrompt };
-    }
-
-    return panel;
+    const carry: string[] = [];
+    if (womanNude) carry.push('the adult woman stays fully nude from the previous panel, no clothing returns');
+    if (manNude) carry.push('the adult man stays fully nude from the previous panel, no clothing returns');
+    const clause = carry.join('; ');
+    if (new RegExp(clause.slice(0, 24), 'i').test(panel.image_prompt || '')) return panel;
+    return { ...panel, image_prompt: `${panel.image_prompt} ${clause}.` };
   });
-}
-
-// Remove clothing descriptions from prompt for intimate scenes
-function removeClothingFromPrompt(text: string): string {
-  return text
-    .replace(/wearing[^,]*,?\s*/gi, '')
-    .replace(/穿着[^,，]*,?/g, '')
-    .replace(/dressed in[^,]*,?\s*/gi, '')
-    .replace(/in[^,]*outfit,?\s*/gi, '');
 }
 
 /**
@@ -577,14 +834,9 @@ function autoFillPanelContent(
   prevText: string | null,
   nextText: string | null
 ): string {
-  // Extract a "key props" hint from prev/next: look for vertical shot
-  // descriptions, lighting hints, and location phrases.
-  const extractShotAndSetting = (text: string): string => {
-    const shotMatch = text.match(/\b(vertical|medium|close-up|tight|wide|low-angle|high-angle|over-the-shoulder|side|profile|establishing)\s+(shot|close-up|view|angle|cinematic|frame)\b/i);
-    const settingMatch = text.match(/\b(in|inside|at|on|within)\s+(the\s+)?([a-z\s]{3,40}?)(?=,|\.)/i);
-    const shot = shotMatch ? shotMatch[0] : 'medium shot';
-    const setting = settingMatch ? settingMatch[0] : '';
-    return `${shot}${setting ? `, ${setting}` : ''}`;
+  const extractSetting = (text: string): string => {
+    const settingMatch = text.match(/\b(in|inside|at|on|within)\s+(the\s+|[a-z]+\s+)?([a-z\s]{3,40}?)(?=,|\.|$)/i);
+    return settingMatch ? settingMatch[0] : '';
   };
 
   const transitionalActions = [
@@ -599,19 +851,118 @@ function autoFillPanelContent(
   const action = transitionalActions[panelNumber % transitionalActions.length];
 
   if (prevText && nextText) {
-    const prevShot = extractShotAndSetting(prevText);
-    const nextShot = extractShotAndSetting(nextText);
-    return `Vertical medium shot, ${action}, ${prevShot}, characters in the same setting, photorealistic, 8k`;
+    return `${action}, same characters and setting between adjacent panels, photorealistic, 8k`;
   }
   if (prevText) {
-    const prevShot = extractShotAndSetting(prevText);
-    return `Vertical medium shot, ${action}, continuing from previous frame, ${prevShot}, same characters and setting, photorealistic, 8k`;
+    const setting = extractSetting(prevText);
+    return `${action}, continuing from the previous frame${setting ? `, ${setting}` : ', same characters and setting'}, photorealistic, 8k`;
   }
   if (nextText) {
-    const nextShot = extractShotAndSetting(nextText);
-    return `Vertical medium shot, ${action}, building toward next frame, ${nextShot}, same characters and setting, photorealistic, 8k`;
+    const setting = extractSetting(nextText);
+    return `${action}, building toward the next frame${setting ? `, ${setting}` : ', same characters and setting'}, photorealistic, 8k`;
   }
-  return `Vertical medium shot, ${action}, photorealistic, 8k, cinematic storyboard panel`;
+  return `${action}, same scene setting, photorealistic, 8k, cinematic storyboard panel`;
+}
+
+function normalizeGridSize(value: number): GridSize {
+  return value === 4 || value === 6 || value === 9 || value === 12 ? value : 9;
+}
+
+type TwelvePoseKey = 'doggy' | 'spooning' | 'missionary' | 'standing' | 'seated' | 'cowgirl';
+const TWELVE_GRID_POSE_SLOTS: Array<{ key: TwelvePoseKey; zh: string; clause: string }> = [
+  { key: 'doggy', zh: '后入式', clause: 'doggy-style rear entry — woman braced on her hands and knees or bent forward over a stable surface from the theme scene, man behind her gripping her hips' },
+  { key: 'spooning', zh: '侧卧侧入', clause: 'spooning side-lying entry — both lying on their sides, man behind her, her upper leg lifted, his arm around her waist' },
+  { key: 'missionary', zh: '传教士体位', clause: 'missionary position — woman lying on her back, man above her between her legs, her knees raised' },
+  { key: 'standing', zh: '站立后入', clause: 'standing rear entry — both standing, woman bent forward bracing her hands on the theme scene wall or furniture, man behind her' },
+  { key: 'seated', zh: '坐姿抱姿', clause: 'seated embrace / lotus position — man seated, woman on his lap facing him with her legs around his waist, bodies embracing' },
+  { key: 'cowgirl', zh: '女上位', clause: 'cowgirl — woman on top straddling the man, seated upright and riding him, man beneath her' },
+];
+
+const TWELVE_POSE_TERM_RE = /【体位[：:][^】]*】|\b(?:reverse[- ]cowgirl|cowgirl|missionary(?:\s+position)?|doggy(?:[- ]style)?|spooning(?:\s+side[- ]lying(?:\s+entry)?)?|lotus(?:\s+position)?|seated\s+embrace|standing\s+rear[- ]entry|standing\s+behind|from\s+behind|prone[- ]bone|woman\s+on\s+top|riding\s+him)\b|反向女上位|女上位|传教士(?:体位)?|后入式|后入|侧卧侧入|侧卧|侧躺|侧入|坐姿抱姿|莲花坐|站立后入|俯卧/gi;
+
+const stripTwelvePoseTerms = (text: string): string =>
+  String(text || '')
+    .replace(/POSE LOCK\s*(?:\(hard requirement for this panel\))?\s*[—\-:]?.*?(?:adapted to the current theme scene and props\.?|adapt its support to the available props\.?|supported by the current theme props\.?)/gi, ' ')
+    .replace(TWELVE_POSE_TERM_RE, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/([,.;:])\s*([,.;:])+/g, '$1')
+    .trim();
+
+/**
+ * 12-grid panels 7-12 are all insertion beats. Keep one distinct position
+ * category per panel; when the model repeats a category (or omits it), slot in
+ * an unused one while preserving the panel theme, props and wardrobe syntax.
+ */
+function applyTwelveGridPosePlan(panels: GridPanel[], total: number): GridPanel[] {
+  if (total !== 12 || panels.length < 12) return panels;
+  const next = [...panels];
+  const used = new Set<TwelvePoseKey>();
+  const normalizedPosition = (p: GridPanel): TwelvePoseKey | 'generic' => {
+    let pos = detectLinearSexPosition(p);
+    if (pos === 'reverse_cowgirl') pos = 'cowgirl';
+    if (pos === 'doggy' || pos === 'spooning' || pos === 'missionary' || pos === 'standing' || pos === 'seated' || pos === 'cowgirl') return pos;
+    return 'generic';
+  };
+  for (let i = 6; i < 12; i++) {
+    const panel = next[i];
+    if (detectLinearPanelAct(panel).oral) continue;
+    let pos = normalizedPosition(panel);
+    let slot = TWELVE_GRID_POSE_SLOTS.find((s) => s.key === pos && !used.has(s.key));
+    if (!slot) {
+      slot = TWELVE_GRID_POSE_SLOTS.find((s) => !used.has(s.key));
+    }
+    if (!slot) {
+      if (pos !== 'generic') used.add(pos);
+      continue;
+    }
+    const scene = stripTwelvePoseTerms(String(panel.scene_description || ''));
+    const image = stripTwelvePoseTerms(String(panel.image_prompt || ''));
+    next[i] = {
+      ...panel,
+      scene_description: `【体位：${slot.zh}】${scene}`,
+      image_prompt: `${image ? `${image} ` : ''}POSE LOCK — required position: ${slot.clause}. Keep this exact position category, adapted to the current theme scene and props.`,
+    };
+    used.add(slot.key);
+  }
+  return next;
+}
+
+function applyGridFixedPanelAlignment(panels: GridPanel[], total: number): GridPanel[] {
+  if ((total !== 9 && total !== 12) || panels.length <= 4) {
+    return total === 12 ? applyTwelveGridPosePlan(panels, total) : panels;
+  }
+  const next = [...panels];
+  const fifth = panels[4];
+  const fifthNormalized = normalizeGridPanelPrompt(fifth, 4, total);
+  if (fifth.scene_description !== GRID_MASTURBATION_SCENE_ZH || fifth.image_prompt !== fifthNormalized) {
+    next[4] = { ...fifth, scene_description: GRID_MASTURBATION_SCENE_ZH, image_prompt: fifthNormalized };
+  }
+  if ((total === 9 || total === 12) && panels.length > 5) {
+    const sixth = panels[5];
+    const sixthNormalized = normalizeGridPanelPrompt(sixth, 5, total);
+    if (sixth.scene_description !== GRID_ORAL_SCENE_ZH || sixth.image_prompt !== sixthNormalized) {
+      next[5] = { ...sixth, scene_description: GRID_ORAL_SCENE_ZH, image_prompt: sixthNormalized };
+    }
+  }
+  return total === 12 ? applyTwelveGridPosePlan(next, total) : next;
+}
+
+function normalizePanelsForGrid(panels: GridPanel[], gridSize: GridSize | number): GridPanel[] {
+  const size = normalizeGridSize(gridSize);
+  const layout = getGridLayout(size);
+  const target = layout.cols * layout.rows;
+  const out = panels.slice(0, target).map((p, i) => ({ ...p, panel_number: i + 1 }));
+  while (out.length < target) {
+    const i = out.length;
+    const prev = out[i - 1];
+    const next = panels[i];
+    const prevText = prev ? (prev.image_prompt || prev.scene_description) : null;
+    const nextText = next ? (next.image_prompt || next.scene_description) : null;
+    const filled = autoFillPanelContent(i + 1, prevText, nextText);
+    out.push({ panel_number: i + 1, scene_description: filled, image_prompt: filled });
+  }
+  return applyGridFixedPanelAlignment(out, target);
 }
 
 export function GridStoryboardMode({
@@ -628,9 +979,10 @@ export function GridStoryboardMode({
   // Step state
   const [step, setStep] = useState<GridStep>('themes');
   const [gridSize, setGridSize] = useState<GridSize>(9);
-  const [imageModel, setImageModel] = useState<'krea2-n' | 'qwen' | 'moss' | 'official'>('krea2-n');
+  const [imageModel, setImageModel] = useState<'krea2-n' | 'qwen' | 'moss' | 'official'>('moss');
   const { settings: videoSettings, update: updateVideoSettings } = useVideoModelSettings();
-  type GridVideoState = { status: 'idle'|'running'|'done'|'error'; url?: string; taskId?: string; error?: string; children?: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string; frame?: string; prompt?: string }> };
+  type GridVideoChild = { index: number; status: string; taskId?: string; url?: string; error?: string; frame?: string; prompt?: string };
+  type GridVideoState = { status: 'idle'|'running'|'done'|'error'; url?: string; taskId?: string; error?: string; title?: string; children?: GridVideoChild[] };
   const [gridVideoMap, setGridVideoMap] = useState<Record<string, GridVideoState>>(() => {
     try {
       const raw = localStorage.getItem('nsfwxo_grid_video_tasks');
@@ -671,20 +1023,58 @@ export function GridStoryboardMode({
   const [showRandomConfirm, setShowRandomConfirm] = useState(false);
 
   // Grid task tracking - one per selected theme
-  const [gridTasks, setGridTasks] = useState<Array<{ taskId: string; themeTitle: string; status: string; progress?: string; panels?: GridPanel[]; startTime?: number }>>([]);
+  const [gridTasks, setGridTasks] = useState<Array<{ taskId: string; themeTitle: string; status: string; progress?: string; panels?: GridPanel[]; startTime?: number; gridSize?: GridSize }>>([]);
   const gridPollIntervalsRef = useRef<ReturnType<typeof setInterval>[]>([]);
 
-  // Completed themes - user can click to load any of them
-  const [completedThemes, setCompletedThemes] = useState<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>([]);
+  // Completed themes - user can click to load any of them.
+  // Persist the whole theme pool so switching pages / returning does not lose
+  // the stable themeTitle -> video-state mapping.
+  const [completedThemes, setCompletedThemes] = useState<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>(() => {
+    try {
+      const raw = localStorage.getItem('nsfwxo_grid_themes');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((t: any) => t && typeof t.themeTitle === 'string' && Array.isArray(t.panels));
+    } catch { return []; }
+  });
+  const completedThemesRef = useRef<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>(completedThemes);
+  useEffect(() => { completedThemesRef.current = completedThemes; }, [completedThemes]);
+  // 只在本次会话内持久化主题池：历史主题不再被恢复到新会话。
+  // 只持久化已经有大纲的主题，避免刚点“生成”时的空壳覆盖上一轮可用数据。
+  useEffect(() => {
+    try {
+      const ready = completedThemes.filter((t) => t.panels.length > 0);
+      if (ready.length === 0) return;
+      localStorage.setItem('nsfwxo_grid_themes', JSON.stringify(ready));
+    } catch {}
+  }, [completedThemes]);
   const [activeThemeIdx, setActiveThemeIdx] = useState<number>(0);
-  const activeThemeTitle = completedThemes[activeThemeIdx]?.themeTitle || selectedThemes[activeThemeIdx]?.title || '九宫格分镜';
+  // 轮询回调里拿到的 activeThemeIdx 可能是旧闭包值，用 ref 保证判断最新。
+  const activeThemeIdxRef = useRef(activeThemeIdx);
+  useEffect(() => { activeThemeIdxRef.current = activeThemeIdx; }, [activeThemeIdx]);
+  const savedActiveThemeTitle = (() => { try { return localStorage.getItem('nsfwxo_grid_active_theme') || ''; } catch { return ''; } })();
+  const activeThemeTitle = completedThemes[activeThemeIdx]?.themeTitle || selectedThemes[activeThemeIdx]?.title || (completedThemes.length ? savedActiveThemeTitle : '') || '九宫格分镜';
   useEffect(() => {
     try { if (activeThemeTitle) localStorage.setItem('nsfwxo_grid_active_theme', activeThemeTitle); } catch {}
   }, [activeThemeTitle]);
-  const gridVideoKey = (idx: number) => completedThemes[idx]?.themeTitle || String(idx);
-  const gridVideo: GridVideoState = gridVideoMap[gridVideoKey(activeThemeIdx)] || gridVideoMap[String(activeThemeIdx)] || { status: 'idle' };
-  const setGridVideoFor = (idx: number, st: GridVideoState) => setGridVideoMap(prev => ({ ...prev, [gridVideoKey(idx)]: st, [String(idx)]: st }));
+  const gridVideoKey = (idx: number) => completedThemesRef.current[idx]?.themeTitle || completedThemes[idx]?.themeTitle || String(idx);
+  const gridVideo: GridVideoState = gridVideoMap[gridVideoKey(activeThemeIdx)] || gridVideoMap[activeThemeTitle] || gridVideoMap[String(activeThemeIdx)] || { status: 'idle' };
+  const setGridVideoFor = (idx: number, st: GridVideoState) => setGridVideoMap(prev => {
+    const title = gridVideoKey(idx);
+    const saved = { ...st, title };
+    return { ...prev, [title]: saved, [String(idx)]: saved };
+  });
   const setGridVideo = (st: GridVideoState) => setGridVideoFor(activeThemeIdx, st);
+  // 最新 gridVideoMap 的镜像：异步轮询/重试闭包里读到的 state 可能是旧的。
+  const gridVideoMapRef = useRef(gridVideoMap);
+  useEffect(() => { gridVideoMapRef.current = gridVideoMap; }, [gridVideoMap]);
+  // Each video batch gets a run token per theme. A stale batch (from before a
+  // regenerate) checks this token and stops writing frames/videos into the UI.
+  const gridVideoRunSeqRef = useRef<Record<string, number>>({});
+  const [gridFramesExpanded, setGridFramesExpanded] = useState(false);
+  const hasGridFrames = !!gridVideo.url || !!gridVideo.children?.some((c) => c.frame);
+  useEffect(() => { setGridFramesExpanded(hasGridFrames); }, [activeThemeTitle, hasGridFrames]);
 
   // 迁移旧版按数组下标保存的视频状态到主题名键，避免切换主题后丢失。
   useEffect(() => {
@@ -701,8 +1091,6 @@ export function GridStoryboardMode({
       return changed ? next : prev;
     });
   }, [completedThemes]);
-
-  const completedThemesRef = useRef<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>([]);
 
   // Per-panel redraw state
   const [redrawPanelIdx, setRedrawPanelIdx] = useState<number | null>(null);
@@ -727,15 +1115,42 @@ export function GridStoryboardMode({
 
   // Panels state
   const [panels, setPanels] = useState<GridPanel[]>([]);
+  // 提示词面板当前展开的格子；「裁剪首帧 i → 第 i 格脚本」一一对应。
+  const [promptPanelIdx, setPromptPanelIdx] = useState(0);
+  // 完整九宫格图片提示词常驻面板：生成图片后仍保持展开，不再隐藏。
+  const [fullPromptExpanded, setFullPromptExpanded] = useState(true);
+  useEffect(() => {
+    if (promptPanelIdx > panels.length - 1) setPromptPanelIdx(0);
+  }, [panels.length, promptPanelIdx]);
+  // 唯一的「第 i 格 → 提示词」入口：展示、提交、重试都用它，保证界面上的提示词
+  // 与真正提交给 H3 的提示词一一对应（首帧 i 配第 i 格脚本，3 个 shot 连贯）。
+  const gridCellPromptFor = (i: number, total: number) =>
+    buildGridCellH3Prompt(alignPanelWithGridImage(panels[i] || {}, i, total), i, total, videoSettings.duration);
+  // 单格脚本固定 3 个 shot：提交时 shots_per_seg 至少为 3，
+  // 否则后端 _clip_shots 只保留 Shot 1，后两个 shot 被丢弃。
+  const gridCellShotsPerSeg = Math.max(videoSettings.shotsPerSeg, 3);
+  const gridCellPromptAll = () => {
+    const total = panels.length;
+    if (!total) return '';
+    return panels.map((_, i) => `# 分镜 ${i + 1}/${total}（首帧：第 ${i + 1} 格裁剪图）\n${gridCellPromptFor(i, total)}`).join('\n\n');
+  };
   useEffect(() => {
     setPanels(prev => {
       const next = dedupeGridPanels(prev);
       return JSON.stringify(next) === JSON.stringify(prev) ? prev : next;
     });
   }, [panels]);
+  // 首次挂载时把已加载的旧九宫格/十二宫格固定格提示词同步：
+  // 第 5 格统一自慰首帧（9/12 格），9 宫格第 6 格统一口交节拍。
+  useEffect(() => {
+    setPanels(prev => {
+      if (prev.length !== 9 && prev.length !== 12) return prev;
+      const next = applyGridFixedPanelAlignment(prev, prev.length);
+      return JSON.stringify(next) === JSON.stringify(prev) ? prev : next;
+    });
+  }, []);
 
   const [fullPrompt, setFullPrompt] = useState('');
-  const [gridPromptWarnings, setGridPromptWarnings] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
   // Multiple images state (API may return multiple grid images)
@@ -749,6 +1164,20 @@ export function GridStoryboardMode({
   // Track historyId per-theme
   const [currentHistoryIdMap, setCurrentHistoryIdMap] = useState<Record<number, string | null>>({});
   const [currentHistoryId, setCurrentHistoryId] = useState<string | null>(null);
+  // 刷新恢复：主题名 → historyId 落盘。多主题并行时，页面重载后要靠它把
+  // 已完成任务重新归位到正确主题（否则 finishedTasks 找不到归属，图片丢失）。
+  const HISTORY_ID_MAP_KEY = 'nsfwxo_grid_history_map_v1';
+  useEffect(() => {
+    try {
+      const map: Record<string, string> = {};
+      for (const [idx, hid] of Object.entries(currentHistoryIdMap)) {
+        if (!hid) continue;
+        const title = completedThemesRef.current[Number(idx)]?.themeTitle;
+        if (title) map[title] = hid;
+      }
+      if (Object.keys(map).length) localStorage.setItem(HISTORY_ID_MAP_KEY, JSON.stringify(map));
+    } catch {}
+  }, [currentHistoryIdMap]);
 
   // Track task IDs that belong to per-panel redraws (not the original 9-grid generation).
   // We need this so the finishedTasks handler can route redraw images to
@@ -756,6 +1185,25 @@ export function GridStoryboardMode({
   // images, which is what was filling Panel 1 and Panel 2 with the full-grid
   // thumbnails even though the user never redrew them.
   const redrawTaskIdsRef = useRef<Set<string>>(new Set());
+  // 刷新 / 断线恢复：把这些归属关系落盘。页面重载后 finishedTasks 重新遍历时，
+  // 才能判断某张图是“逐格重绘”还是“整张九宫格”，不会把结果丢进错误槽位。
+  const REDRAW_MAP_KEY = 'nsfwxo_grid_redraw_map_v1';
+  const BATCH_MAP_KEY = 'nsfwxo_grid_batch_map_v1';
+  // 挂载时先把上一轮的归属关系读回来（在任何任务完成之前）。
+  useEffect(() => {
+    try {
+      const r = JSON.parse(localStorage.getItem(REDRAW_MAP_KEY) || '[]');
+      if (Array.isArray(r)) r.forEach((id: string) => id && redrawTaskIdsRef.current.add(id));
+      const b = JSON.parse(localStorage.getItem(BATCH_MAP_KEY) || '[]');
+      if (Array.isArray(b)) b.forEach(([tid, hid]: [string, string]) => tid && batchTaskHistoryMapRef.current.set(tid, hid));
+    } catch {}
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem(REDRAW_MAP_KEY, JSON.stringify(Array.from(redrawTaskIdsRef.current)));
+      localStorage.setItem(BATCH_MAP_KEY, JSON.stringify(Array.from(batchTaskHistoryMapRef.current.entries())));
+    } catch {}
+  }, [taskManager.tasks.length]);
 
   // Tracks the 9 task IDs submitted by handleGenerateImage in digital-human
   // mode (one task per panel, all routing to redrawnPanelImages[panelIdx]).
@@ -763,6 +1211,22 @@ export function GridStoryboardMode({
   // clear the isGenerating flag for the batch. Each entry is removed as
   // its corresponding task finishes (mirrors the redrawTaskIdsRef pattern).
   const batchTaskIdsRef = useRef<Set<string>>(new Set());
+  // 每个批量任务归属的 historyId：多主题并行时，用于判断某个主题的批量是否全部完成。
+  const batchTaskHistoryMapRef = useRef<Map<string, string>>(new Map());
+  const themeStillHasBatchTask = (historyId: string) => {
+    for (const hid of batchTaskHistoryMapRef.current.values()) {
+      if (hid === historyId) return true;
+    }
+    return false;
+  };
+  // 已处理过的完成任务 id：防止 finishedTasks 重新遍历时同一任务被重复处理、
+  // 把已存好的多张图片覆盖成一张。
+  const processedFinishedTaskIds = useRef<Set<string>>(new Set());
+  // 自动生图：分镜提示词生成完成后自动提交，无需手动点生图。
+  // autoSubmittedThemesRef 记录已提交过的主题，避免重复提交。
+  const autoSubmittedThemesRef = useRef<Set<string>>(new Set());
+  // 只有本次会话里新生成的主题才自动生图；从 localStorage 恢复的旧主题不自动跑。
+  const pendingAutoThemesRef = useRef<Set<string>>(new Set());
 
   // Lightbox state
   const [showLightbox, setShowLightbox] = useState(false);
@@ -770,6 +1234,137 @@ export function GridStoryboardMode({
   // History
   const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<GridHistoryItem[]>(() => getGridHistory());
+
+  // Every generated theme must have a visible history entry. Do not rely only
+  // on the image-generation path: video submission may be reached from a theme
+  // loaded from the theme pool where no image history id existed.
+  const ensureHistoryForTheme = useCallback((title: string, themePanels: GridPanel[], themeIdx: number, activate = true) => {
+    const all = getGridHistory();
+    let item = currentHistoryIdMap[themeIdx]
+      ? all.find((h) => h.id === currentHistoryIdMap[themeIdx])
+      : undefined;
+    if (item && item.plot !== title) item = undefined;
+    if (!item) item = all.find((h) => h.plot === title);
+    let id: string;
+    if (!item) {
+      id = addGridHistory({
+        plot: title,
+        grid_size: themePanels.length,
+        r18: r18Mode,
+        panels: themePanels,
+      });
+    } else {
+      id = item.id;
+      touchGridHistory(id);
+    }
+    // 后台主题生图时不要覆盖当前正在查看的主题的 history id。
+    if (activate) {
+      setCurrentHistoryId(id);
+      sessionStorage.setItem('sb_latest_history_id', id);
+    }
+    setCurrentHistoryIdMap((prev) => ({ ...prev, [themeIdx]: id }));
+    setHistory(getGridHistory());
+    return id;
+  }, [currentHistoryIdMap, r18Mode]);
+
+  // Clear only this theme's video/crop assets and invalidate any still-running
+  // video batch so stale results from an older task cannot repaint the UI.
+  const clearThemeVideoAssets = useCallback((themeIdx: number, themeTitle: string, historyId?: string) => {
+    const themeKeys = new Set([themeTitle, String(themeIdx), gridVideoKey(themeIdx)].filter(Boolean));
+    gridVideoRunSeqRef.current[themeTitle] = (gridVideoRunSeqRef.current[themeTitle] || 0) + 1;
+    setGridVideoMap((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (themeKeys.has(key) || next[key]?.title === themeTitle) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setCachedFramesMap((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        for (const t of themeKeys) {
+          if (key.startsWith(`${t}:`)) {
+            delete next[key];
+            changed = true;
+            break;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setGridFramesExpanded(false);
+    if (historyId) deleteCachedStoryboardPanelImages(historyId, 100, 124);
+  }, []);
+
+  // Starting a new image generation round for a theme clears ALL outputs of
+  // that theme's previous run (image candidates, per-panel images, composite
+  // sheet, cropped frames, videos and cached history thumbnails). Other themes
+  // keep their own assets untouched.
+  const clearThemeGeneratedAssets = useCallback((themeIdx: number, themeTitle: string, historyId?: string) => {
+    setGridImagesMap((prev) => {
+      const next = { ...prev };
+      delete next[themeIdx];
+      return next;
+    });
+    setRedrawnPanelImagesMap((prev) => {
+      const next = { ...prev };
+      delete next[themeIdx];
+      return next;
+    });
+    setCompositeSheetUrlMap((prev) => {
+      const next = { ...prev };
+      if (!(themeIdx in next)) return prev;
+      delete next[themeIdx];
+      return next;
+    });
+    if (themeIdx === activeThemeIdxRef.current) {
+      setGridImages([]);
+      setActiveImageIdx(0);
+      setRedrawnPanelImages({});
+      setCompositeSheetUrl(null);
+    }
+    clearThemeVideoAssets(themeIdx, themeTitle, historyId);
+    if (historyId) {
+      deleteCachedStoryboardPanelImages(historyId, 0, 100);
+      clearGridHistoryImages(historyId);
+      setHistory(getGridHistory());
+    }
+  }, [clearThemeVideoAssets]);
+
+  // Hydrate persisted crop frames from IndexedDB after the unified cache has
+  // loaded on a cold page. Keep the cached image data in memory only; the
+  // localStorage video map stays small and stores stable URLs/metadata.
+  const [cachedFramesMap, setCachedFramesMap] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await _ensureSync();
+      if (cancelled) return;
+      const nextMap: Record<string, string> = {};
+      for (const key of Object.keys(gridVideoMap)) {
+        const state = gridVideoMap[key];
+        if (!state?.children?.length) continue;
+        const title = /^\d+$/.test(key) ? completedThemesRef.current[Number(key)]?.themeTitle : key;
+        const history = getGridHistory().find((h) => h.plot === (title || key));
+        if (!history) continue;
+        state.children.forEach((child, i) => {
+          if (!child.frame) return;
+          const cached = getCachedStoryboardPanelImages(history.id, 100 + i)[0];
+          if (cached) {
+            nextMap[`${key}:${i}`] = cached;
+            if (title) nextMap[`${title}:${i}`] = cached;
+          }
+        });
+      }
+      setCachedFramesMap(nextMap);
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   // Favorites
   const [favorites, setFavorites] = useState(() => getFavorites());
@@ -802,12 +1397,93 @@ export function GridStoryboardMode({
   useEffect(() => { onSuccessRef.current = onSuccess; }, [onSuccess]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
 
-  // Restore session on mount - default to theme selection page
+  // Restore session on mount. If a persisted theme pool exists, return to the
+  // last viewed theme instead of wiping everything back to the theme picker.
   useEffect(() => {
-    // Reset generation lock on mount (in case page was refreshed during generation)
     isGeneratingRef.current = false;
-
-    // Always start at theme selection page (screenshot 3)
+    // 刷新恢复：把主题名 → historyId 的映射读回来，让后台已完成任务的图片
+    // 能重新归位到对应主题（多主题并行刷新不丢失）。
+    try {
+      const raw = localStorage.getItem(HISTORY_ID_MAP_KEY);
+      if (raw) {
+        const map = JSON.parse(raw) as Record<string, string>;
+        const restored: Record<number, string | null> = {};
+        completedThemesRef.current.forEach((t, idx) => {
+          const hid = map[t.themeTitle];
+          if (hid) restored[idx] = hid;
+        });
+        if (Object.keys(restored).length) setCurrentHistoryIdMap((prev) => ({ ...restored, ...prev }));
+      }
+    } catch {}
+    // Rebuild history entries for themes that have persisted video state but
+    // no matching history row (older versions only wrote history during image
+    // generation, so these themes had no entry to click).
+    try {
+      const existing = getGridHistory();
+      const titles = new Set(existing.map((h) => h.plot));
+      let added = false;
+      // First reflect persisted themes that have no history row at all.
+      completedThemesRef.current.forEach((theme) => {
+        if (titles.has(theme.themeTitle)) return;
+        addGridHistory({
+          plot: theme.themeTitle,
+          grid_size: theme.panels.length,
+          r18: r18Mode,
+          panels: theme.panels,
+        });
+        titles.add(theme.themeTitle);
+        added = true;
+      });
+      // Also recover themes whose only surviving state is a video task map.
+      Object.entries(gridVideoMap).forEach(([key, st]) => {
+        if (/^\d+$/.test(key) || !st?.children?.length || titles.has(key)) return;
+        const theme = completedThemesRef.current.find((t) => t.themeTitle === key);
+        addGridHistory({
+          plot: key,
+          grid_size: st.children.length,
+          r18: r18Mode,
+          panels: theme?.panels || [],
+        });
+        titles.add(key);
+        added = true;
+      });
+      if (added) setHistory(getGridHistory());
+    } catch {}
+    if (completedThemesRef.current.length > 0) {
+      const saved = (() => { try { return localStorage.getItem('nsfwxo_grid_active_theme') || ''; } catch { return ''; } })();
+      const restoreIdx = completedThemesRef.current.findIndex((t) => t.themeTitle === saved);
+      const idx = restoreIdx >= 0 ? restoreIdx : 0;
+      const theme = completedThemesRef.current[idx];
+      if (theme) {
+        const restoredSize = normalizeGridSize(theme.gridSize || theme.panels.length);
+        const historyItem = getGridHistory().find((h) => h.plot === theme.themeTitle);
+        const cachedImages = historyItem ? getCachedStoryboardPanelImages(historyItem.id, 0) : [];
+        const hasRunningTask = taskManager.tasks.some(
+          (t) => t.storyboardInfo && !['FINISHED', 'FAILED'].includes(t.status),
+        );
+        const hasRunningVideo = Object.values(gridVideoMap).some((v) => v?.status === 'running');
+        // 只有还有进行中的生图/视频任务时才恢复到工作页面。
+        // 已完成的结果留在“历史”里，进入九宫格分镜应停留在“选主题”页，
+        // 不能被上一轮的主题持续拉回（用户反馈的“一直自动加载到旧主题”）。
+        if (!hasRunningTask && !hasRunningVideo) {
+          setStep('themes');
+          setPanels([]);
+          setGridImages([]);
+          return;
+        }
+        setActiveThemeIdx(idx);
+        setPanels(normalizePanelsForGrid(theme.panels, restoredSize));
+        setGridSize(restoredSize);
+        if (cachedImages.length > 0) {
+          setGridImages(cachedImages.slice(0, 2));
+          setGridImagesMap((prev) => ({ ...prev, [idx]: cachedImages.slice(0, 2) }));
+          setCurrentHistoryId(historyItem!.id);
+          setCurrentHistoryIdMap((prev) => ({ ...prev, [idx]: historyItem!.id }));
+        }
+        setStep('view');
+        return;
+      }
+    }
     setStep('themes');
     setPanels([]);
     setGridImages([]);
@@ -853,20 +1529,15 @@ export function GridStoryboardMode({
           `五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，` +
           `动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`;
       }
-      const result = buildFullGridPromptDetailed(panels, panels.length, { anchorText });
+      const result = buildFullGridPromptDetailed(panels, gridSize, { anchorText });
       setFullPrompt(result.prompt);
-      // Surface auto-fills / logical fixes to the user so they know
-      // what was changed before submitting the prompt to Krea2.
+      // 提示词自检/修复在后台静默完成：修复后的 prompt 已写入 fullPrompt，
+      // 提交时 handleGenerateImage 也会按同一套逻辑重建，无需额外提示。
       if (result.warnings.length > 0) {
-        console.warn(`${GRID_LOG_PREFIX} grid prompt warnings:`, result.warnings);
-        setGridPromptWarnings(result.warnings);
-        // Also bubble the first warning to the toast so the user notices
-        onSuccess(`提示词已自动修复 ${result.warnings.length} 处（空镜续写/逻辑矛盾），请检查预览`);
-      } else {
-        setGridPromptWarnings([]);
+        console.debug(`${GRID_LOG_PREFIX} grid prompt auto-fixed silently:`, result.warnings);
       }
     }
-  }, [panels, digitalHumanMode, selectedGirlfriend]);
+  }, [panels, gridSize, digitalHumanMode, selectedGirlfriend]);
 
   // Watch gridTasks and update loading state when all tasks are done
   useEffect(() => {
@@ -897,17 +1568,20 @@ export function GridStoryboardMode({
 
   const buildComposite = useCallback(async () => {
     if (panels.length === 0) return;
+    const themeIdx = activeThemeIdx;
+    const themePanels = panels;
+    const themeRedrawn = redrawnPanelImages;
     setCompositing(true);
     try {
-      const urls = Array.from({ length: panels.length }, (_, i) => redrawnPanelImages[i]?.[0] ?? null);
-      const labels = Array.from({ length: panels.length }, (_, i) => `Panel ${i + 1}`);
+      const urls = Array.from({ length: themePanels.length }, (_, i) => themeRedrawn[i]?.[0] ?? null);
+      const labels = Array.from({ length: themePanels.length }, (_, i) => `Panel ${i + 1}`);
       // composeGridStoryboard auto-derives the (cols, rows) layout from
       // urls.length, so the composite sheet always matches the user's
       // selected panel count (2×2 / 2×3 / 3×3 / 3×4).
       const url = await composeGridStoryboard(urls, { panelLabels: labels });
-      setCompositeSheetUrl(url);
-      // Save to per-theme map so the composite is restored on theme switch.
-      setCompositeSheetUrlMap((prev) => ({ ...prev, [activeThemeIdx]: url }));
+      // 合成期间用户可能已切到别的主题：写入发起时的主题，别污染当前主题。
+      setCompositeSheetUrlMap((prev) => ({ ...prev, [themeIdx]: url }));
+      if (themeIdx === activeThemeIdx) setCompositeSheetUrl(url);
     } catch (err) {
       console.error(`${GRID_LOG_PREFIX} buildComposite failed:`, err);
       onError('合成面板图失败：' + (err instanceof Error ? err.message : String(err)));
@@ -945,10 +1619,15 @@ export function GridStoryboardMode({
     for (const [taskId, info] of Object.entries(finishedTasks)) {
       const { images, storyboardInfo } = info;
       if (!images || images.length === 0) continue;
+      // 同一个 taskId 会被重复处理（finishedTasks 每次新增都会重新遍历全部条目，
+      // 而每个 task 的 images 固定不变）。不记账的话：第二次遍历会把上轮已存满 2 张的
+      // gridImages 覆盖成 1 张（多图任务只剩一张显示）。
+      if (processedFinishedTaskIds.current.has(taskId)) continue;
       const hid = storyboardInfo?.historyId;
       if (!hid || !allHistoryIds.has(hid)) continue;
       const { panelIdx } = storyboardInfo ?? {};
       if (panelIdx === undefined) continue;
+      processedFinishedTaskIds.current.add(taskId);
 
       // ── Distinguish per-panel redraw vs original 9-grid generation.
       // If we registered this taskId when the user clicked "重绘" we treat it
@@ -961,7 +1640,10 @@ export function GridStoryboardMode({
       // per-panel task also lives in batchTaskIdsRef). We check this so
       // we can detect "all 9 panels are done" and clear isGenerating.
       const isBatchTask = batchTaskIdsRef.current.has(taskId);
-      if (isBatchTask) batchTaskIdsRef.current.delete(taskId);
+      if (isBatchTask) {
+        batchTaskIdsRef.current.delete(taskId);
+        batchTaskHistoryMapRef.current.delete(taskId);
+      }
 
       // Find which theme this historyId belongs to
       let themeIdx = -1;
@@ -983,7 +1665,10 @@ export function GridStoryboardMode({
           }
         }
       }
-      if (themeIdx < 0) themeIdx = activeThemeIdx;
+      // 任务不属于当前任何主题：跳过。以前这里会回退到 activeThemeIdx，
+      // 结果上一轮旧主题的完成任务图片被写进新主题的槽位，页面看起来
+      // “还是跳回旧主题”（截图3/4 的 bug）。
+      if (themeIdx < 0) continue;
 
       // Collect images for this task
       const newImages: string[] = [];
@@ -999,8 +1684,8 @@ export function GridStoryboardMode({
 
       if (isRedraw) {
         // ── Per-panel redraw branch ──
-        // The single redrawn image goes to the corresponding panel slot in the
-        // active theme's redrawnPanelImages. Do NOT touch gridImagesMap.
+        // The single redrawn image goes to the corresponding panel slot of the
+        // theme it belongs to. Do NOT touch gridImagesMap.
         if (themeIdx === activeThemeIdx) {
           setRedrawnPanelImages((prev) => {
             const next = { ...prev };
@@ -1011,22 +1696,25 @@ export function GridStoryboardMode({
             }
             return next;
           });
-          // Persist to the exact theme this task belongs to (may be inactive).
-          setRedrawnPanelImagesMap((prev) => {
-            const themeImages = { ...(prev[themeIdx] || {}) };
-            for (let i = 0; i < newImages.length; i++) {
-              if (newImages[i]) {
-                themeImages[i] = [...(themeImages[i] || []), newImages[i]];
-              }
-            }
-            return { ...prev, [themeIdx]: themeImages };
-          });
-          // Persist to per-panel image cache so it survives page refresh.
+        }
+        // Persist to the exact theme this task belongs to (may be inactive) so
+        // switching to that theme later restores its panels.
+        setRedrawnPanelImagesMap((prev) => {
+          const themeImages = { ...(prev[themeIdx] || {}) };
           for (let i = 0; i < newImages.length; i++) {
             if (newImages[i]) {
-              cacheStoryboardPanelImages(hid, i, [newImages[i]]).catch(() => {});
+              themeImages[i] = [...(themeImages[i] || []), newImages[i]];
             }
           }
+          return { ...prev, [themeIdx]: themeImages };
+        });
+        // Persist to per-panel image cache so it survives page refresh.
+        for (let i = 0; i < newImages.length; i++) {
+          if (newImages[i]) {
+            cacheStoryboardPanelImages(hid, i, [newImages[i]]).catch(() => {});
+          }
+        }
+        if (themeIdx === activeThemeIdx) {
           onSuccess?.(`第 ${(panelIdx ?? 0) + 1} 镜图片已生成`);
         }
         // Clear the per-panel loading indicator now that the image arrived.
@@ -1037,13 +1725,14 @@ export function GridStoryboardMode({
         // batch is now fully done, clear isGenerating so the UI can
         // settle on the view step. We check batchTaskIdsRef.current.size
         // — when it reaches 0, all N per-panel tasks have completed.
-        if (isBatchTask && batchTaskIdsRef.current.size === 0) {
-          setIsGenerating(false);
-          setIsGeneratingMap((prev) => ({ ...prev, [activeThemeIdx]: false }));
+        if (isBatchTask && !themeStillHasBatchTask(hid)) {
+          setIsGeneratingMap((prev) => ({ ...prev, [themeIdx]: false }));
+          if (themeIdx === activeThemeIdx) setIsGenerating(false);
           // Clear the separate-panel history ID since the batch is done.
-          setSeparatePanelsHistoryId(null);
-          const layoutHint = panels.length >= 9 ? '3×3' : panels.length >= 6 ? '2×3' : '2×2';
-          onSuccess?.(`独立 ${panels.length} 张分镜图已全部生成，已自动合成 ${layoutHint} 分镜`);
+          if (themeIdx === activeThemeIdx) setSeparatePanelsHistoryId(null);
+          const themePanels = completedThemesRef.current[themeIdx]?.panels || panels;
+          const layoutHint = themePanels.length >= 9 ? '3×3' : themePanels.length >= 6 ? '2×3' : '2×2';
+          onSuccess?.(`独立 ${themePanels.length} 张分镜图已全部生成，已自动合成 ${layoutHint} 分镜`);
         }
         continue;
       }
@@ -1140,9 +1829,10 @@ export function GridStoryboardMode({
       scene_description: p.scene_description,
       image_prompt: `${template.basePrompt}\n${p.image_prompt}`,
     }));
-    setPanels(templatePanels);
+    const templateSize = normalizeGridSize(templatePanels.length);
+    setPanels(normalizePanelsForGrid(templatePanels, templateSize));
     setGenerateSeparatePanels(false);
-    setGridSize(templatePanels.length as GridSize);
+    setGridSize(templateSize);
     setStep('edit');
     onSuccess(`已加载模板「${template.titleZh}」，可编辑提示词后生成图片`);
   };
@@ -1153,59 +1843,51 @@ export function GridStoryboardMode({
       return;
     }
     // Add all selected templates to completedThemes (same flow as theme library)
-    const newCompleted = selectedTemplates.map((template) => ({
-      themeTitle: template.titleZh,
-      panels: template.panels.map((p) => ({
+    const newCompleted = selectedTemplates.map((template) => {
+      const rawPanels = template.panels.map((p) => ({
         panel_number: p.panel_number,
         scene_description: p.scene_description,
         // Format: basePrompt\nPanelX: panel-specific-description (matches API format)
         image_prompt: `${template.basePrompt}\nPanel${p.panel_number}: ${p.image_prompt}`,
-      })),
-      gridSize: template.panels.length as GridSize,
-    }));
-
-    // Merge with existing completedThemes and create history entries
-    setCompletedThemes((prev) => {
-      const merged = [...prev];
-      const newHistoryIdMap: Record<number, string | null> = {};
-
-      for (const entry of newCompleted) {
-        const existing = merged.findIndex((t) => t.themeTitle === entry.themeTitle);
-        if (existing >= 0) {
-          merged[existing] = entry;
-        } else {
-          merged.push(entry);
-        }
-        // Create history entry for this template
-        const idx = merged.findIndex((t) => t.themeTitle === entry.themeTitle);
-        const historyId = addGridHistory({
-          plot: entry.themeTitle,
-          grid_size: entry.gridSize,
-          r18: r18Mode,
-          panels: entry.panels,
-        });
-        newHistoryIdMap[idx] = historyId;
-      }
-
-      completedThemesRef.current = merged;
-
-      // Merge history ID map
-      setCurrentHistoryIdMap((prevMap) => ({ ...prevMap, ...newHistoryIdMap }));
-
-      // Load first template's panels and show editor with theme tabs
-      const first = newCompleted[0];
-      setPanels(first.panels);
-      setGridSize(first.gridSize);
-      setActiveThemeIdx(0);
-      setCurrentHistoryId(newHistoryIdMap[0] || null);
-      sessionStorage.setItem('sb_latest_history_id', newHistoryIdMap[0] || '');
-      setStep('edit');
-      setSelectedTemplates([]);
-
-      return merged;
+      }));
+      const size = normalizeGridSize(rawPanels.length);
+      return { themeTitle: template.titleZh, panels: normalizePanelsForGrid(rawPanels, size), gridSize: size };
     });
 
-    onSuccess(`已选择 ${selectedTemplates.length} 个模板，点击主题标签切换编辑`);
+    // 新一轮主题池：只保留本次选中的模板，旧主题不再混进来
+    // （否则 activeThemeIdx=0 可能指向旧主题，页面显示旧主题内容。
+    const merged = [...newCompleted];
+    const newHistoryIdMap: Record<number, string | null> = {};
+    merged.forEach((entry, idx) => {
+      const historyId = addGridHistory({
+        plot: entry.themeTitle,
+        grid_size: entry.gridSize,
+        r18: r18Mode,
+        panels: entry.panels,
+      });
+      newHistoryIdMap[idx] = historyId;
+    });
+
+    completedThemesRef.current = merged;
+    setCompletedThemes(merged);
+    // 新一批主题：允许它们自动生图。
+    autoSubmittedThemesRef.current = new Set();
+    pendingAutoThemesRef.current = new Set(newCompleted.map((t) => t.themeTitle));
+
+    // Merge history ID map
+    setCurrentHistoryIdMap(newHistoryIdMap);
+
+    // Load first template's panels and show editor
+    const first = newCompleted[0];
+    setPanels(first.panels);
+    setGridSize(first.gridSize);
+    setActiveThemeIdx(0);
+    setCurrentHistoryId(newHistoryIdMap[0] || null);
+    sessionStorage.setItem('sb_latest_history_id', newHistoryIdMap[0] || '');
+    setStep('edit');
+    setSelectedTemplates([]);
+
+    onSuccess(`已选择 ${newCompleted.length} 个模板，正在生成图片`);
   };
 
   // ── Generate grid storyboard using the same API as linear storyboard ──
@@ -1234,7 +1916,7 @@ export function GridStoryboardMode({
   const maxRetries = 2;
 
   // Poll for grid task result - keeps polling until DONE or FAILED (no max limit)
-  const startGridTaskPolling = (taskId: string, themeTitle: string, taskIndex: number) => {
+  const startGridTaskPolling = (taskId: string, themeTitle: string, taskIndex: number, requestedGridSize: GridSize) => {
     let pollCount = 0;
 
     const pollInterval = setInterval(async () => {
@@ -1292,13 +1974,13 @@ export function GridStoryboardMode({
               const retryRes = await generateStoryboardOutline(
                 selectedThemes[taskIndex]?.id || 0,
                 themeTitle,
-                gridSize,
+                requestedGridSize,
                 r18Mode,
                 true
               );
               if (retryRes.task_id) {
                 // Start new polling for retry
-                startGridTaskPolling(retryRes.task_id, themeTitle, taskIndex);
+                startGridTaskPolling(retryRes.task_id, themeTitle, taskIndex, requestedGridSize);
                 return;
               } else if (retryRes.storyboard?.length) {
                 // Sync result - use retry result
@@ -1314,7 +1996,7 @@ export function GridStoryboardMode({
           }
 
           // Post-process panels for clothing progression
-          const processedPanels = applyClothingProgression(resultPanels);
+          const processedPanels = applyClothingProgression(normalizePanelsForGrid(resultPanels, requestedGridSize));
 
           setGridTasks((prev) => {
             const next = [...prev];
@@ -1323,6 +2005,7 @@ export function GridStoryboardMode({
                 ...next[taskIndex],
                 status: 'DONE',
                 panels: processedPanels,
+                gridSize: requestedGridSize,
                 progress: `完成 ${processedPanels.length} 格`,
               };
             }
@@ -1332,7 +2015,7 @@ export function GridStoryboardMode({
           const completedEntry = {
             themeTitle,
             panels: processedPanels,
-            gridSize: processedPanels.length as GridSize,
+            gridSize: requestedGridSize,
           };
           setCompletedThemes((prev) => {
             const existing = prev.findIndex((t) => t.themeTitle === themeTitle);
@@ -1346,6 +2029,13 @@ export function GridStoryboardMode({
             completedThemesRef.current = next;
             return next;
           });
+          // 当前正在查看的主题完成时，把分镜填进编辑器。
+          // 自动生图由下面监听 completedThemes 的 effect 统一触发（每个主题各自提交）。
+          if (taskIndex === activeThemeIdxRef.current) {
+            setPanels(processedPanels);
+            setGridSize(requestedGridSize);
+            setStep('edit');
+          }
         } else if (statusRes.status === 'FAILED') {
           // Retry on failure
           const retryCount = retryCountRef.current[taskIndex] || 0;
@@ -1370,12 +2060,12 @@ export function GridStoryboardMode({
               const retryRes = await generateStoryboardOutline(
                 selectedThemes[taskIndex]?.id || 0,
                 themeTitle,
-                gridSize,
+                requestedGridSize,
                 r18Mode,
                 true
               );
               if (retryRes.task_id) {
-                startGridTaskPolling(retryRes.task_id, themeTitle, taskIndex);
+                startGridTaskPolling(retryRes.task_id, themeTitle, taskIndex, requestedGridSize);
                 return;
               }
             } catch (retryErr) {
@@ -1435,14 +2125,14 @@ export function GridStoryboardMode({
           const newCompleted = successful.map((t) => ({
             themeTitle: t.themeTitle,
             panels: t.panels!,
-            gridSize: t.panels!.length as GridSize,
+            gridSize: t.gridSize ?? normalizeGridSize(t.panels!.length),
           }));
           completedThemesRef.current = newCompleted;
           setCompletedThemes(newCompleted);
           // Auto-load first theme only if no theme is currently displayed
           if (panels.length === 0 || step === 'themes') {
             setPanels(successful[0].panels!);
-            setGridSize(successful[0].panels!.length as GridSize);
+            setGridSize(successful[0].gridSize ?? normalizeGridSize(successful[0].panels!.length));
             setActiveThemeIdx(0);
             setStep('edit');
             // Create history entry for first theme only if none exists
@@ -1477,7 +2167,7 @@ export function GridStoryboardMode({
     if (!theme) {
       const task = gridTasks.find((t) => t.themeTitle === themeTitle && t.status === 'DONE');
       if (task?.panels) {
-        theme = { themeTitle: task.themeTitle, panels: task.panels, gridSize: task.panels.length as GridSize };
+        theme = { themeTitle: task.themeTitle, panels: task.panels, gridSize: task.gridSize ?? normalizeGridSize(task.panels.length) };
       }
     }
     if (theme) {
@@ -1517,8 +2207,9 @@ export function GridStoryboardMode({
       setCurrentHistoryId(newHistoryId);
       setRedrawnPanelImages(newRedrawnPanelImages);
       setCompositeSheetUrl(newCompositeSheet);
-      setPanels(theme.panels);
-      setGridSize(theme.gridSize);
+      const loadSize = normalizeGridSize(theme.gridSize || theme.panels.length);
+      setPanels(normalizePanelsForGrid(theme.panels, loadSize));
+      setGridSize(loadSize);
       setActiveThemeIdx(newThemeIdx);
       // Restore step: if generating, show view; if has images, show view; else show edit
       if (newIsGenerating) {
@@ -1529,18 +2220,14 @@ export function GridStoryboardMode({
         setStep('edit');
       }
       // Note: Do NOT create new history entry when loading a theme - this causes duplicates
-      onSuccess(`已加载「${theme.themeTitle}」分镜`);
     }
   };
 
-  // 刷新/返回页面后，优先恢复到上次正在查看的九宫格主题。
-  useEffect(() => {
-    if (!completedThemes.length) return;
-    const saved = (() => { try { return localStorage.getItem('nsfwxo_grid_active_theme'); } catch { return null; } })();
-    if (!saved) return;
-    const idx = completedThemes.findIndex((t) => t.themeTitle === saved);
-    if (idx >= 0 && idx !== activeThemeIdx) handleLoadTheme(saved);
-  }, [completedThemes.length]);
+  // 主题恢复只在挂载时做一次（见上面的 session restore effect）。
+  // 用户之后主动切换主题 / 加载模板 / 生成新主题时，不能再被
+  // localStorage 里的旧主题名拉回（截图3/4 的 bug）。
+
+
 
   // 主题切换后，如果当前显示图与主题 map 不一致，强制恢复该主题图片
   useEffect(() => {
@@ -1611,6 +2298,24 @@ export function GridStoryboardMode({
       return;
     }
 
+    // 点击后立即进入“编辑分镜”页（不等待任何主题大纲生成完）。
+    // 主题标签只保留本次选中的主题，上一轮的历史主题不再显示。
+    const seededThemes = selectedThemes.map((t) => ({
+      themeTitle: t.title,
+      panels: [] as GridPanel[],
+      gridSize,
+    }));
+    completedThemesRef.current = seededThemes;
+    setCompletedThemes(seededThemes);
+    setActiveThemeIdx(0);
+    setPanels([]);
+    setGridSize(gridSize);
+    setCurrentHistoryId(null);
+    // 新一轮：允许同名主题重新自动生图。
+    autoSubmittedThemesRef.current = new Set();
+    pendingAutoThemesRef.current = new Set(selectedThemes.map((t) => t.title));
+    setStep('edit');
+
     // Clear any existing polling
     gridPollIntervalsRef.current.forEach((interval) => clearInterval(interval));
     gridPollIntervalsRef.current = [];
@@ -1623,12 +2328,13 @@ export function GridStoryboardMode({
     isGeneratingRef.current = true;
     setLoading(true);
 
+    const requestedGridSize = gridSize;
     // Generate for ALL selected themes in parallel
-    const tasks: Array<{ taskId: string; themeTitle: string; status: string; progress?: string; panels?: GridPanel[]; startTime?: number }> = [];
+    const tasks: Array<{ taskId: string; themeTitle: string; status: string; progress?: string; panels?: GridPanel[]; startTime?: number; gridSize?: GridSize }> = [];
 
     for (const theme of selectedThemes) {
       console.log(`${GRID_LOG_PREFIX} submitting task for theme: ${theme.title}`);
-      tasks.push({ taskId: '', themeTitle: theme.title, status: 'SUBMITTING', startTime: Date.now() });
+      tasks.push({ taskId: '', themeTitle: theme.title, status: 'SUBMITTING', startTime: Date.now(), gridSize: requestedGridSize });
     }
     setGridTasks([...tasks]);
 
@@ -1636,7 +2342,7 @@ export function GridStoryboardMode({
     const results = await Promise.allSettled(
       selectedThemes.map(async (theme, index) => {
         try {
-          const res = await submitOutlineWithTimeout(theme.id, theme.title, gridSize, r18Mode, true);
+          const res = await submitOutlineWithTimeout(theme.id, theme.title, requestedGridSize, r18Mode, true);
           if (res.task_id) {
             setGridTasks((prev) => {
               const next = [...prev];
@@ -1655,7 +2361,7 @@ export function GridStoryboardMode({
               console.warn(`${GRID_LOG_PREFIX} ${theme.title} has ${emptyPanels.length} empty panels, retrying (${retryCount + 1}/${maxRetries})...`);
 
               // Retry the generation (async mode)
-              const retryRes = await generateStoryboardOutline(theme.id, theme.title, gridSize, r18Mode, true);
+              const retryRes = await generateStoryboardOutline(theme.id, theme.title, requestedGridSize, r18Mode, true);
               if (retryRes.task_id) {
                 setGridTasks((prev) => {
                   const next = [...prev];
@@ -1669,12 +2375,31 @@ export function GridStoryboardMode({
             }
 
             // Post-process panels for clothing progression
-            const processedPanels = applyClothingProgression(res.storyboard);
+            const processedPanels = applyClothingProgression(normalizePanelsForGrid(res.storyboard, requestedGridSize));
             setGridTasks((prev) => {
               const next = [...prev];
               next[index] = { ...next[index], status: 'DONE', panels: processedPanels };
               return next;
             });
+            // 同步回包也视为主题大纲完成：加入 completedThemes，触发主题标签/自动生图/历史，
+            // 否则该主题只停留在 gridTasks 中，界面看起来像“只生成了 1 个主题”。
+            const completedEntry = {
+              themeTitle: theme.title,
+              panels: processedPanels,
+              gridSize: requestedGridSize,
+            };
+            setCompletedThemes((prev) => {
+              const existing = prev.findIndex((t) => t.themeTitle === theme.title);
+              const next = existing >= 0 ? [...prev] : [...prev, completedEntry];
+              if (existing >= 0) next[existing] = completedEntry;
+              completedThemesRef.current = next;
+              return next;
+            });
+            if (index === activeThemeIdxRef.current) {
+              setPanels(processedPanels);
+              setGridSize(requestedGridSize);
+              setStep('edit');
+            }
             return { taskId: '', themeTitle: theme.title, index, panels: processedPanels };
           }
           throw new Error('返回的分镜为空');
@@ -1692,7 +2417,7 @@ export function GridStoryboardMode({
     // Start polling for tasks that got a task_id
     results.forEach((result) => {
       if (result.status === 'fulfilled' && result.value?.taskId) {
-        startGridTaskPolling(result.value.taskId, result.value.themeTitle, result.value.index);
+        startGridTaskPolling(result.value.taskId, result.value.themeTitle, result.value.index, requestedGridSize);
       }
     });
 
@@ -1751,46 +2476,91 @@ export function GridStoryboardMode({
 
   // ── Image generation handler (single grid image) ──
 
-  const handleGenerateImage = useCallback(async () => {
-    if (!fullPrompt.trim()) return;
+  const handleGenerateImage = useCallback(async (override?: { themeIdx?: number; panels?: GridPanel[]; gridSize?: GridSize; themeTitle?: string }) => {
+    // Per-theme override: a background theme can submit its own image task as
+    // soon as its outline is ready, without hijacking the editor the user is
+    // currently looking at.
+    const genPanels = override?.panels ?? panels;
+    const genGridSize = override?.gridSize ?? gridSize;
+    const themeIdx = override?.themeIdx ?? activeThemeIdx;
+    const isActiveTheme = themeIdx === activeThemeIdx;
+    const basePrompt = override
+      ? buildFullGridPromptDetailed(genPanels, genGridSize).prompt
+      : fullPrompt;
+    if (!basePrompt.trim()) return;
     if (taskManager.isFull) { onError('任务队列已满'); return; }
 
-    console.log(`${GRID_LOG_PREFIX} handleGenerateImage called, prompt length=${fullPrompt.length}`);
+    // Submit guard: the composite prompt must structurally match the selected
+    // grid. Old builds / stale editor text could carry a different panel count
+    // (legacy SHOT headers, 8 panels, duplicate layout blocks) and weak image
+    // models then drift to 12 tiles. Rebuild from `panels` when mismatched.
+    const layout = getGridLayout(genGridSize);
+    const expectedPanelCount = layout.cols * layout.rows;
+    let effectiveFullPrompt = basePrompt;
+    if (!isGridPromptStructureValid(effectiveFullPrompt, expectedPanelCount, layout.rows, layout.cols)) {
+      let anchorText: string | undefined;
+      if (digitalHumanMode && selectedGirlfriend) {
+        const charId = (selectedGirlfriend.id as string).toUpperCase().slice(0, 4);
+        anchorText =
+          `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，` +
+          `五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，` +
+          `动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`;
+      }
+      const rebuilt = genPanels.length > 0
+        ? buildFullGridPromptDetailed(genPanels, genGridSize, { anchorText }).prompt
+        : '';
+      if (!rebuilt.trim()) {
+        onError(`当前提示词不是有效的 ${layout.cols}×${layout.rows}（${expectedPanelCount} 格）九宫格提示词，已阻止提交`);
+        return;
+      }
+      effectiveFullPrompt = rebuilt;
+      if (isActiveTheme) setFullPrompt(rebuilt);
+      onError(`提示词与当前 ${layout.cols}×${layout.rows}（${expectedPanelCount} 格）布局不一致，已按当前分镜重建后提交`);
+    }
+
+    console.log(`${GRID_LOG_PREFIX} handleGenerateImage called, themeIdx=${themeIdx}, prompt length=${effectiveFullPrompt.length}`);
 
     // Get theme title from completedThemes or gridTasks for THIS theme index
-    const themeTitle = completedThemesRef.current[activeThemeIdx]?.themeTitle
-      || gridTasks[activeThemeIdx]?.themeTitle
+    const themeTitle = override?.themeTitle
+      || completedThemesRef.current[themeIdx]?.themeTitle
+      || gridTasks[themeIdx]?.themeTitle
       || selectedTemplates[0]?.titleZh
-      || `九宫格${activeThemeIdx + 1}`;
+      || `九宫格${themeIdx + 1}`;
 
-    // Reuse existing history ID for this theme if available, otherwise create new
-    let historyId = currentHistoryIdMap[activeThemeIdx];
-    if (!historyId) {
-      historyId = addGridHistory({
-        plot: themeTitle,
-        grid_size: panels.length,
-        r18: r18Mode,
-        panels,
-      });
+    const historyId = ensureHistoryForTheme(themeTitle, genPanels, themeIdx, isActiveTheme);
+
+    // 新任务开始前自动清空该主题上一轮的全部生成资产（图片/分镜/裁剪首帧/视频/历史缩略图）。
+    clearThemeGeneratedAssets(themeIdx, themeTitle, historyId);
+
+    // Ignore any late results from the previous image batch of this theme.
+    // The backend task may still run, but it must not overwrite the new round.
+    for (const t of taskManager.tasks) {
+      if (t.storyboardInfo?.historyId === historyId) {
+        processedFinishedTaskIds.current.add(t.id);
+      }
     }
-    setCurrentHistoryId(historyId);
-    setCurrentHistoryIdMap((prev) => ({ ...prev, [activeThemeIdx]: historyId }));
-    sessionStorage.setItem('sb_latest_history_id', historyId);
+    // Reset the batch tracker for THIS theme so the finishedTasks effect
+    // knows this is a fresh 9-task digital-human batch. Other themes'
+    // in-flight batches must keep their tracking entries.
+    for (const tid of Array.from(batchTaskIdsRef.current)) {
+      if (batchTaskHistoryMapRef.current.get(tid) === historyId) {
+        batchTaskIdsRef.current.delete(tid);
+        batchTaskHistoryMapRef.current.delete(tid);
+      }
+    }
 
-    setIsGenerating(true);
-    setIsGeneratingMap((prev) => ({ ...prev, [activeThemeIdx]: true }));
-    setStep('view');
-    setGridImages([]);
-    setActiveImageIdx(0);
-    // Save images for current theme index
-    setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: [] }));
-    // Reset per-panel redrawn images since the user is regenerating the whole grid.
-    setRedrawnPanelImages({});
-    // Reset the batch tracker so the finishedTasks effect knows this is a
-    // fresh 9-task digital-human batch.
-    batchTaskIdsRef.current.clear();
-    // Reset the frontend-composited sheet so the view shows a fresh build.
-    setCompositeSheetUrl(null);
+    if (isActiveTheme) {
+      setIsGenerating(true);
+      setStep('view');
+      setGridImages([]);
+      setActiveImageIdx(0);
+      setGridImagesMap((prev) => ({ ...prev, [themeIdx]: [] }));
+      setRedrawnPanelImages({});
+      setCompositeSheetUrl(null);
+      // 新一轮任务：不能清空 processedFinishedTaskIds，否则其他主题已完成的任务
+      // 会被重新处理、覆盖已存好的图片。taskId 本身不会复用，无需清理。
+    }
+    setIsGeneratingMap((prev) => ({ ...prev, [themeIdx]: true }));
 
     let imagePath = selectedGirlfriend?.portraitUrl || '';
     let downloadUrl = '';
@@ -1812,9 +2582,8 @@ export function GridStoryboardMode({
     }
 
     // Submit image generation tasks (may produce multiple images)
-    // We submit one task per expected image (usually 1-2)
-    // 多主题时每个主题只出 1 张（2 主题 = 2 张）；单主题出 2 张候选
-    const imageCount = selectedThemes.length > 1 ? 1 : 2;
+    // 每个主题默认出 2 张候选；多主题并发生成时也保持每主题 2 张
+    const imageCount = 2;
 
     // ── Determine the effective generation mode ────────────────────────────
     // digitalHumanMode always uses separate-per-panel tasks (character anchor).
@@ -1870,8 +2639,8 @@ export function GridStoryboardMode({
         let submittedCount = 0;
         let skippedEmpty = 0;
 
-        for (let i = 0; i < panels.length; i++) {
-          const panel = panels[i];
+        for (let i = 0; i < genPanels.length; i++) {
+          const panel = genPanels[i];
 
           // Extract the per-panel text. Strip "PanelN:" prefix and any
           // leftover single-shot / no-grid qualifiers that the per-panel
@@ -1880,6 +2649,7 @@ export function GridStoryboardMode({
           const rawPrompt = panel.image_prompt || panel.scene_description || '';
           const panelMatch = rawPrompt.match(/Panel\d+:\s*(.*)/s);
           let panelText = (panelMatch ? panelMatch[1] : rawPrompt).trim();
+          panelText = enforceGridPanelContinuity(panelText, i, genPanels.length);
 
           if (panelText.length < 20) {
             // Skip near-empty panels rather than submit a meaningless task.
@@ -1916,6 +2686,7 @@ export function GridStoryboardMode({
             // full 9-panel batch has completed (used to clear isGenerating
             // and trigger composite rebuild).
             batchTaskIdsRef.current.add(tid);
+            batchTaskHistoryMapRef.current.set(tid, historyId);
             submittedCount++;
             console.log(`${GRID_LOG_PREFIX} panel ${i + 1} task submitted, taskId=${tid}`);
           } catch (panelErr) {
@@ -1932,7 +2703,7 @@ export function GridStoryboardMode({
         );
         onSuccess(
           `已为 ${submittedCount} 个分镜提交图生图任务${skippedEmpty ? `（跳过 ${skippedEmpty} 个空白镜）` : ''}，` +
-          `完成后将自动合成 ${panels.length >= 9 ? '3×3' : panels.length >= 6 ? '2×3' : '2×2'} 分镜`,
+          `完成后将自动合成 ${genPanels.length >= 9 ? '3×3' : genPanels.length >= 6 ? '2×3' : '2×2'} 分镜`,
         );
       } else if (useSeparatePanels && !digitalHumanMode) {
         // ── Txt2img separate panel mode ─────────────────────────────────
@@ -1946,21 +2717,22 @@ export function GridStoryboardMode({
 
         const sepHistoryId = addGridHistory({
           plot: `${themeTitle}（独立分镜）`,
-          grid_size: panels.length,
+          grid_size: genPanels.length,
           r18: r18Mode,
-          panels,
+          panels: genPanels,
         });
-        setSeparatePanelsHistoryId(sepHistoryId);
-        setSeparatePanelsHistoryMap(prev => ({ ...prev, [activeThemeIdx]: sepHistoryId }));
+        if (isActiveTheme) setSeparatePanelsHistoryId(sepHistoryId);
+        setSeparatePanelsHistoryMap(prev => ({ ...prev, [themeIdx]: sepHistoryId }));
 
         let submittedCount = 0;
         let skippedEmpty = 0;
 
-        for (let i = 0; i < panels.length; i++) {
-          const panel = panels[i];
+        for (let i = 0; i < genPanels.length; i++) {
+          const panel = genPanels[i];
           const rawPrompt = panel.image_prompt || panel.scene_description || '';
           const panelMatch = rawPrompt.match(/Panel\d+:\s*(.*)/s);
           let panelText = (panelMatch ? panelMatch[1] : rawPrompt).trim();
+          panelText = enforceGridPanelContinuity(panelText, i, genPanels.length);
 
           if (panelText.length < 20) {
             skippedEmpty++;
@@ -1998,6 +2770,7 @@ export function GridStoryboardMode({
             );
             redrawTaskIdsRef.current.add(tid);
             batchTaskIdsRef.current.add(tid);
+            batchTaskHistoryMapRef.current.set(tid, sepHistoryId);
             submittedCount++;
           } catch (panelErr) {
             console.error(`${GRID_LOG_PREFIX} panel ${i + 1} txt2img submit failed:`, panelErr);
@@ -2022,7 +2795,7 @@ export function GridStoryboardMode({
         // so the only failure mode this trim guards against doesn't apply).
         // The repetitive-adverb dedupe still runs and is harmless for grid
         // prompts since Chinese adverbs aren't part of the OUTPUT LAYOUT block.
-        const rawFinalPrompt = withQualityBoost(sanitizePromptForClip(fullPrompt, 20000));
+        const rawFinalPrompt = withQualityBoost(sanitizePromptForClip(effectiveFullPrompt, 20000));
         const finalPrompt = imageModel === 'moss' ? normalizeMossPrompt(rawFinalPrompt) : rawFinalPrompt;
         let nodes = [] as ReturnType<typeof buildTxt2ImgNodeList>;
         if (imageModel === 'official') {
@@ -2055,15 +2828,88 @@ export function GridStoryboardMode({
       onError(err instanceof Error ? err.message : '生成失败');
       setIsGenerating(false);
     }
-  }, [fullPrompt, panels, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, selectedTemplates, generateSeparatePanels, selectedThemes]);
+  }, [fullPrompt, panels, gridSize, activeThemeIdx, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, selectedTemplates, generateSeparatePanels, selectedThemes, imageModel]);
 
   // ── Regenerate handler ──
 
   const handleRegenerate = useCallback(async () => {
-    if (!fullPrompt.trim() || isGenerating || isGeneratingMap[activeThemeIdx]) return;
+    if (panels.length === 0) return;
     if (taskManager.isFull) { onError('任务队列已满'); return; }
-    await handleGenerateImage();
-  }, [fullPrompt, isGenerating, isGeneratingMap, activeThemeIdx, taskManager, onError, handleGenerateImage]);
+    const hasPrompt = !!fullPrompt.trim();
+    if (!hasPrompt) {
+      const rebuilt = buildFullGridPromptDetailed(panels, gridSize).prompt;
+      if (!rebuilt.trim()) return;
+      setFullPrompt(rebuilt);
+    }
+    // 不再被 isGenerating 拦截：即使旧任务尚未收尾，也允许用户重新发起一轮生成。
+    await handleGenerateImage(
+      hasPrompt ? undefined : { panels, gridSize, themeIdx: activeThemeIdx, themeTitle: activeThemeTitle },
+    );
+  }, [fullPrompt, panels, gridSize, activeThemeIdx, activeThemeTitle, taskManager, onError, handleGenerateImage]);
+
+  // 自动生图：任何一个主题的大纲生成完成，就立刻为该主题提交生图任务，
+  // 不等其他主题，也不需要用户手动点“生成九宫格分镜图片”。
+  // autoSubmittedThemesRef 保证每个主题只自动提交一次。
+  useEffect(() => {
+    for (let idx = 0; idx < completedThemes.length; idx++) {
+      const theme = completedThemes[idx];
+      if (!theme?.panels?.length) continue;
+      if (!pendingAutoThemesRef.current.has(theme.themeTitle)) continue;
+      if (autoSubmittedThemesRef.current.has(theme.themeTitle)) continue;
+      // 队列满时先不标记，等已有任务结束、effect 再次运行时重试。
+      if (taskManager.isFull) break;
+      autoSubmittedThemesRef.current.add(theme.themeTitle);
+      void handleGenerateImage({
+        themeIdx: idx,
+        panels: theme.panels,
+        gridSize: theme.gridSize || normalizeGridSize(theme.panels.length),
+        themeTitle: theme.themeTitle,
+      });
+    }
+  }, [completedThemes, handleGenerateImage, taskManager.tasks.length]);
+
+  // 刷新 / 切页返回后继续显示生图进度：只把「确实还有任务在跑」的主题标成生成中。
+  // 以前只要有任意主题在生图，就会把当前主题也标成生成中，导致当前主题已出图时
+  // 「重新生成」按钮仍被禁用；这里改为按 historyId 归属到各主题独立统计。
+  useEffect(() => {
+    const themeRunning = new Set<number>();
+    const resolveThemeIdx = (historyId?: string | null): number => {
+      if (!historyId) return -1;
+      if (currentHistoryId === historyId) return activeThemeIdx;
+      for (const [idx, hid] of Object.entries(currentHistoryIdMap)) {
+        if (hid === historyId) return Number(idx);
+      }
+      if (separatePanelsHistoryId === historyId) return activeThemeIdx;
+      for (const [idx, hid] of Object.entries(separatePanelsHistoryMap)) {
+        if (hid === historyId) return Number(idx);
+      }
+      return -1;
+    };
+    for (const t of taskManager.tasks) {
+      if (!t.storyboardInfo || ['FINISHED', 'FAILED'].includes(t.status)) continue;
+      const idx = resolveThemeIdx(t.storyboardInfo.historyId);
+      if (idx >= 0) themeRunning.add(idx);
+      else if (!currentHistoryId) themeRunning.add(activeThemeIdx);
+    }
+    setIsGeneratingMap((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      completedThemesRef.current.forEach((_, idx) => {
+        const running = themeRunning.has(idx);
+        if (next[idx] !== running) { next[idx] = running; changed = true; }
+      });
+      for (const key of Object.keys(next)) {
+        const idx = Number(key);
+        if (!themeRunning.has(idx) && next[idx]) { next[idx] = false; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+    const activeRunning = themeRunning.has(activeThemeIdx);
+    setIsGenerating(activeRunning);
+    if (activeRunning) {
+      setStep((s) => (s === 'themes' ? 'view' : s));
+    }
+  }, [taskManager.tasks, currentHistoryId, currentHistoryIdMap, separatePanelsHistoryId, separatePanelsHistoryMap, activeThemeIdx]);
 
   // ── Per-panel smart edit: modify prompt to emphasize variety ──
   // (The regenerateGridPanel API is not available, so we use a smart edit approach:
@@ -2152,8 +2998,8 @@ export function GridStoryboardMode({
 
     let cleanedPrompt = rawPrompt
       .replace(NINE_GRID_REGEX, '')
-      .replace(/^Panel\d+:\s*/gi, '')
-      .replace(/\nPanel\d+:\s*/gi, '\n')
+      .replace(/^Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]\s*/gi, '')
+      .replace(/\n\s*Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]\s*/gi, '\n')
       .trim();
 
     for (const [regex, replacement] of PLURAL_NEUTRALIZERS) {
@@ -2260,32 +3106,241 @@ export function GridStoryboardMode({
     console.log(`${GRID_LOG_PREFIX} handleHistoryLoad:`, item.plot);
     // Guard: if a redraw is in progress, don't overwrite the panel state with stale history data.
     // The redraw API call is still running and will update the panels when it completes.
+    // A history row must always be viewable. A stale redraw flag must not
+    // trap the user on the edit screen; clear it and restore the saved row.
     if (redrawPanelIdx !== null) {
-      console.warn(`${GRID_LOG_PREFIX} handleHistoryLoad: blocked because redrawPanelIdx=${redrawPanelIdx} (redraw in progress)`);
-      setShowHistory(false);
-      return;
+      console.warn(`${GRID_LOG_PREFIX} handleHistoryLoad: clearing stale redrawPanelIdx=${redrawPanelIdx}`);
+      setRedrawPanelIdx(null);
     }
-    setPanels(item.panels);
-    setGridSize(item.grid_size as GridSize);
+    // A history row must restore the exact theme title used by the video
+    // state map. If this row is not in the persisted theme pool, add it so
+    // the video preview and retry state are reachable from the history entry.
+    let themeIdx = completedThemesRef.current.findIndex((t) => t.themeTitle === item.plot);
+    if (themeIdx < 0) {
+      const addedTheme = { themeTitle: item.plot, panels: item.panels, gridSize: normalizeGridSize(item.grid_size || item.panels.length) };
+      const nextThemes = [...completedThemesRef.current, addedTheme];
+      completedThemesRef.current = nextThemes;
+      setCompletedThemes(nextThemes);
+      themeIdx = nextThemes.length - 1;
+    }
+    setActiveThemeIdx(themeIdx);
+    const historySize = normalizeGridSize(item.grid_size || item.panels.length);
+    const historyPanels = normalizePanelsForGrid(item.panels, historySize);
+    setPanels(historyPanels);
+    setGridSize(historySize);
     setCurrentHistoryId(item.id);
-    setCurrentHistoryIdMap((prev) => ({ ...prev, [activeThemeIdx]: item.id }));
+    setCurrentHistoryIdMap((prev) => ({ ...prev, [themeIdx]: item.id }));
     setShowHistory(false);
     setStep('edit');
 
     const cached = getCachedStoryboardPanelImages(item.id, 0);
     if (cached.length > 0) {
-      // Load all cached images for this history
-      const allCached: string[] = [];
-      for (let i = 0; i < 4; i++) {
-        const imgs = getCachedStoryboardPanelImages(item.id, i);
-        if (imgs.length > 0) allCached[i] = imgs[0];
-      }
-      setGridImages(allCached.slice(0, 2));
-      setGridImagesMap((prev) => ({ ...prev, [activeThemeIdx]: allCached.slice(0, 2) }));
-      setStep('view');
+      setGridImages(cached.slice(0, 2));
+      setGridImagesMap((prev) => ({ ...prev, [themeIdx]: cached.slice(0, 2) }));
     }
+    // Crop frames are stored at 100+i; an older cache may use i. Check the
+    // whole grid (not just the first four) before deciding whether this
+    // history row can open the video view.
+    const totalCells = historyPanels.length;
+    let hasCropCache = false;
+    const restoredFrames: Record<string, string> = {};
+    for (let i = 0; i < totalCells; i++) {
+      const frame = getCachedStoryboardPanelImages(item.id, 100 + i)[0]
+        || getCachedStoryboardPanelImages(item.id, i)[0];
+      if (frame) {
+        hasCropCache = true;
+        restoredFrames[`${item.plot}:${i}`] = frame;
+        restoredFrames[`${themeIdx}:${i}`] = frame;
+      }
+    }
+    if (Object.keys(restoredFrames).length) setCachedFramesMap((prev) => ({ ...prev, ...restoredFrames }));
+    let historyVideo = gridVideoMap[item.plot]
+      || gridVideoMap[String(themeIdx)]
+      || Object.values(gridVideoMap).find((v) => v?.title === item.plot);
+    if (!historyVideo) {
+      // Final videos are also written to the global video history. Recover
+      // them if the grid map entry was evicted or predates title keys.
+      try {
+        const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
+        const match = records.find((r: any) => typeof r?.prompt === 'string' && r.prompt.includes(item.plot));
+        const url = match?.images?.[0];
+        if (url) historyVideo = { status: 'done', url, title: item.plot };
+      } catch {}
+    }
+    if (historyVideo) setGridVideoFor(themeIdx, historyVideo);
+    setStep(cached.length > 0 || hasCropCache || !!historyVideo?.url || !!historyVideo?.children?.length ? 'view' : 'edit');
     onSuccess(`已加载历史记录：${item.plot}`);
   };
+  const mergeInFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const mergeDoneGridChildren = async (themeIdx: number, children: GridVideoChild[], publishedId?: string, shouldAbort?: () => boolean): Promise<string | null> => {
+    const mergeKey = gridVideoKey(themeIdx);
+    const inFlight = mergeInFlightRef.current.get(mergeKey);
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      const done = children.filter((c) => c.status === 'done' && c.url);
+      if (!done.length) return null;
+      let videoUrl = done[0].url!;
+      if (done.length > 1) {
+        const concat = await concatDaotaiVideos(apiKey, done.map((c) => c.url!));
+        if (shouldAbort?.()) return null;
+        videoUrl = concat.video_url;
+      }
+      if (shouldAbort?.()) return null;
+      const title = completedThemesRef.current[themeIdx]?.themeTitle || activeThemeTitle;
+      const prompt = buildGridH3VideoPrompt(panels, title);
+      const id = publishedId || `grid-${done[0].taskId || Date.now()}`;
+      setGridVideoFor(themeIdx, { status: 'done', url: videoUrl, children: [...children] });
+      saveGridVideoHistory(videoUrl, prompt, id, '九宫格分镜视频');
+      publishExternalVideoTask({
+        id, taskId: done[0].taskId || '', status: 'FINISHED', prompt, imagePreview: '', images: [videoUrl],
+        coins: null, elapsedSeconds: 0, error: null, startTime: Date.now(), nodeInfoList: [],
+        engine: 'daotai', workflowId: videoSettings.workflowId,
+      });
+      void cacheVideo(videoUrl);
+      return videoUrl;
+    })();
+    mergeInFlightRef.current.set(mergeKey, run);
+    try {
+      return await run;
+    } finally {
+      if (mergeInFlightRef.current.get(mergeKey) === run) mergeInFlightRef.current.delete(mergeKey);
+    }
+  };
+
+  // A finished batch may be restored after a refresh (or all children may
+  // finish through a persisted poller) without the original submit loop
+  // running its final merge step. Auto-merge settled batches until a final
+  // video URL exists.
+  useEffect(() => {
+    const key = gridVideoKey(activeThemeIdx);
+    const current = gridVideoMap[key] || gridVideoMap[String(activeThemeIdx)];
+    const children = current?.children || [];
+    if (!children.length || current?.url) return;
+    const settled = children.every((c) => c.status === 'done' || c.status === 'failed');
+    const done = children.filter((c) => c.status === 'done' && c.url);
+    if (!settled || !done.length) return;
+    void mergeDoneGridChildren(activeThemeIdx, children).catch((err) => {
+      console.error('[grid-video] auto merge failed:', err);
+    });
+  }, [activeThemeIdx, gridVideoMap]);
+
+  // 函数式更新单格状态：并发轮询/重试/合成都基于最新 state 打补丁，
+  // 避免「重试拿旧数组覆盖别的格刚完成的进度」导致首帧/视频错位。
+  const updateGridChild = (themeIdx: number, childIdx: number, patch: Partial<GridVideoChild>) => {
+    setGridVideoMap((prev) => {
+      const key = gridVideoKey(themeIdx);
+      const cur = prev[key] || prev[String(themeIdx)];
+      if (!cur?.children?.length) return prev;
+      const children = cur.children.map((c, i) => (i === childIdx ? { ...c, ...patch } : c));
+      const saved = { ...cur, children };
+      return { ...prev, [key]: saved, [String(themeIdx)]: saved };
+    });
+  };
+
+  // 对齐 RunningHub 后台任务 ID：轮询拿到平台真实 ID 后，把该格记录的 taskId
+  // 从内部 job.id 替换成平台 ID（展示、历史、找回都与后台一致）。
+  const adoptPlatformTaskId = (themeIdx: number, childIdx: number, internalId: string, platformId: string) => {
+    if (!platformId || platformId === internalId) return;
+    updateGridChild(themeIdx, childIdx, { taskId: platformId });
+    const key = gridVideoKey(themeIdx);
+    const cur = gridVideoMapRef.current[key] || gridVideoMapRef.current[String(themeIdx)];
+    const saved = cur ? { ...cur, taskId: cur.taskId === internalId ? platformId : cur.taskId } : undefined;
+    if (saved) {
+      setGridVideoMap((prev) => ({ ...prev, [key]: saved, [String(themeIdx)]: saved }));
+      try {
+        const raw = JSON.parse(localStorage.getItem('nsfwxo_grid_video_tasks') || '{}');
+        const rec = raw[key] || raw[String(themeIdx)];
+        if (rec && rec.taskId === internalId) {
+          rec.taskId = platformId;
+          raw[key] = rec;
+          raw[String(themeIdx)] = rec;
+          localStorage.setItem('nsfwxo_grid_video_tasks', JSON.stringify(raw));
+        }
+      } catch {}
+    }
+  };
+
+  const handleRetryGridChild = async (childIdx: number) => {
+    const videoThemeIdx = activeThemeIdx;
+    const current = gridVideoMap[gridVideoKey(videoThemeIdx)] || gridVideoMap[String(videoThemeIdx)];
+    const child = current?.children?.[childIdx];
+    if (!child || child.status !== 'failed') return;
+    if (!apiKey) { onError('缺少 RunningHub API Key'); return; }
+    if (!child.frame) { onError('缺少裁剪首帧，无法单独重试'); return; }
+
+    const prompt = gridCellPromptFor(childIdx, current.children?.length || panels.length);
+    const children = current.children!.map((c, i) => i === childIdx ? { ...c, status: 'running', taskId: undefined, error: undefined } : c);
+    setGridVideoFor(videoThemeIdx, { status: 'running', error: undefined, children: [...children] });
+    updateGridChild(videoThemeIdx, childIdx, { status: 'running', taskId: undefined, error: undefined });
+
+    try {
+      const res = await submitDaotaiVideo(apiKey, prompt, {
+        firstFrameUrl: child.frame,
+        media: [],
+        workflow_id: videoSettings.workflowId,
+        duration: videoSettings.duration,
+        target_segs: videoSettings.targetSegs,
+        loop_routes: videoSettings.loopRoutes,
+        shots_per_seg: gridCellShotsPerSeg,
+        resolution: videoSettings.resolution,
+        aspect_ratio: videoSettings.aspectRatio,
+        no_llm: true,
+        use_bridge: false,
+      });
+      updateGridChild(videoThemeIdx, childIdx, { status: 'running', taskId: res.taskId, prompt });
+
+      let finalError = '';
+      let childStatus = 'running';
+      let childUrl = '';
+      const deadline = Date.now() + 10 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5000));
+        try {
+          const st = await pollDaotaiTask(apiKey, res.taskId);
+          if (st.taskId) adoptPlatformTaskId(videoThemeIdx, childIdx, res.taskId, st.taskId);
+          const url = st.video_url || st.url || st.output?.video_url || '';
+          if (st.status === 'SUCCESS' && url) {
+            childStatus = 'done';
+            childUrl = url;
+            updateGridChild(videoThemeIdx, childIdx, { status: 'done', url, error: undefined });
+            break;
+          }
+          if (st.status === 'FAILED') {
+            finalError = st.message || '生成失败';
+            childStatus = 'failed';
+            updateGridChild(videoThemeIdx, childIdx, { status: 'failed', error: finalError });
+            break;
+          }
+        } catch (e) {
+          finalError = e instanceof Error ? e.message : '网络请求失败';
+        }
+      }
+      if (childStatus !== 'done') {
+        finalError = finalError || '生成超时（10分钟）';
+        childStatus = 'failed';
+        updateGridChild(videoThemeIdx, childIdx, { status: 'failed', error: finalError });
+      }
+      // 用最新 state 判断是否需要合成，不用闭包里的旧数组。
+      const latest = gridVideoMapRef.current[gridVideoKey(videoThemeIdx)] || gridVideoMapRef.current[String(videoThemeIdx)];
+      const latestChildren = latest?.children || [];
+      if (childStatus === 'done' && latestChildren.some((c) => c.status === 'done' && c.url)) {
+        await mergeDoneGridChildren(videoThemeIdx, latestChildren, `grid-${res.taskId}`);
+      } else if (childStatus !== 'done') {
+        setGridVideoFor(videoThemeIdx, { status: 'error', error: finalError || '分镜生成失败', children: [...latestChildren] });
+      }
+    } catch (e) {
+      const err = friendlyVideoError(e instanceof Error ? e.message : '提交失败');
+      updateGridChild(videoThemeIdx, childIdx, { status: 'failed', error: err });
+      const latest = gridVideoMapRef.current[gridVideoKey(videoThemeIdx)] || gridVideoMapRef.current[String(videoThemeIdx)];
+      const latestChildren = latest?.children || [];
+      if (latestChildren.some((c) => c.status === 'done' && c.url)) {
+        await mergeDoneGridChildren(videoThemeIdx, latestChildren, `grid-${child.taskId || Date.now()}`);
+      } else {
+        setGridVideoFor(videoThemeIdx, { status: 'error', error: err, children: [...latestChildren] });
+      }
+    }
+  };
+
   const handleGenerateGridVideo = async () => {
     const videoThemeIdx = activeThemeIdx;
     const baseTask = {
@@ -2294,17 +3349,38 @@ export function GridStoryboardMode({
       startTime: Date.now(), nodeInfoList: [] as never[], engine: 'daotai' as const, workflowId: videoSettings.workflowId,
     };
     let publishedId = baseTask.id;
-    const setThisGridVideo = (st: GridVideoState) => setGridVideoFor(videoThemeIdx, st);
     let runCancelled = false;
     const full = heroImage?.trim();
     if (!full) { onError('还没有九宫格图片，先生成图片'); return; }
     if (!apiKey) { onError('缺少 RunningHub API Key'); return; }
 
-    // 以网格尺寸为准，不能只依赖 panels.length（某些历史/单图状态只有 1 个 panel）
-    const detected = await detectGridLayout(full);
-    const cols = detected.cols;
-    const rows = detected.rows;
-    const cells = Math.min(9, Math.max(1, cols * rows));
+    // Make sure this theme has a visible history entry even when it was
+    // generated/loaded without going through the image-history path.
+    const frameTitle = completedThemesRef.current[videoThemeIdx]?.themeTitle || activeThemeTitle;
+    const frameHistoryId = ensureHistoryForTheme(frameTitle, panels, videoThemeIdx);
+
+    // 新一轮视频生成：先清空该主题上一轮的视频/裁剪首帧资产，避免旧图残留覆盖，
+    // 并用运行令牌让旧轮询/旧合成结果失效。
+    clearThemeVideoAssets(videoThemeIdx, frameTitle, frameHistoryId);
+    const runSeq = (gridVideoRunSeqRef.current[frameTitle] || 0) + 1;
+    gridVideoRunSeqRef.current[frameTitle] = runSeq;
+    const isStaleRun = () => gridVideoRunSeqRef.current[frameTitle] !== runSeq;
+    const setThisGridVideo = (st: GridVideoState) => {
+      if (isStaleRun()) return;
+      setGridVideoFor(videoThemeIdx, st);
+    };
+
+    // 以分镜数对应的网格布局为准：12 格就是 3×4，不能被分隔线检测
+    // 误判成 3×3 后只裁 9 个首帧。只有分镜数不属于 4/6/9/12 时才回退检测。
+    const knownLayout = [4, 6, 9, 12].includes(panels.length)
+      ? getGridLayout(panels.length)
+      : null;
+    const detected = knownLayout ?? await detectGridLayout(full);
+    if (isStaleRun()) return;
+    let cols = detected.cols;
+    let rows = detected.rows;
+    // Trust the actual layout (4/9/12 cells), not a fixed 9-cell cap.
+    let cells = Math.max(1, cols * rows);
     const children: Array<{ index: number; status: string; taskId?: string; url?: string; error?: string; frame?: string; prompt?: string }> = Array.from({ length: cells }, (_, i) => ({ index: i, status: 'uploading' }));
     setThisGridVideo({ status: 'running', error: undefined, children });
 
@@ -2319,14 +3395,33 @@ export function GridStoryboardMode({
         const splitResp = await withTimeout(fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/split-grid`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image_url: full }),
+          body: JSON.stringify({ image_url: full, cols, rows }),
         }), 60000, '九宫格裁切');
         const splitData = await splitResp.json().catch(() => ({}));
         if (Array.isArray(splitData.images) && splitData.images.length) {
           cellUrls = splitData.images.slice(0, 12);
+          // 后端 PIL 用真实分隔线检测行列，结果最可信。前端 canvas 检测可能
+          // 与它不一致（例如前端判 4 格、后端判 10 格）→ 首帧按错误行列裁切。
+          // 以后端为准统一 cols/rows/cells，保证第 i 格 = 第 i 个分镜。
+          // 例外：已知分镜数（4/6/9/12）时，检测结果与分镜数不符就说明
+          // 分隔线没检全（12 宫格被误判 3×3），保留分镜数对应的布局。
+          const sCols = Number(splitData.cols) || 0;
+          const sRows = Number(splitData.rows) || 0;
+          const agree = !knownLayout || (sCols === knownLayout.cols && sRows === knownLayout.rows);
+          if (sCols > 0 && sRows > 0 && sCols * sRows >= cellUrls.length && agree) {
+            cols = sCols;
+            rows = sRows;
+            cells = sCols * sRows;
+          }
         }
       } catch (e) {
         console.warn('[grid-video] server split failed, fallback to canvas', e);
+      }
+      // 后端裁出的格数少于分镜数（12 宫格只认出 9 格）：丢弃，改用前端
+      // 按已知行列逐格裁切，保证 12 个首帧一个不少。
+      if (cellUrls.length && cellUrls.length < cells) {
+        console.warn(`[grid-video] server split returned ${cellUrls.length}/${cells} cells, using canvas crop`);
+        cellUrls = [];
       }
       if (!cellUrls.length) {
         cellUrls = await Promise.all(Array.from({ length: cells }, async (_, i) => {
@@ -2341,45 +3436,91 @@ export function GridStoryboardMode({
       // 后端裁切结果已经是 9000 可直接访问的 URL，导演台 Job 会自行下载，
       // 不必再逐格上传 RunningHub（9 个并发上传很容易限流/卡住）。
       const frames: string[] = cellUrls;
-      const actualCells = Math.min(cells, frames.length, panels.length);
-      children.length = actualCells;
+      if (isStaleRun()) return;
+      if (frameHistoryId) {
+        // Persist the cropped first frames in IndexedDB; the original URL can
+        // expire or be unavailable after a page reload / theme switch.
+        await Promise.all(frames.map((frame, i) =>
+          cacheStoryboardPanelImages(frameHistoryId, 100 + i, [frame]).catch(() => {})
+        ));
+        if (isStaleRun()) return;
+        const cachedEntries: Record<string, string> = {};
+        frames.forEach((frame, i) => {
+          const cached = getCachedStoryboardPanelImages(frameHistoryId, 100 + i)[0];
+          if (cached) {
+            cachedEntries[`${frameTitle}:${i}`] = cached;
+            cachedEntries[`${String(videoThemeIdx)}:${i}`] = cached;
+          }
+        });
+        if (!isStaleRun() && Object.keys(cachedEntries).length) {
+          setCachedFramesMap((prev) => ({ ...prev, ...cachedEntries }));
+        }
+      }
+      const actualCells = Math.min(12, frames.length || cells);
+      // 直接改 length 会留下空洞（forEach 跳过、渲染读 c.index 崩）。按格数重建，
+      // 保留已存在的状态，新格初始化为 uploading。
+      const previous = children.slice();
+      children.length = 0;
+      for (let i = 0; i < actualCells; i++) {
+        children.push(previous[i] || { index: i, status: 'uploading' });
+      }
 
       // 2) 9 个独立 H3 任务，每个 15/30 秒，提示词 3 个 shot（不生成额外视频）
-      children.forEach((c, i) => { c.status = 'running'; c.frame = frames[i]; });
+      children.forEach((c, i) => { c.index = i; c.status = 'running'; c.frame = frames[i]; });
       setThisGridVideo({ status: 'running', error: undefined, children: [...children] });
       // 单次最多并发提交 5 个分镜，避免九宫格同时发起 9 路 Pika 任务导致平台限流/断链。
       const submitted: Array<{ i: number; taskId: string; prompt: string }> = [];
       const submitConcurrency = Math.min(5, Math.max(1, frames.length));
       let submitCursor = 0;
+      // 约束：第 i 格首帧必须配第 i 个分镜脚本。panels 少于格数时
+      // 绝不能取模回绕（第 9 格会拿到第 1 格的口交脚本，首帧与剧情错位）。
+      const panelForCell = (i: number) => panels[i];
+      const isPlaceholderPanel = (p?: GridPanel) =>
+        !!p && /placeholder panel|low-effort description due to LLM error/i.test(`${p.image_prompt || ''} ${p.scene_description || ''}`);
       await Promise.all(Array.from({ length: submitConcurrency }, async () => {
         while (true) {
+          if (runCancelled || isStaleRun()) return;
           const i = submitCursor++;
           if (i >= frames.length) return;
           const frame = frames[i];
-          const prompt = buildGridCellH3Prompt(panels[i], i, cells, videoSettings.duration);
+          const panel = panelForCell(i);
+          if (!panel || !String(panel.image_prompt || panel.scene_description || '').trim() || isPlaceholderPanel(panel)) {
+            // 缺脚本的分镜不能拿别格脚本硬凑；标记失败，可单独重试。
+            children[i] = {
+              ...children[i],
+              status: 'failed',
+              error: panel ? `第 ${i + 1} 镜脚本为空（占位内容），请先补齐分镜再生成` : `第 ${i + 1} 镜缺少分镜脚本`,
+            };
+            setThisGridVideo({ status: 'running', children: [...children] });
+            continue;
+          }
+          const prompt = gridCellPromptFor(i, actualCells);
           try {
             const res = await submitDaotaiVideo(apiKey, prompt, {
               firstFrameUrl: frame,
-              media: [{ type: 'reference_image', url: frame }],
+              media: [],
               workflow_id: videoSettings.workflowId,
               duration: videoSettings.duration,
               target_segs: videoSettings.targetSegs,
               loop_routes: videoSettings.loopRoutes,
-              shots_per_seg: videoSettings.shotsPerSeg,
+              shots_per_seg: gridCellShotsPerSeg,
               resolution: videoSettings.resolution,
               aspect_ratio: videoSettings.aspectRatio,
               no_llm: true,
               use_bridge: false,
             });
+            if (runCancelled || isStaleRun()) return;
             children[i] = { ...children[i], status: 'running', taskId: res.taskId, prompt };
             submitted.push({ i, taskId: res.taskId, prompt });
           } catch (err) {
+            if (runCancelled || isStaleRun()) return;
             children[i] = { ...children[i], status: 'failed', error: friendlyVideoError(err instanceof Error ? err.message : '提交失败') };
           }
           setThisGridVideo({ status: 'running', children: [...children] });
         }
       }));
       submitted.sort((a, b) => a.i - b.i);
+      if (runCancelled || isStaleRun()) return;
       if (!submitted.length) {
         const first = children.find(c => c.status === 'failed');
         const error = first?.error || '分镜提交失败';
@@ -2392,23 +3533,25 @@ export function GridStoryboardMode({
       publishExternalVideoTask({ ...baseTask, id: publishedId, taskId: submitted[0]?.taskId || '', prompt: submitted[0]?.prompt || baseTask.prompt });
 
       // 3) 并发轮询 9 个任务（单格网络抖动只重试该格，不能拖垮整批）
-      const urls: string[] = new Array(cells).fill('');
+      const urls: string[] = new Array(actualCells).fill('');
       const pollDeadline = Date.now() + 10 * 60 * 1000;
       const pollResults = await Promise.all(submitted.map(async ({ i, taskId }) => {
         let lastNetworkError = '';
-        while (!runCancelled && Date.now() < pollDeadline) {
+        while (!runCancelled && !isStaleRun() && Date.now() < pollDeadline) {
           await new Promise(r => setTimeout(r, 5000));
-          if (runCancelled) return { i, ok: false };
+          if (runCancelled || isStaleRun()) return { i, ok: false };
           let st;
           try {
             st = await pollDaotaiTask(apiKey, taskId);
+            if (runCancelled || isStaleRun()) return { i, ok: false };
+            if (st.taskId) adoptPlatformTaskId(videoThemeIdx, i, taskId, st.taskId);
           } catch (err) {
             lastNetworkError = err instanceof Error ? err.message : '网络请求失败';
             continue;
           }
           const url = st.video_url || st.url || st.output?.video_url || '';
           if (st.status === 'SUCCESS' && url) {
-            if (runCancelled) return { i, ok: false };
+            if (runCancelled || isStaleRun()) return { i, ok: false };
             urls[i] = url;
             children[i] = { ...children[i], status: 'done', url, error: undefined };
             setThisGridVideo({ status: 'running', children: [...children] });
@@ -2416,13 +3559,13 @@ export function GridStoryboardMode({
             return { i, ok: true };
           }
           if (st.status === 'FAILED') {
-            if (runCancelled) return { i, ok: false };
+            if (runCancelled || isStaleRun()) return { i, ok: false };
             children[i] = { ...children[i], status: 'failed', error: st.message || '失败' };
             setThisGridVideo({ status: 'running', children: [...children] });
             return { i, ok: false };
           }
         }
-        if (!runCancelled) {
+        if (!runCancelled && !isStaleRun()) {
           children[i] = {
             ...children[i],
             status: 'failed',
@@ -2432,24 +3575,28 @@ export function GridStoryboardMode({
         }
         return { i, ok: false };
       }));
-      if (runCancelled) return;
+      if (runCancelled || isStaleRun()) return;
       const failedChild = children.find(c => c.status === 'failed');
-      if (failedChild || pollResults.some(r => !r.ok)) {
+      if (runCancelled || isStaleRun()) return;
+      const hasDone = children.some((c) => c.status === 'done' && c.url);
+      if (!hasDone) {
         const error = failedChild?.error ? `分镜${failedChild.index + 1}：${failedChild.error}` : '部分分镜生成失败';
         setThisGridVideo({ status: 'error', error, children: [...children] });
         publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error });
         return;
       }
 
-      // 4) 合成最终视频
-      if (runCancelled) return;
-      const concat = await concatDaotaiVideos(apiKey, urls);
-      setThisGridVideo({ status: 'done', url: concat.video_url, children: [...children] });
-      saveGridVideoHistory(concat.video_url, buildGridH3VideoPrompt(panels, activeThemeTitle), publishedId, '九宫格分镜视频');
-      publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FINISHED', images: [concat.video_url], elapsedSeconds: Math.floor((Date.now() - baseTask.startTime) / 1000) });
-      void cacheVideo(concat.video_url);
+      // 4) 只要还有已完成的分段，就自动合成；失败的单格可随后重试。
+      const mergedUrl = await mergeDoneGridChildren(videoThemeIdx, children, publishedId, () => runCancelled || isStaleRun());
+      if (runCancelled || isStaleRun()) return;
+      if (!mergedUrl) {
+        const error = failedChild?.error || '视频合成失败';
+        setThisGridVideo({ status: 'error', error, children: [...children] });
+        publishExternalVideoTask({ ...baseTask, id: publishedId, status: 'FAILED', error });
+      }
     } catch (e) {
       runCancelled = true;
+      if (isStaleRun()) return;
       const error = friendlyVideoError(e instanceof Error ? e.message : '视频生成失败');
       children.forEach((c) => {
         if (!c.url && c.status !== 'done') {
@@ -2599,13 +3746,7 @@ export function GridStoryboardMode({
   //   6 panels  → 2 cols
   //   9 panels  → 3 cols
   //  12 panels  → 3 cols
-  const perPanelCols = (() => {
-    if (panels.length === 4) return 2;
-    if (panels.length === 6) return 2;
-    if (panels.length === 9) return 3;
-    if (panels.length === 12) return 3;
-    return Math.max(2, Math.ceil(Math.sqrt(panels.length)));
-  })();
+  const perPanelCols = getGridLayout(gridSize).cols;
   const heroImage = digitalHumanMode ? compositeSheetUrl : gridImages[activeImageIdx];
 
   return (
@@ -2657,7 +3798,11 @@ export function GridStoryboardMode({
               {([4, 6, 9, 12] as GridSize[]).map((n) => (
                 <button
                   key={n}
-                  onClick={() => setGridSize(n)}
+                  onClick={() => {
+                    const size = normalizeGridSize(n);
+                    setGridSize(size);
+                    if (panels.length > 0) setPanels((prev) => normalizePanelsForGrid(prev, size));
+                  }}
                   className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
                     gridSize === n
                       ? 'bg-primary text-white'
@@ -3333,9 +4478,12 @@ export function GridStoryboardMode({
           ) : (
             <div className="max-h-[400px] overflow-y-auto divide-y divide-border/50">
               {history.map((h) => {
-                // Get first available image for preview: from history or cache
+                // Get first available image for preview: from history or cache.
+                // Refs (content hashes) must be resolved before use as <img src>.
                 const cachedPreview = getCachedStoryboardPanelImages(h.id, 0)[0];
-                const previewImage = h.images?.[0] || h.panelImages?.[0]?.[0] || cachedPreview || undefined;
+                const flatResolved = resolvePanelImages({ 0: h.images || [] })[0]?.[0];
+                const panelResolved = resolvePanelImages(h.panelImages || {})[0]?.[0];
+                const previewImage = flatResolved || panelResolved || h.images?.[0] || h.panelImages?.[0]?.[0] || cachedPreview || undefined;
                 return (
                   <div key={h.id} className="flex items-center gap-2 px-4 py-3 hover:bg-bg-hover/30 transition-colors">
                     <button onClick={() => handleHistoryLoad(h)} className="flex-1 flex items-start gap-2 w-full min-w-0 text-left group">
@@ -3365,55 +4513,56 @@ export function GridStoryboardMode({
         </div>
       )}
 
+      {/* Theme tabs - 多主题时始终显示，方便在已选/已生成的主题之间切换。
+          截图3/4 的 bug：选了两个主题却只显示一个，因为没有可切换的入口。 */}
+      {step !== 'themes' && completedThemes.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 px-1">
+          {completedThemes.map((t, i) => (
+            <button
+              key={`${t.themeTitle}-${i}`}
+              type="button"
+              onClick={() => handleLoadTheme(t.themeTitle)}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all truncate max-w-[220px] ${
+                i === activeThemeIdx
+                  ? 'bg-purple-500 text-white shadow-sm'
+                  : 'bg-bg-elevated text-text-secondary hover:bg-bg-hover border border-border'
+              }`}
+              title={t.themeTitle}
+            >
+              {isGeneratingMap[i] && <Loader2 size={10} className="animate-spin" />}
+              <span className="truncate">{t.themeTitle}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Step 2 placeholder: jumped here immediately after clicking 生成九宫格分镜,
+          waiting for the first theme outline to stream in. */}
+      {step === 'edit' && panels.length === 0 && (
+        <div className="rounded-2xl bg-white border border-border shadow-card p-6">
+          <div className="flex flex-col items-center justify-center gap-3 py-8">
+            <Loader2 size={20} className="animate-spin text-purple-400" />
+            <span className="text-sm text-text-secondary">
+              {displayLang === 'zh' ? '分镜提示词生成中，完成后将自动开始生图...' : 'Generating storyboard prompts...'}
+            </span>
+            {activeThemeTitle && <span className="text-xs text-text-tertiary">{activeThemeTitle}</span>}
+          </div>
+        </div>
+      )}
+
       {/* Step 2: Panel Editor */}
       {step === 'edit' && panels.length > 0 && (
         <div className="rounded-2xl bg-white border border-border shadow-card p-4">
-          {/* Theme tabs - show when multiple themes completed */}
-          {completedThemes.length > 1 && (
-            <div className="flex items-center gap-2 mb-3 pb-2 border-b border-border overflow-x-auto">
+          {/* 当前主题（只显示当前，不列历史主题标签） */}
+          {activeThemeTitle && (
+            <div className="flex items-center gap-2 mb-3 pb-2 border-b border-border">
               <span className="text-[10px] text-text-tertiary flex-shrink-0">
                 {displayLang === 'zh' ? '主题' : 'Theme'}:
               </span>
-              {completedThemes.map((theme, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => handleLoadTheme(theme.themeTitle)}
-                  className={`flex-shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
-                    activeThemeIdx === idx
-                      ? 'bg-purple-500 text-white'
-                      : 'bg-bg-elevated text-text-secondary hover:bg-purple-100 hover:text-purple-700'
-                  }`}
-                >
-                  {theme.themeTitle}
-                </button>
-              ))}
+              <span className="text-xs font-medium text-purple-600 truncate">{activeThemeTitle}</span>
             </div>
           )}
-
-          {/* Auto-fix warnings — shown when buildFullGridPrompt sanitized
-              empty panels or fixed obvious logical errors (male breast,
-              wrong race, etc.) so the user knows what was changed before
-              submitting to Krea2. Hidden when no fixes were applied. */}
-          {gridPromptWarnings.length > 0 && (
-            <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs">
-              <div className="flex items-start gap-2">
-                <AlertCircle size={14} className="mt-0.5 flex-shrink-0 text-amber-600" />
-                <div className="flex-1 min-w-0">
-                  <div className="font-semibold text-amber-800 mb-1">
-                    已自动修复 {gridPromptWarnings.length} 处提示词问题
-                  </div>
-                  <ul className="space-y-0.5 text-amber-700">
-                    {gridPromptWarnings.map((w, i) => (
-                      <li key={i} className="break-all">• {w}</li>
-                    ))}
-                  </ul>
-                  <div className="mt-1 text-amber-600 text-[11px]">
-                    可点击下方"完整提示词"查看修复后的最终内容，再点击"生成图片"
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {/* 提示词自检与修复在后台静默执行，不在界面提示。 */}
 
           <div className="flex items-center gap-2 mb-2">
             <span className="text-[10px] text-text-tertiary">生图模型:</span>
@@ -3431,7 +4580,7 @@ export function GridStoryboardMode({
           </div>
           <GridPanelEditor
             panels={panels}
-            gridSize={panels.length}
+            gridSize={gridSize}
             fullPrompt={fullPrompt}
             onUpdatePanel={handleUpdatePanel}
             onFullPromptChange={handleFullPromptChange}
@@ -3467,25 +4616,13 @@ export function GridStoryboardMode({
       {/* Step 3: Image Viewer - Multiple images as tabs */}
       {step === 'view' && (
         <div className="rounded-2xl bg-white border border-border shadow-card p-4">
-          {/* Theme tabs - show when multiple themes completed */}
-          {completedThemes.length > 1 && (
-            <div className="flex items-center gap-2 mb-3 pb-2 border-b border-border overflow-x-auto">
+          {/* 当前主题（只显示当前，不列历史主题标签） */}
+          {activeThemeTitle && (
+            <div className="flex items-center gap-2 mb-3 pb-2 border-b border-border">
               <span className="text-[10px] text-text-tertiary flex-shrink-0">
                 {displayLang === 'zh' ? '主题' : 'Theme'}:
               </span>
-              {completedThemes.map((theme, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => handleLoadTheme(theme.themeTitle)}
-                  className={`flex-shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
-                    activeThemeIdx === idx
-                      ? 'bg-purple-500 text-white'
-                      : 'bg-bg-elevated text-text-secondary hover:bg-purple-100 hover:text-purple-700'
-                  }`}
-                >
-                  {theme.themeTitle}
-                </button>
-              ))}
+              <span className="text-xs font-medium text-purple-600 truncate">{activeThemeTitle}</span>
             </div>
           )}
           <div className="space-y-3">
@@ -3556,11 +4693,9 @@ export function GridStoryboardMode({
                   </>
                 )}
                 <button
+                  type="button"
                   onClick={handleRegenerate}
-                  disabled={isGenerating}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-medium transition-colors ${
-                    isGenerating ? 'bg-bg-elevated text-text-tertiary cursor-not-allowed' : 'bg-bg-elevated text-text-secondary hover:bg-bg-hover'
-                  }`}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-medium transition-colors bg-purple-100 text-purple-700 hover:bg-purple-200"
                 >
                   {isGenerating ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />}
                   {displayLang === 'zh' ? '重新生成' : 'Regenerate'}
@@ -3569,42 +4704,218 @@ export function GridStoryboardMode({
             </div>
 
             <div className="rounded-lg border border-violet-200 bg-violet-50/60 p-2">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-[10px] font-semibold text-violet-700">H3 60s · 六段式视频提示词</span>
-                <button onClick={async () => { const t = buildGridH3VideoPrompt(panels, activeThemeTitle); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }} className="text-[9px] px-2 py-0.5 rounded bg-violet-600 text-white">复制</button>
+              <div className="flex items-center justify-between mb-1 gap-2">
+                <span className="text-[10px] font-semibold text-violet-700">
+                  单格分镜 · 图片提示词 ↔ 视频提示词一一对齐（每格 {videoSettings.duration}s / 3 shot）
+                </span>
+                <div className="flex items-center gap-1">
+                  <button onClick={async () => { const t = gridCellPromptAll(); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }} className="text-[9px] px-2 py-0.5 rounded bg-violet-600 text-white">复制全部视频脚本</button>
+                  <button onClick={async () => { const t = gridCellPromptFor(promptPanelIdx, panels.length); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }} className="text-[9px] px-2 py-0.5 rounded bg-violet-600 text-white">复制本格视频脚本</button>
+                </div>
               </div>
-              <textarea readOnly value={buildGridH3VideoPrompt(panels, activeThemeTitle)} rows={4} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5" />
+              {panels.length > 1 && (
+                <div className="mb-1 flex flex-wrap gap-1">
+                  {panels.map((_, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setPromptPanelIdx(i)}
+                      className={`px-2 py-0.5 rounded text-[9px] font-medium ${promptPanelIdx === i ? 'bg-violet-600 text-white' : 'bg-white text-violet-700 border border-violet-200 hover:bg-violet-100'}`}
+                    >
+                      分镜 {i + 1}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {/* 图片提示词：与下面的视频脚本同属一格，按格对齐 */}
+              {panels[promptPanelIdx] && (
+                <div className="mb-1.5 rounded border border-violet-200 bg-white p-1.5">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[9px] font-semibold text-violet-700">分镜 {promptPanelIdx + 1} · 图片提示词</span>
+                    <button
+                      onClick={() => handleRedrawPanel(promptPanelIdx)}
+                      disabled={redrawPanelIdx === promptPanelIdx}
+                      className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] text-orange-500 hover:bg-orange-50 disabled:opacity-50"
+                    >
+                      {redrawPanelIdx === promptPanelIdx ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
+                      <span>重绘</span>
+                    </button>
+                  </div>
+                  <textarea
+                    value={panels[promptPanelIdx]?.scene_description || ''}
+                    onChange={(e) => handleUpdatePanel(promptPanelIdx, 'scene_description', e.target.value)}
+                    rows={2}
+                    className="w-full rounded-md border border-purple-100 bg-white px-2 py-1 text-[10px] text-text-primary resize-none focus:outline-none focus:border-purple-300 focus:ring-1 focus:ring-purple-200"
+                    placeholder="描述这个镜头..."
+                  />
+                  <textarea
+                    value={panels[promptPanelIdx]?.image_prompt || ''}
+                    onChange={(e) => handleUpdatePanel(promptPanelIdx, 'image_prompt', e.target.value)}
+                    rows={3}
+                    className="mt-1 w-full rounded-md border border-purple-100 bg-white px-2 py-1 font-mono text-[9px] text-text-primary resize-none focus:outline-none focus:border-purple-300"
+                    placeholder="English image prompt..."
+                  />
+                  {redrawnPanelImages[promptPanelIdx]?.length > 0 && (
+                    <div className="mt-1 flex gap-1 overflow-x-auto">
+                      {redrawnPanelImages[promptPanelIdx].map((imgUrl, imgIdx) => (
+                        <img
+                          key={`tab-${imgIdx}-${imgUrl.slice(-12)}`}
+                          src={imgUrl}
+                          alt={`分镜 ${promptPanelIdx + 1} 重绘 ${imgIdx + 1}`}
+                          onClick={() => {
+                            const all = redrawnPanelImages[promptPanelIdx] || [];
+                            setLightboxPanelIdx(promptPanelIdx);
+                            setLightboxImageIdx(imgIdx);
+                            setLightboxImageList(all);
+                            setShowRedrawLightbox(true);
+                          }}
+                          className="h-16 cursor-zoom-in rounded border border-purple-100 object-cover"
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="mb-0.5 text-[9px] font-semibold text-violet-700">分镜 {promptPanelIdx + 1} · 视频提示词（首帧 → 3 shot）</div>
+              <textarea readOnly value={gridCellPromptFor(promptPanelIdx, panels.length)} rows={6} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5" />
+              <p className="mt-1 text-[9px] text-violet-600">第 {promptPanelIdx + 1} 格裁剪首帧 → 提交上面这段 3 shot 提示词；{panels.length} 格共 {panels.length * 3} 个 shot，按格顺序拼接成完整视频。</p>
               {gridVideo.status === 'running' && <p className="text-[9px] text-violet-600 mt-1">九宫格分镜生成中 {gridVideo.children?.filter(c => c.status === 'done').length || 0}/{gridVideo.children?.length || 0}…</p>}
               {gridVideo.status === 'error' && <p className="text-[9px] text-red-500 mt-1">失败：{gridVideo.error}</p>}
-              {!!gridVideo.children?.length && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
-                  {gridVideo.children.map((c) => (
-                    <div key={c.index} className="min-w-0 rounded-xl overflow-hidden border border-violet-200 bg-white">
-                      <div className="relative aspect-[9/16] bg-black">
-                        {c.frame ? (
-                          <img src={c.frame} alt={`分镜${c.index + 1}裁剪首帧`} className="absolute inset-0 w-full h-full object-contain" />
-                        ) : (
-                          <div className="absolute inset-0 flex items-center justify-center text-[10px] text-white/60">等待裁切首帧…</div>
-                        )}
-                        <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px]">分镜 {c.index + 1}</span>
+            </div>
+
+            {/* 完整九宫格图片提示词：生成图片后依然常驻显示，可继续编辑/复制 */}
+            <div className="mt-3 rounded-lg border border-purple-200 bg-purple-50/50">
+              <button
+                type="button"
+                onClick={() => setFullPromptExpanded((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left"
+                aria-expanded={fullPromptExpanded}
+              >
+                <span className="text-[10px] font-medium text-purple-700">完整九宫格图片提示词（可编辑）</span>
+                <span className="flex items-center gap-2 text-[9px] text-text-tertiary">
+                  <button
+                    onClick={async (e) => { e.stopPropagation(); try { await navigator.clipboard.writeText(fullPrompt); onSuccess('提示词已复制'); } catch { /* ignore */ } }}
+                    className="px-1.5 py-0.5 rounded bg-purple-600 text-white"
+                  >复制</button>
+                  <ChevronDown size={12} className={`transition-transform ${fullPromptExpanded ? 'rotate-180' : ''}`} />
+                </span>
+              </button>
+              {fullPromptExpanded && (
+                <div className="px-2 pb-2">
+                  <textarea
+                    value={fullPrompt}
+                    onChange={(e) => handleFullPromptChange(e.target.value)}
+                    rows={8}
+                    className="w-full rounded-md border border-purple-200 bg-white px-2 py-1.5 font-mono text-[10px] text-text-primary resize-y focus:outline-none focus:border-purple-400"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Placeholder preview area: stays present for every theme, collapses when empty,
+                and opens automatically as soon as cropped frames are available. */}
+            <div className="mt-3 rounded-lg border border-violet-200 bg-violet-50/40">
+              <button
+                type="button"
+                onClick={() => setGridFramesExpanded((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left"
+                aria-expanded={gridFramesExpanded}
+              >
+                <span className="text-[10px] font-medium text-violet-700">
+                  裁剪首帧与对应视频
+                  {!gridVideo.children?.length && <span className="ml-2 font-normal text-text-tertiary">（等待裁剪首帧，自动展开）</span>}
+                </span>
+                <span className="flex items-center gap-2 text-[9px] text-text-tertiary">
+                  {gridVideo.children?.length ? `${gridVideo.children.filter(c => c.status === 'done').length}/${gridVideo.children.length} 已完成` : '未生成'}
+                  <ChevronDown size={12} className={`transition-transform ${gridFramesExpanded ? 'rotate-180' : ''}`} />
+                </span>
+              </button>
+              {gridFramesExpanded && (
+                <div className="border-t border-violet-100 px-3 pb-3 pt-2">
+                  {!gridVideo.children?.length ? (
+                    gridVideo.url ? (
+                      <div className="mt-1 rounded-lg border border-purple-200 bg-white p-2">
+                        <div className="mb-1 flex items-center justify-between">
+                          <span className="text-[10px] font-semibold text-violet-700">最终合成视频</span>
+                          <a href={gridVideo.url} download className="text-[9px] text-violet-600 hover:underline">下载</a>
+                        </div>
+                        <CachedVideo src={gridVideo.url} className="max-h-[360px] w-full rounded bg-black object-contain" />
                       </div>
-                      <div className="relative aspect-[9/16] bg-black border-t border-violet-200">
-                        {c.url ? (
-                          <CachedVideo src={c.url} className="absolute inset-0 w-full h-full object-contain" />
-                        ) : (
-                          <div className="absolute inset-0 flex items-center justify-center px-3 text-center text-[11px]">
-                            <span className={c.status === 'failed' ? 'text-red-500' : 'text-white/70'}>
-                              {c.status === 'failed' ? `生成失败：${c.error || '未知错误'}` : c.status === 'done' ? '视频任务已完成但未返回 URL' : '视频生成中…'}
-                            </span>
+                    ) : (
+                      <p className="py-2 text-center text-[9px] text-text-tertiary">裁剪首帧生成后会自动显示这里。</p>
+                    )
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-medium text-violet-700">裁剪首帧（{gridVideo.children.length} 格）</span>
+                      </div>
+                      <div className="grid grid-cols-9 gap-1">
+                        {gridVideo.children.map((c) => (
+                          <div key={`frame-${c.index}`} className="relative aspect-[9/16] min-w-0 overflow-hidden rounded-lg border border-violet-200 bg-black">
+                            {(() => {
+                              const frameKey = `${gridVideoKey(activeThemeIdx)}:${c.index}`;
+                              const frameSrc = cachedFramesMap[frameKey] || cachedFramesMap[`${activeThemeTitle}:${c.index}`] || c.frame;
+                              return frameSrc ? (
+                                <img src={frameSrc} alt={`分镜${c.index + 1}裁剪首帧`} className="absolute inset-0 h-full w-full object-contain" />
+                              ) : (
+                                <div className="absolute inset-0 flex items-center justify-center p-1 text-center text-[9px] text-white/60">等待裁切首帧…</div>
+                              );
+                            })()}
+                            <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">分镜 {c.index + 1}</span>
                           </div>
-                        )}
+                        ))}
                       </div>
-                      <details className="px-2 py-1.5 text-[10px] text-text-secondary">
-                        <summary className="cursor-pointer select-none text-violet-700 font-medium">查看实际提交的 H3 提示词</summary>
-                        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[9px] leading-relaxed text-text-primary">{c.prompt || '提交后显示实际提示词'}</pre>
-                      </details>
+                      <div className="flex items-center justify-between pt-1">
+                        <span className="text-[10px] font-medium text-violet-700">对应视频（{gridVideo.children.length} 格）</span>
+                      </div>
+                      <div className="grid grid-cols-9 gap-1">
+                        {gridVideo.children.map((c) => (
+                          <div key={`video-${c.index}`} className="min-w-0 overflow-hidden rounded-lg border border-violet-200 bg-white">
+                            <div className="relative aspect-[9/16] bg-black">
+                              {c.url ? (
+                                <CachedVideo
+                                  src={c.url}
+                                  className="absolute inset-0 h-full w-full object-contain"
+                                />
+                              ) : (
+                                <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 p-1 text-center text-[9px]">
+                                  <span className={c.status === 'failed' ? 'text-red-500' : 'text-white/70'}>
+                                    {c.status === 'failed' ? `生成失败：${c.error || '未知错误'}` : c.status === 'done' ? '视频任务已完成但未返回 URL' : '视频生成中…'}
+                                  </span>
+                                  {c.status === 'failed' && (
+                                    <button
+                                      onClick={() => void handleRetryGridChild(c.index)}
+                                      className="flex items-center gap-1 rounded bg-purple-600 px-2 py-1 text-[9px] font-medium text-white hover:bg-purple-700"
+                                    >
+                                      <RefreshCw size={9} />
+                                      重新生成
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">分镜 {c.index + 1}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {gridVideo.url ? (
+                        <div className="mt-3 rounded-lg border border-purple-200 bg-white p-2">
+                          <div className="mb-1 flex items-center justify-between">
+                            <span className="text-[10px] font-semibold text-violet-700">最终合成视频</span>
+                            <a href={gridVideo.url} download className="text-[9px] text-violet-600 hover:underline">下载</a>
+                          </div>
+                          <CachedVideo
+                            src={gridVideo.url}
+                            className="max-h-[360px] w-full rounded bg-black object-contain"
+                          />
+                        </div>
+                      ) : gridVideo.children?.length && gridVideo.children.every((c) => c.status === 'done' || c.status === 'failed') && gridVideo.children.some((c) => c.status === 'done' && c.url) ? (
+                        <div className="mt-3 flex items-center justify-center gap-2 rounded-lg border border-violet-200 bg-violet-50 py-3 text-[10px] text-violet-600">
+                          <Loader2 size={12} className="animate-spin" />
+                          正在自动合成最终视频…
+                        </div>
+                      ) : null}
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
             </div>
@@ -3937,8 +5248,7 @@ export function GridStoryboardMode({
               </button>
               <button
                 onClick={handleRegenerate}
-                disabled={isGenerating}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-purple-600 text-white text-sm font-medium hover:bg-purple-700 transition-colors disabled:opacity-50"
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-purple-600 text-white text-sm font-medium hover:bg-purple-700 transition-colors"
               >
                 {isGenerating ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
                 {displayLang === 'zh' ? '重新生成' : 'Regenerate'}

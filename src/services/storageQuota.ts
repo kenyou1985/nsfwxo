@@ -100,15 +100,26 @@ export function getLocalStorageStats(): {
  * Get the unified image cache size.
  */
 export function getUnifiedCacheStats(): { cacheBytes: number; entryCount: number } {
+  let cacheBytes = 0;
+  let entryCount = 0;
   try {
-    const raw = localStorage.getItem('uni_img_store_v2');
-    if (!raw) return { cacheBytes: 0, entryCount: 0 };
-    const store = JSON.parse(raw) as Record<string, { sizeBytes: number }>;
-    const cacheBytes = Object.values(store).reduce((sum, e) => sum + (e.sizeBytes || 0), 0);
-    return { cacheBytes, entryCount: Object.keys(store).length };
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith('img_cache_')) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const entry = JSON.parse(raw) as { sizeBytes?: number };
+        cacheBytes += entry.sizeBytes || raw.length * 2;
+        entryCount++;
+      } catch {
+        // skip malformed entry
+      }
+    }
   } catch {
     return { cacheBytes: 0, entryCount: 0 };
   }
+  return { cacheBytes, entryCount };
 }
 
 /**

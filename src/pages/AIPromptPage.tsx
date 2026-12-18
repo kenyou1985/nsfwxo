@@ -20,13 +20,16 @@ import { makeThumbnailForStorage, makePreviewForStorage } from '../utils/imageTh
 import { AspectAwareImage } from '../components/AspectAwareImage';
 import { OneClickProduce } from '../components/OneClickProduce';
 import { buildPanelH3Prompt, generateH3Prompt, generateH3PromptsForPanels, generateH3ShotPrompt, generateH3ShotPromptsForPanels, generateH3CommonParts, assembleH3Prompt, extractShotFromLLMOutput, type H3PanelShot, type H3CommonParts } from '../services/h3PromptService';
+
+// 线性分镜 H3 提示词模板版本：模板升级时递增，触发已持久化的旧提示词自动重建
+const LINEAR_H3_TEMPLATE_VERSION = 2;
 import {
   Wand2, Shuffle, LayoutList, Copy, Check, Loader2,
   ChevronDown, ChevronUp, Sparkles, RotateCcw, Send,
   AlertCircle, Settings, Eye, Tag, History, Trash2, Plus, Clock,
   Image, Zap, X, Download, User, Heart, Star, Clapperboard,
   ChevronLeft, ChevronRight, Video, ZoomIn, RefreshCw, Bookmark,
-  Grid3X3, ShieldCheck, Play,
+  Grid3X3, ShieldCheck, Play, Maximize2,
 } from 'lucide-react';
 import {
   expandPrompt,
@@ -45,6 +48,7 @@ import {
   PromptResult,
 } from '../services/promptApi';
 import { submitDaotaiVideo, pollDaotaiTask } from '../services/daotai';
+import { recoverTaskVideo } from '../services/videoRecovery';
 import { publishExternalVideoTask } from '../services/videoTaskBridge';
 import { VIDEO_POSE_PRESETS } from '../data/presetPoses';
 
@@ -73,7 +77,6 @@ function normalizeCardPrompt(prompt: string): string {
   return prompt;
 }
 
-const KREA2_N_STRONG_WORKFLOW = '2101119999196127233';
 const DEFAULT_FEMALE_ANCHOR = getDefaultAnchor('female');
 const DEFAULT_MALE_ANCHOR = getDefaultAnchor('male');
 
@@ -219,10 +222,139 @@ function clearMainPending(): void {
   try { localStorage.removeItem(MAIN_VIDEO_PENDING_KEY); } catch {}
 }
 
+// ── 线性分镜：每个分镜的手动图生视频任务持久化 ─────────────────────────────
+// 作用：
+//   1. 页面刷新/切页返回后继续轮询，直到视频生成（不丢失任务）；
+//   2. 视频找回：任务在后台已成功但前端没收到结果时，按 taskId 重新查询并显示。
+const PANEL_VIDEO_KEY = 'nsfwxo_panel_video_v1';
+type PanelVideoRecord = { taskId: string; prompt?: string; startedAt?: number };
+type PanelVideoStore = {
+  pending: Record<string, PanelVideoRecord>; // panelKey → 进行中的任务
+  done: Record<string, string>;              // panelKey → 已生成的视频 URL
+};
+function readPanelVideoStore(): PanelVideoStore {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PANEL_VIDEO_KEY) || '{}');
+    return {
+      pending: raw && typeof raw.pending === 'object' && raw.pending ? raw.pending : {},
+      done: raw && typeof raw.done === 'object' && raw.done ? raw.done : {},
+    };
+  } catch { return { pending: {}, done: {} }; }
+}
+function writePanelVideoStore(store: PanelVideoStore): void {
+  try {
+    const doneKeys = Object.keys(store.done);
+    // 控制体积：只保留最近 60 条完成记录
+    const trimmedDone = doneKeys.length > 60
+      ? Object.fromEntries(doneKeys.slice(-60).map((k) => [k, store.done[k]]))
+      : store.done;
+    localStorage.setItem(PANEL_VIDEO_KEY, JSON.stringify({ pending: store.pending, done: trimmedDone }));
+  } catch {}
+}
+function setPanelVideoPending(panelKey: string, rec: PanelVideoRecord | null): void {
+  const store = readPanelVideoStore();
+  if (rec) store.pending[panelKey] = rec; else delete store.pending[panelKey];
+  writePanelVideoStore(store);
+}
+function setPanelVideoDone(panelKey: string, url: string): void {
+  const store = readPanelVideoStore();
+  delete store.pending[panelKey];
+  store.done[panelKey] = url;
+  writePanelVideoStore(store);
+}
+
 function buildKrea2NNodeList(prompt: string) {
   const opts = buildUnifiedTxt2ImgOptions(prompt, true);
   opts.workflowId = WORKFLOW.KREA2;
   return buildTxt2ImgNodeList(opts);
+}
+
+type PromptImageModel = 'krea2-n' | 'qwen' | 'moss' | 'official' | 'single' | 'multi' | 'krea2-muse';
+
+function daotaiModelForImageChoice(model: PromptImageModel): 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss' {
+  if (model === 'moss') return 'moss';
+  if (model === 'qwen') return 'qwen-image-2.1';
+  if (model === 'krea2-muse') return 'krea2-muse';
+  return 'krea2';
+}
+
+function promptImageRatio(aspectRatio: 'portrait' | 'landscape'): string {
+  return aspectRatio === 'landscape' ? '16:9' : '9:16';
+}
+
+function isImg2ImgImageChoice(model: PromptImageModel): boolean {
+  return model === 'single' || model === 'multi';
+}
+
+async function submitPromptImageTask(args: {
+  taskManager: TaskManagerReturn;
+  imageModel: PromptImageModel;
+  prompt: string;
+  taskPrompt?: string;
+  aspectRatio: 'portrait' | 'landscape';
+  refUrl?: string;
+  storyboardInfo?: { historyId: string; panelIdx: number };
+  source?: 'expand' | 'random' | 'smart-storyboard' | 'storyboard' | 'txt2img' | 'img2img' | 'img2vid' | 'multi-ref-img2img' | 'daotai-img' | 'daotai-video';
+  themeTitle?: string;
+  panelNumber?: number;
+}): Promise<string> {
+  const taskPrompt = args.taskPrompt ?? args.prompt;
+  if (isImg2ImgImageChoice(args.imageModel)) {
+    if (!args.refUrl) {
+      throw new Error('单图/多图编辑需要参考图，请先开启数字人锚定并选择角色');
+    }
+    const nodes = buildImg2ImgNodeList({ prompt: args.prompt, imagePath: args.refUrl, aspectRatio: args.aspectRatio });
+    return args.taskManager.addTask('img2img', nodes, taskPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber);
+  }
+  if (args.imageModel === 'official') {
+    const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(args.prompt), workflowId: WORKFLOW.KREA2 });
+    return args.taskManager.addTask('txt2img', nodes, taskPrompt, WORKFLOW.KREA2, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber);
+  }
+  return args.taskManager.addTask('daotai-img', [], taskPrompt, undefined, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber, {
+    model: daotaiModelForImageChoice(args.imageModel),
+    ratio: promptImageRatio(args.aspectRatio),
+    batch: 2,
+    refs: args.refUrl ? [args.refUrl] : [],
+  });
+}
+
+function PromptImageModelControls({ imageModel, setImageModel, img2imgAspectRatio, setImg2imgAspectRatio }: {
+  imageModel: PromptImageModel;
+  setImageModel: (value: PromptImageModel) => void;
+  img2imgAspectRatio: 'portrait' | 'landscape';
+  setImg2imgAspectRatio: (value: 'portrait' | 'landscape') => void;
+}) {
+  return (
+    <div className="flex items-center gap-2 mb-3">
+      <span className="text-xs text-text-tertiary whitespace-nowrap">生图模型:</span>
+      <select
+        value={imageModel}
+        onChange={(e) => setImageModel(e.target.value as PromptImageModel)}
+        className="flex-1 min-w-0 bg-bg-elevated border border-border rounded-lg px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-primary"
+      >
+        <optgroup label="文生图">
+          <option value="krea2-n">Krea2 最强N版（文生图）</option>
+          <option value="qwen">Qwen-Image-2.1（文生图+图生图）</option>
+          <option value="moss">MOSS Image 25步（文生图）</option>
+          <option value="official">原官方 Krea2（文生图）</option>
+        </optgroup>
+        <optgroup label="图生图">
+          <option value="single">单图编辑</option>
+          <option value="multi">多图编辑</option>
+          <option value="krea2-muse">导演台 Krea2-muse（免扣费）</option>
+        </optgroup>
+      </select>
+      <span className="text-xs text-text-tertiary whitespace-nowrap ml-1">比例:</span>
+      <select
+        value={img2imgAspectRatio}
+        onChange={(e) => setImg2imgAspectRatio(e.target.value as 'portrait' | 'landscape')}
+        className="w-24 bg-bg-elevated border border-border rounded-lg px-2 py-1.5 text-xs text-text-primary focus:outline-none focus:border-primary"
+      >
+        <option value="portrait">竖屏 9:16</option>
+        <option value="landscape">横屏 16:9</option>
+      </select>
+    </div>
+  );
 }
 import {
   getYunwuKey,
@@ -231,7 +363,7 @@ import {
   getStoryboardHistory, addStoryboardHistory, removeStoryboardHistory, clearStoryboardHistory,
   updateStoryboardHistoryImages,
   updateStoryboardHistoryPreview,
-  updateRandomHistoryImages,
+  updateRandomHistoryImages, updateRandomHistoryResult,
   getExpandSession, saveExpandSession, clearExpandSession,
   getRandomSession, saveRandomSession, clearRandomSession,
   getStoryboardSession, saveStoryboardSession, clearStoryboardSession,
@@ -240,7 +372,7 @@ import {
   type ExpandHistoryItem, type RandomHistoryItem, type StoryboardHistoryItem, type FavoriteItem,
   resolvePanelImages,
 } from '../services/storage';
-import { loadCachedOrExtractPanelImages, getCachedImages, getCachedStoryboardPanelImages, storeImage } from '../services/imageCacheService';
+import { loadCachedOrExtractPanelImages, getCachedImages, getCachedStoryboardPanelImages, storeImage, _ensureSync } from '../services/imageCacheService';
 import { extractImagesFromZipAsDataUrls } from '../services/runninghub';
 import { useFinishedTaskImages } from '../contexts/FinishedTaskImagesContext';
 import { MAX_TASKS, type TaskManagerReturn } from '../hooks/useTaskManager';
@@ -1291,7 +1423,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     : rawSrc;
   const lower = src.toLowerCase();
   const hasManInText = /\b(?:man|he|his|him|cock|penis)\b/i.test(lower);
-  const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b/i.test(lower);
+  const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(lower);
   const sexualVisual = isSexualImagePrompt(src);
   const explicitSolo = forceSolo || isExplicitSoloImagePrompt(src);
   const imageHasPenetration = /\b(?:cock|penis|shaft|penetrat\w*|creampie|bur[ie]ed|thrust\w*|fuck\w*)\b|\binside her\b|\brid(?:e|es|ing)\s+(?:him|his|her lover|the man)\b|\bstraddl\w*\s+(?:him|his|her lover|the man)\b|\bon top of him\b|\benters? her\b/i.test(lower);
@@ -1306,6 +1438,28 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     ? ` Wardrobe continuity: ${_wardrobe} ${/(?:bunched|pulled aside|hiked|pushed up|thigh-high|stocking|hem|unbuttoned|open)/i.test(lower) ? 'is pushed aside or bunched where the action requires it, never removed or reset' : 'stays in place except where the action explicitly moves it, never reset at a cut'}.`
     : '';
 
+  // Scene-aware furniture. Word boundaries prevent "shallow" from matching "hall".
+  const _isOffice = /\b(?:office|desk|cubicle|conference room|boss)\b|办公室|办公桌|老板|职场/i.test(lower) || /\boffice\b|办公室/i.test(_loc);
+  const _isSubway = /\b(?:subway|train|metro|carriage)\b|地铁|车厢|列车/i.test(lower) || /\b(?:subway|train|metro|carriage)\b|地铁|车厢/i.test(_loc);
+  const _isKitchen = /\b(?:kitchen|counter)\b|厨房|料理台/i.test(lower);
+  const _isStudio = /\b(?:studio|cyclorama|seamless)\b|摄影棚|无缝背景/i.test(lower);
+  const _isHall = /\b(?:corridor|hall|manor|entryway|foyer)\b|走廊|大厅|门厅/i.test(lower);
+  const _isSofa = /\b(?:sofa|couch)\b|沙发/i.test(lower);
+  const _surface = _isOffice ? 'office desk'
+    : _isStudio ? 'seamless studio floor'
+    : _isKitchen ? 'kitchen counter'
+    : _isSubway ? 'bench seat'
+    : _isHall ? 'hall floor'
+    : /\b(?:terrace|balcony)\b|露台|阳台/i.test(lower) ? 'stone ledge'
+    : 'bed';
+  const _seat = _isOffice ? 'office chair'
+    : _isSubway ? 'bench seat'
+    : _isKitchen ? 'stool'
+    : _isSofa ? 'sofa'
+    : 'bed edge';
+  const _wall = _isSubway ? 'steel pole' : 'wall';
+  const _floor = _isSubway ? 'subway car floor' : _isOffice ? 'office floor' : `${_loc} floor`;
+
   const n = Math.max(6, shotCount);
   const cut1 = Math.max(2, Math.round(n * 0.25));
   const cut2 = Math.max(cut1 + 1, Math.round(n * 0.45));
@@ -1313,23 +1467,29 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const out: string[] = [];
 
   if (twoWomen) {
-    const lesbianPoses = [
-      'The other woman kneels between her thighs on the same bed and licks her, hands holding her hips down.',
-      'They scissor on the same bed, hips grinding together, fingers laced, mouths open.',
-      "She sits on the other woman's face at the same bed edge, thighs trembling, gripping the headboard.",
-      'One woman takes the strap-on and enters her from behind on the same bed, both still nude.',
+    const beats = [
+      `At the ${_loc}, the two women face each other, kiss deeply, and peel away each other's clothing piece by piece; hands slide over hips and breasts, mouths meeting again. Camera: medium two-shot from the side, both bodies clearly separated.`,
+      `One woman leans back against the ${_seat === 'bed edge' ? 'bed' : _seat}, the other kisses down her neck and chest, then kneels between her open thighs and licks her slowly, hands holding her hips. Camera: side medium shot; the kneeling woman's shoulders stay between her thighs, no extra limbs.`,
+      `She lies back on the ${_surface}, knees bent and open, while the other kneels between her legs and licks her deeper, one hand on her stomach; her head turns aside, breathing faster. Camera: three-quarter side view, both torsos and legs visible on the ${_surface}.`,
+      `They shift into mutual oral 69 on the ${_surface}: one woman lies on her back with her head toward the other's hips; the second kneels reversed above her, facing her hips, thighs bracketing her head; both mouths between the other's thighs, hips rolling. Camera: three-quarter overhead side view, both bodies clearly separated.`,
+      `They keep the 69 rhythm on the ${_surface}: the woman on top grinds down gently against the other's mouth, the one below grips her thighs and licks deeper; breath and hips stay synchronized. Camera: same side angle, no new limbs or wardrobe.`,
+      `One woman sits on the ${_seat} edge, braced on her hands, while the other kneels between her thighs and licks her, then presses two fingers inside and curls them upward. Camera: side medium shot; clear separation between the seated woman's legs and the kneeling woman's arms.`,
+      `The other woman settles on the ${_seat} and pulls her partner over her face; the standing woman straddles her head, knees outside her partner's head, hands braced on the ${_seat} back, hips rolling as the other licks her. Camera: side three-quarter view, both bodies fully supported and distinct.`,
+      `They move onto the ${_surface} for scissoring/tribbing: one lies back with one knee lifted, the other straddles her, their vulvas pressed together, hips grinding in shared rhythm, hands clasped. Camera: side view, bent legs and hips clearly separated.`,
+      `One woman puts on a strap-on; she bends the other forward over the edge of the ${_surface}, hands braced flat on top, feet planted on the ${_floor}, and enters her from behind. Camera: side three-quarter view; both torsos separated, no overlapping limbs.`,
+      `Strap-on rhythm from behind at the ${_surface}: the receiving woman pushes back into each stroke, the other holds her hips; then the receiving woman sinks to her knees in front of the seated partner and takes the strap-on deep into her throat, lips stretched around the base, nose close to the harness. Camera: side medium shot, both positions clearly supported.`,
+      `Close on the kneeling woman's mouth and throat as she takes the strap-on deep, pulls back to the head, then takes it fully again; the seated woman's hand rests on the back of her head, legs still open. Camera: side medium close-up, no extra limbs; same position.`,
+      `Strap-on insertion close-up from the side at the ${_surface}: the harness shaft sliding into the receiving woman from behind, her hands gripping the ${_surface} edge, the other woman's hands on her hips; keep her feet on the ${_floor}. No full-body view in this close-up.`,
     ];
-    for (let i = 0; i < n; i++) {
-      if (i === 0) out.push(src);
-      else if (i < cut1) out.push(`${lesbianPoses[0]} Same bed, same two women, same lighting.`);
-      else if (i === cut1) out.push(`Same bed and same women. They shift without stopping: ${lesbianPoses[1]}`);
-      else if (i < cut2) out.push(`${lesbianPoses[1]} Their hips roll together, breath breaking.`);
-      else if (i === cut2) out.push(`Same bed. They change again: ${lesbianPoses[2]}`);
-      else if (i < cut3) out.push(`${lesbianPoses[2]} Her thighs shake, fingers moving faster.`);
-      else if (i === cut3) out.push(`Same bed. She pushes over the edge: ${lesbianPoses[3]}`);
-      else out.push('Afterglow in the exact same place: both women lie still, chests heaving, hands resting on each other, no new act.');
+    const afterglow = `Afterglow in the exact same place: both women lie still on the ${_surface}, chests heaving, hands resting on each other, no new act and no reset.`;
+    const out2 = [src];
+    const inner = Math.max(1, n - 2);
+    for (let i = 1; i < n - 1; i++) {
+      const idx = Math.min(beats.length - 1, Math.floor(((i - 1) * beats.length) / inner));
+      out2.push(beats[idx]);
     }
-    return out.map((x) => x.replace(/\bbed\b/gi, _loc));
+    out2.push(afterglow);
+    return out2.slice(0, n);
   }
 
   if (solo) {
@@ -1407,54 +1567,49 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     ? `A second continuous penetration position on the same ${_loc}.`
     : `A second continuous manual position on the same ${_loc}.`);
 
-  // 男女 + 性爱主题：固定包含 口交 → 第二个插入姿势 → 第三个插入姿势 → 交合特写
+  // 男女 + 性爱主题：场景家具驱动的姿势轮换（口交/深喉 → 多姿势插入 → 反应/细节 → 收尾）
   const _isSexual = /(?:\bsex\b|nude|naked|penetrat|cowgirl|reverse cowgirl|riding|rides?\s+(?:him|his)|inside her|arousal|thrust|oral|blowjob|cock|penis|vagina|pussy|\bbra\b|panties|lingerie|fishnet|stockings|garter|bodysuit|leotard|bikini|cum|fuck)/i.test(lower);
   if (maleMode && (_isSexual || imageHasPenetration)) {
-    const _surface = /studio|cyclorama|seamless/i.test(lower) ? 'seamless white floor'
-      : /corridor|hall|manor|entryway|foyer/i.test(lower) ? 'marble floor'
-      : /subway|train/i.test(lower) ? 'bench seat'
-      : /office/i.test(lower) ? 'desk'
-      : /kitchen/i.test(lower) ? 'counter'
-      : /terrace|balcony/i.test(lower) ? 'stone ledge'
-      : 'bed';
-    const _align = ' Both bodies fully in frame, hips aligned, no overlapping limbs.';
+    const _wideCam = 'Camera: three-quarter side view, both bodies and their supporting surfaces visible from head to knees, torsos separated with clear space at the hips and no overlapping limbs.';
+    const _cuCam = 'Camera: tight side-angle close-up of the contact point; show only the named body parts and supporting hands, do not pull back or add extra limbs.';
     const _manAlreadyInImage = hasManInText || /\b(?:man|he|his|him|male)\b/i.test(lower);
-    const _firstAlign = _manAlreadyInImage ? _align : ' The woman is fully in frame, alone in the opening frame.';
+    const _firstAlign = _manAlreadyInImage ? ` ${_wideCam}` : ' The woman is fully in frame, alone in the opening frame.';
     const _r1 = _manAlreadyInImage
-      ? `He stays close behind her, one hand already sliding under the hem of her outfit, the other fixed at her waist; she turns her face toward him, breathing faster, the contact continuing without a reset.${_align}`
-      : `He steps in from the side and pulls her up against him, one hand sliding under the hem of her outfit, the other at her waist; she turns her face toward him, breathing faster.${_align}`;
-    const _oral = `She sinks to her knees on the same ${_loc} and takes him in her mouth, lips sealed around the shaft, one hand braced on his thigh.${_align}${_cloth}`;
-    const _oralCu = `Oral close-up: her mouth stretched around the shaft, tongue on the glans, saliva stringing from her lips.${_align}`;
+      ? `He stays close behind her, one hand already sliding under the hem of her outfit, the other fixed at her waist; she turns her face toward him, breathing faster, the contact continuing without a reset. ${_wideCam}`
+      : `He steps in from the side and pulls her up against him, one hand sliding under the hem of her outfit, the other at her waist; she turns her face toward him, breathing faster. ${_wideCam}`;
+    const _oral = `He sits back on the ${_seat} with his knees apart and both feet on the ${_floor}; she kneels upright between his knees on the ${_floor}, one hand braced on his thigh, the other guiding the base, and takes the shaft into her mouth in a slow shallow rhythm. Camera: side medium shot, both torsos and supporting legs visible, her shoulders clear of his torso.${_cloth}`;
+    const _deepthroat = `Same kneeling position without a cut: she leans forward and takes the entire shaft deep into her throat, lips stretched around the base, nose close to his lower abdomen; his hand rests on the back of her head while he stays seated on the ${_seat}. Camera: side medium close-up, keep the ${_seat}, his knees and her shoulders in their previous positions.${_cloth}`;
+    const _oralCu = `Oral close-up from the side: her lips stretched around the shaft, tongue on the head, one hand at its base; show only her mouth, his lap and the guiding hand. ${_cuCam}`;
     const _positionBeats: Record<string, { enter: string; cu: string; rhythm: string }> = {
       doggy: {
-        enter: `He pulls her up onto all fours on the ${_surface}, entering her from behind in one push.${_align}${_cloth}`,
-        cu: `Insertion close-up from behind: the shaft sliding into her wet opening, her rim stretched around it.${_align}`,
-        rhythm: `He keeps a hard rhythm from behind, hips slapping her, her hands braced on the ${_surface}.${_align}${_cloth}`,
+        enter: `She bends forward over the edge of the ${_surface}, forearms flat on top and feet planted on the ${_floor}; he stands behind her with feet shoulder-width apart, hands on her hips, and enters her from behind. ${_wideCam}${_cloth}`,
+        cu: `Insertion close-up from behind at a slightly low side angle: her hands on the ${_surface}, his hands on her hips, the shaft sliding in and out; her feet stay on the ${_floor}. ${_cuCam}`,
+        rhythm: `He keeps a steady rhythm from behind while she braces on the ${_surface}; his hands stay on her hips and her feet remain on the ${_floor}. ${_wideCam}${_cloth}`,
       },
       missionary: {
-        enter: `He turns her onto her back and lifts both legs, entering her in legs-up missionary at the same ${_loc}.${_align}${_cloth}`,
-        cu: `Insertion close-up from the front: the shaft pumping into her, wetness coating the base.${_align}`,
-        rhythm: `He keeps the legs-up rhythm, her ankles on his shoulders, breasts moving with each thrust.${_align}${_cloth}`,
+        enter: `She lies back on the ${_surface}, head away from the edge and hips at the edge, knees bent with both feet flat on the ${_surface} and thighs apart; he stands between her legs with both feet planted on the ${_floor}, hands braced on the ${_surface} beside her ribs, and enters her in missionary. ${_wideCam}${_cloth}`,
+        cu: `Missionary insertion close-up from a low side angle at the ${_surface} edge: her thighs apart, his hips and hands braced on the ${_surface} beside her, the shaft sliding in and out; show only hips, hands and thighs. ${_cuCam}`,
+        rhythm: `He keeps a steady missionary rhythm while she lies back on the ${_surface}, feet planted on the ${_surface} and hands gripping the edge; his feet stay on the ${_floor}. ${_wideCam}${_cloth}`,
       },
       cowgirl: {
-        enter: `He sits on the ${_surface} and pulls her onto his lap, entering her in cowgirl at the same ${_loc}; her knees bracket his hips, both bodies fully visible.${_align}${_cloth}`,
-        cu: `Cowgirl insertion close-up: her hips sinking down onto him, the shaft disappearing into her wet opening, thighs framing the join.${_align}`,
-        rhythm: `She rides him in cowgirl, hips rolling and lifting, breasts moving with the rhythm, his hands locked on her waist.${_align}${_cloth}`,
+        enter: `He sits back on the ${_seat} with feet planted on the ${_floor} and knees apart; she straddles his lap facing him, knees outside his thighs, hands on his shoulders, and lowers onto him in cowgirl. ${_wideCam}${_cloth}`,
+        cu: `Cowgirl insertion close-up from the side: her hips sinking onto his lap over the ${_seat}, thighs outside his hips, his hands on her waist; show only hips, thighs and hands. ${_cuCam}`,
+        rhythm: `She rides him upright in cowgirl, hips rolling and lifting while he sits on the ${_seat} and holds her waist; her knees stay outside his thighs. ${_wideCam}${_cloth}`,
       },
       reverse_cowgirl: {
-        enter: `He lies back and pulls her over him facing away, entering her in reverse cowgirl at the same ${_loc}; her back arches, both bodies fully visible.${_align}${_cloth}`,
-        cu: `Reverse-cowgirl insertion close-up: her hips sinking down, the shaft disappearing between her thighs, his hands gripping her waist.${_align}`,
-        rhythm: `She rides him facing away, hips rolling, his hands guiding her waist as her back arches.${_align}${_cloth}`,
+        enter: `He sits back on the ${_seat}; she straddles his lap facing away from him, back against his chest, knees outside his thighs, hands braced on his knees, and sinks onto him in reverse cowgirl. ${_wideCam}${_cloth}`,
+        cu: `Reverse-cowgirl insertion close-up from the side: her hips lowering over his lap on the ${_seat}, his hands on her waist, her back arched; show only hips, lower back and hands. ${_cuCam}`,
+        rhythm: `She rides him facing away in reverse cowgirl, back arched against his chest, hips rolling while he sits on the ${_seat} and guides her waist. ${_wideCam}${_cloth}`,
       },
       standing: {
-        enter: `He lifts one of her legs and enters her standing at the same ${_loc}, her back against the ${_loc === 'subway' ? 'steel pole' : 'wall'}.${_align}${_cloth}`,
-        cu: `Standing insertion close-up: her leg hooked around his hip, the shaft sliding in, her hands braced on the ${_loc === 'subway' ? 'pole' : 'wall'}.${_align}`,
-        rhythm: `He drives up into her against the ${_loc === 'subway' ? 'pole' : 'wall'}, her leg shaking around his hip, breath breaking.${_align}${_cloth}`,
+        enter: `She faces the ${_wall} and braces both palms on it; he stands close behind, one hand on her hip, lifts her near leg with the other and enters her standing. ${_wideCam}${_cloth}`,
+        cu: `Standing insertion close-up from the side: her palms on the ${_wall}, her near leg hooked around his hip, the shaft sliding in; show only hips, hands and raised thigh, her other foot remains on the ${_floor}. ${_cuCam}`,
+        rhythm: `He drives upward into her against the ${_wall}; she keeps both palms planted and one foot on the ${_floor}, the lifted leg shaking around his hip. ${_wideCam}${_cloth}`,
       },
       prone: {
-        enter: `He lays her flat on her stomach on the ${_surface}, entering her from behind in one push, her hips lifted just enough.${_align}${_cloth}`,
-        cu: `Prone insertion close-up: the shaft sliding into her from behind, her rim stretched around it, her cheek against the ${_surface}.${_align}`,
-        rhythm: `He keeps a deep rhythm from behind, one hand pressing her lower back, her fingers curling into the ${_surface}.${_align}${_cloth}`,
+        enter: `She lies face-down on the ${_surface}, head turned to one side, hips at the edge and lifted slightly; he kneels behind her on the ${_floor} with knees wide and enters her from behind. ${_wideCam}${_cloth}`,
+        cu: `Prone insertion close-up from a low side angle: her hips at the ${_surface} edge, his hands pressing her lower back, the shaft sliding in from behind; show only hips, hands and thighs. ${_cuCam}`,
+        rhythm: `He keeps a deep prone rhythm from behind, one hand on her lower back, the other braced on the ${_surface}; her fingers grip the ${_surface} edge. ${_wideCam}${_cloth}`,
       },
     };
     const _startPose = imageHasPenetration ? (pose || 'missionary') : '';
@@ -1482,28 +1637,29 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     const _p4enter = _b4.enter;
     const _p4cu = _b4.cu;
     const _p4r = _b4.rhythm;
-    const _reaction = `He keeps the same rhythm and pulls her upright against his chest at the same ${_loc}, her head falling back against his shoulder, mouth open, breath hot at his ear.${_align}`;
-    const _hands = `Close on her hands at the same ${_loc}: fingers gripping the ${_surface}, knuckles pale, sweat on her skin as the rhythm continues.${_align}`;
-    const _join = `Macro close on the join: the shaft sliding in and out, wetness coating the base and her inner thighs, the rim clinging on each pull.${_align}`;
-    const _side = `Side angle at the same ${_loc}: both bodies fully in frame, hips aligned, her back arching as he keeps the same penetration rhythm.${_align}${_cloth}`;
-    const _low = `Low angle at the same ${_loc}: her thighs trembling around him, his hips driving upward, the surface creaking under them.${_align}${_cloth}`;
-    const _finish = `Final position at the same ${_loc}: his rhythm shortens and deepens; her body tightens, breath breaking, one continuous penetration to the finish.${_align}`;
+    const _toOral = `He slowly withdraws and steadies her; she moves off the ${_surface} onto her knees between his knees on the ${_floor}, while he sits back on the ${_seat}. One continuous position change at the same ${_loc}, no reset of wardrobe or location. ${_wideCam}`;
+    const _reaction = `Close on her face and shoulders at the same ${_loc}: mouth open, eyes half-lidded, breath breaking as the rhythm continues; keep her hands where they were supporting her. Camera: side medium close-up, no new body parts or limbs.`;
+    const _hands = `Close on her hands at the same ${_loc}: fingers gripping the ${_surface}, knuckles pale, sweat on her skin as the rhythm continues. ${_cuCam}`;
+    const _join = `Macro close on the join: the shaft sliding in and out, wetness coating the base and her inner thighs, the rim clinging on each pull. ${_cuCam}`;
+    const _side = `Side medium shot at the same ${_loc}: her back arching as he keeps the same penetration rhythm, both torsos and the supporting surface visible, no overlapping limbs.${_cloth}`;
+    const _low = `Low side angle at the same ${_loc}: her thighs trembling around him, his hips driving upward, the supporting ${_surface === 'bed' ? 'bed' : _surface} creaking under them. ${_wideCam}${_cloth}`;
+    const _finish = `Holding the last position at the same ${_loc}: his rhythm shortens and deepens; her body tightens, breath breaking, one continuous penetration to the finish. ${_wideCam}`;
     const _after = 'Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.';
-    const _same = `He keeps the same ${pose || 'missionary'} rhythm at the same ${_loc}; her body jolts on every stroke, the image position continues without a reset.${_align}${_cloth}`;
-    const _sameCu = `Insertion close-up in the same ${pose || 'missionary'} position: the shaft sliding in and out, wetness coating the base, her rim clinging on each pull.${_align}`;
-    const _same2 = `He keeps the same rhythm and angle, one hand pressing her hip down, the other braced beside her; her back arches and her breath breaks.${_align}${_cloth}`;
+    const _same = `He keeps the same ${pose || 'missionary'} rhythm at the same ${_loc}; her body jolts on every stroke, the image position continues without a reset. ${_wideCam}${_cloth}`;
+    const _same2 = `He keeps the same rhythm and angle, one hand pressing her hip down, the other braced beside her; her back arches and her breath breaks. ${_wideCam}${_cloth}`;
     const core = imageHasPenetration
       ? [
-          src + ` ${_align} The image is the opening frame; do not reset the position, the penetration or the clothing state.`,
-          _same, _sameCu, _same2,
+          src + ` ${_wideCam} The image is the opening frame; do not reset the position, the penetration or the clothing state.`,
+          _same, _same2,
           _p2enter, _p2cu, _p2r,
+          _toOral, _deepthroat,
           _p3enter, _p3cu, _p3r,
           _p4enter, _p4cu, _p4r,
           _reaction, _hands, _join, _side, _low,
         ]
       : [
           src + ` ${_firstAlign} Picture 1 is the opening frame, not a frozen portrait.`,
-          _r1, _oral, _oralCu,
+          _r1, _oral, _deepthroat, _oralCu,
           _p2enter, _p2cu, _p2r,
           _p3enter, _p3cu, _p3r,
           _p4enter, _p4cu, _p4r,
@@ -1588,7 +1744,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   // 从当前主题/剧本提取一次服装锚点（不是硬编码锁），只写在 Subject/summary，防止 H3 中途换色。
   const wardrobeAnchorItems = extractWardrobe(`${script}\n${themeHint}`);
   const wardrobeAnchor = wardrobeAnchorItems ? `Wardrobe from the current theme: ${wardrobeAnchorItems}; keep these colors and pieces consistent until they are removed.` : '';
-  const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Each shot fixes one camera position and one facing direction per person; keep both bodies hips aligned and both bodies fully visible in frame; do not describe a body part the camera cannot see from that position; this prevents overlapping bodies and broken anatomy.';
+  const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction with their hips and limbs on separate, physically plausible planes; for medium and wide shots show both bodies and their supporting surfaces clearly, and for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position; no overlapping torsos or extra limbs.';
   let framedShots = _imageLike0 ? shots : (detected === 'coercive' && hasMan ? ensureCoerciveArc(shots, sceneText, shotCount) : shots);
   // 裸体状态持久化：从“全部脱光”那一镜开始，后续每镜都显式标注两人全裸，
   // 防止 H3 在分段边界把衣服“穿回去”。
@@ -1815,15 +1971,91 @@ function buildThemeOverview(args: {
   const characterLabel = names.length
     ? `${characterCount} 个（${names.slice(0, 6).join('、')}${characterCount > 6 ? ' 等' : ''}）`
     : `${characterCount} 个${female && male ? '（女性、男性）' : female ? '（女性）' : male ? '（男性）' : ''}`;
-  const scenes = outlineScenes.length
-    ? outlineScenes.slice(0, 5).join('；')
-    : Array.from(new Set(panels.map((p) => (p.scene_description || '').split(/[，。；]/)[0]).filter(Boolean))).slice(0, 5).join('；');
-  const outfitSource = [outlineArc, ...outlineScenes].join(' ');
-  const outfitRegex = /(?:身穿|身着|穿着|换上)[^。；\n]{1,80}/g;
-  let outfitHits = Array.from(new Set((outfitSource.match(outfitRegex) || []).map((x) => x.trim()))).slice(0, 4);
-  if (!outfitHits.length) {
-    const firstScene = panels[0]?.scene_description || '';
-    outfitHits = Array.from(new Set((firstScene.match(outfitRegex) || []).map((x) => x.trim()))).slice(0, 2);
+  // 场景只保留地点名词，不带人物、动作和情绪描写。
+  const LOCATION_WORDS = [
+    '地下停车场', '地下车库', '停车场', '车库', '地下室', '闺房', '卧室', '主卧', '客厅', '浴室', '淋浴间', '厨房', '书房',
+    '办公室', '会议室', '教室', '地铁车厢', '车厢', '公交车', '电梯', '楼梯间', '走廊', '天台', '阳台', '巷子', '街道',
+    '酒店房间', '酒店套房', '酒吧', '夜店', '健身房', '泳池', '更衣室', '审讯室', '仓库', '病房', '医院', '树林', '沙滩',
+    '海边', '花园', '车内', '轿车后座', '镜子前', '窗前', '床边', '沙发', '办公桌', '榻榻米', '和室', '摄影棚',
+  ].sort((a, b) => b.length - a.length);
+  const sceneOnly = (raw: string): string => {
+    const s = String(raw || '').replace(/^\s*Panel\s*\d+\s*[:：]\s*/i, '').trim();
+    const hit = LOCATION_WORDS.find((w) => s.includes(w));
+    return hit || '';
+  };
+  const scenes = Array.from(new Set(
+    (outlineScenes.length ? outlineScenes : panels.map((p) => p.scene_description || '')).map(sceneOnly).filter(Boolean),
+  )).slice(0, 5).join('；');
+  const outfitSource = [outlineArc, ...outlineScenes, ...panels.map((p) => p.scene_description || '')].join(' ');
+  // 只抽「颜色/材质 + 品类」的衣物短语：「对镜整理裙摆、气氛暧昧」这类动作和情绪一律丢弃。
+  // 男性衣物（休闲装/家居服/西装/背心…）必须同样能命中，否则大纲只锚定女性衣服。
+  const GARMENT = /(休闲装|休闲服|家居服|居家服|便装|睡裤|家居裤|运动裤|工装裤|牛仔裤|短裤|长裤|裤子|裤|睡裙|睡衣|连衣裙|长裙|短裙|包臀裙|裙(?!摆)|衬衫|衬衣|外套|西装|旗袍|制服|T恤|t恤|卫衣|毛衣|夹克|背心|马甲|丝袜|长袜|网袜|袜|高跟鞋|靴子|拖鞋|皮鞋|鞋|礼帽|帽子|手套|领带|腰带|皮带|内衣|胸罩|吊带|长袍|和服|浴衣|泳衣|比基尼|围裙|婚纱|大衣|风衣|皮衣|披风|斗篷|套装|职业装|睡袍|浴袍|校服|护士服|眼镜)/;
+  // 颜色必须带明度修饰一起匹配：「深灰色」不能被截成「灰色」，否则男女同色系衣服会被写成同一个颜色。
+  const COLOR_MOD = '(?:深|浅|暗|亮|明|淡)?';
+  const COLOR_BASE = '(?:黑色|白色|红色|米色|灰色|蓝色|绿色|粉色|紫色|黄色|橙色|棕色|金色|银色|酒红|浅色|深色|肉色|裸色|卡其色?|半透明|透明)';
+  const COLOR = new RegExp(`${COLOR_MOD}${COLOR_BASE}`, 'g');
+  // 大纲没写颜色时也必须给出一个确定的颜色，并且全篇只用这一个，
+  // 否则同一件衣服在分镜里会被模型自由发挥成白色 / 红色 / 米色。
+  const DEFAULT_GARMENT_COLOR: Array<[RegExp, string]> = [
+    [/护士服|白大褂|婚纱|浴巾|衬衫|衬衣|制服|校服|围裙|网袜/, '白色'],
+    [/西装|职业装|包臀裙|丝袜|高跟鞋|皮衣|项圈|领带|腰带|眼镜/, '黑色'],
+    [/睡裙|睡衣|吊带|内衣|胸罩|比基尼|泳衣/, '粉色'],
+    [/和服|旗袍|浴衣|长袍|礼服|婚纱/, '红色'],
+    [/牛仔/, '蓝色'],
+    [/休闲装|休闲服|家居服|居家服|便装|卫衣|毛衣|夹克|工装裤|运动裤/, '深灰色'],
+  ];
+  const normalizeGarmentKey = (item: string): string => {
+    // 颜色 + 款式都剥掉，只留品类，用于跨分镜去重。
+    // 男性/女性前缀保留在 key 里：男女同款（如两人的裤子）不能互相顶掉。
+    const who = item.startsWith('男性') ? 'male-' : item.startsWith('女性') ? 'female-' : '';
+    return who + item.replace(/^[男女]性/, '').replace(new RegExp(COLOR.source, 'g'), '').replace(/^(?:紧身|修身|贴身|短款|长款|宽松|蕾丝|丝质|棉质|皮质|半透明|透明)+/, '');
+  };
+  const cleanOutfit = (raw: string): string[] => {
+    const items: string[] = [];
+    for (const seg0 of raw.split(/[、，,；;。\s]+|(?:与|和|及)(?=[\u4e00-\u9fff])/)) {
+      const seg = seg0.replace(/^.*?(?:穿着|身穿|身着|换上|穿了|披着)/, '');
+      let lastEnd = 0;
+      for (const m of seg.matchAll(new RegExp(GARMENT.source, 'g'))) {
+        const gi = m.index ?? 0;
+        const window = seg.slice(Math.max(lastEnd, gi - 8), gi);
+        const colors = Array.from(window.matchAll(COLOR));
+        const start = colors.length ? (colors[colors.length - 1].index ?? 0) : Math.max(0, window.length - 4);
+        let item = (window.slice(start) + m[0])
+          .replace(/^(?:一位|一名|一个|成年|东亚|女性|男性|女人|男人|她|他|独自|两人|二人|另一位|闺蜜|的|和|与)+/, '')
+          .replace(/^(?:同色系|同款|同样的|相同的|配套的)/, '')
+          .replace(/^(?:穿着|身穿|身着|换上|穿|披着)/, '')
+          .trim();
+        if (item.length < 2 || item.length > 16) { lastEnd = gi + m[0].length; continue; }
+        // 必须有具体颜色
+        if (!new RegExp(COLOR.source).test(item)) {
+          const hit = DEFAULT_GARMENT_COLOR.find(([re]) => re.test(m[0]));
+          item = (hit ? hit[1] : '黑色') + item;
+        }
+        // 标注衣服属于谁：取衣服前 24 字 + 后 12 字里最近出现的人物性别词。
+        // 先看当前片段；片段被「、」切开后失去上下文时，回退到整段原始文本。
+        const around = seg.slice(Math.max(0, gi - 24), gi + m[0].length + 12);
+        const detectWho = (txt: string) => {
+          const malePos = Math.max(txt.lastIndexOf('男'), txt.lastIndexOf('他'), txt.lastIndexOf('丈夫'), txt.lastIndexOf('同事'), txt.lastIndexOf('夫'));
+          const femalePos = Math.max(txt.lastIndexOf('女'), txt.lastIndexOf('她'), txt.lastIndexOf('妻子'), txt.lastIndexOf('妻'));
+          return malePos >= 0 && malePos >= femalePos ? '男' : femalePos >= 0 ? '女' : '';
+        };
+        const who = detectWho(around) || detectWho(raw);
+        items.push(who ? `${who}性${item}` : item);
+        lastEnd = gi + m[0].length;
+      }
+    }
+    return items;
+  };
+  // 去重：同一品类只保留第一次出现的完整描述（它才是全篇的锚点）。
+  const outfitSeen = new Set<string>();
+  const outfitHits: string[] = [];
+  for (const raw of outfitSource.match(/(?:身穿|身着|穿着|换上|一身|套着)[^。；\n]{1,80}/g) || []) {
+    for (const item of cleanOutfit(raw)) {
+      const key = normalizeGarmentKey(item);
+      if (!key || outfitSeen.has(key)) continue;
+      outfitSeen.add(key);
+      outfitHits.push(item);
+    }
   }
   const positionTokens = ['后入', '女上', '骑乘', '传教士', '侧入', '站立', '口交', '69', '跪姿', '背后', '仰卧', '趴卧', '坐姿', 'Doggy', 'cowgirl', 'missionary', 'from behind'];
   const positions = positionTokens.filter((token) => text.includes(token));
@@ -1835,7 +2067,23 @@ function buildThemeOverview(args: {
     characters: characterLabel,
     story: (outlineArc || panels[0]?.scene_description || '—').slice(0, 220),
     scenes: scenes || '—',
-    outfits: outfitHits.length ? outfitHits.join('；') : '',
+    outfits: (() => {
+      // 人物衣服必须区分男女：按「人物：衣服」分组输出。
+      // 例：女性：白色护士装  男性：深灰色便装
+      const female: string[] = [];
+      const male: string[] = [];
+      const other: string[] = [];
+      for (const item of outfitHits) {
+        if (item.startsWith('女性')) female.push(item.slice(2));
+        else if (item.startsWith('男性')) male.push(item.slice(2));
+        else other.push(item);
+      }
+      const groups: string[] = [];
+      if (female.length) groups.push(`女性：${female.join('、')}`);
+      if (male.length) groups.push(`男性：${male.join('、')}`);
+      if (other.length) groups.push(`其他：${other.join('、')}`);
+      return groups.join('  ');
+    })(),
     positions: positions.length ? `${positions.length} 种（${positions.join('、')}）` : '',
     dialogues: dialogues ? `${dialogues} 处` : '',
     ending: ending ? ending.slice(0, 160) : '',
@@ -1853,6 +2101,7 @@ export default function AIPromptPage({ onError, onSuccess, onOpenSettings, taskM
   const [selectedAnchors, setSelectedAnchors] = useState<GirlfriendPreset[]>([]);
   // Aspect ratio for img2img: 'portrait' (9:16) or 'landscape' (16:9)
   const [img2imgAspectRatio, setImg2imgAspectRatio] = useState<'portrait' | 'landscape'>('portrait');
+  const [promptImageModel, setPromptImageModel] = useState<PromptImageModel>('moss');
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -1956,9 +2205,9 @@ export default function AIPromptPage({ onError, onSuccess, onOpenSettings, taskM
         )}
       </div>
 
-      {activeMode === 'expand' && <ExpandMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} selectedAnchors={selectedAnchors} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />}
-      {activeMode === 'random' && <RandomMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />}
-      {activeMode === 'storyboard' && <StoryboardMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />}
+      {activeMode === 'expand' && <ExpandMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} selectedAnchors={selectedAnchors} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} imageModel={promptImageModel} setImageModel={setPromptImageModel} />}
+      {activeMode === 'random' && <RandomMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} imageModel={promptImageModel} setImageModel={setPromptImageModel} />}
+      {activeMode === 'storyboard' && <StoryboardMode onError={onError} onSuccess={onSuccess} loading={loading} setLoading={setLoading} r18Mode={r18Mode} taskManager={taskManager} apiKey={apiKey} digitalHumanMode={digitalHumanMode} selectedGirlfriend={selectedGirlfriend} onNavigate={onNavigate} setDigitalHumanMode={setDigitalHumanMode} setSelectedGirlfriend={setSelectedGirlfriend} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} imageModel={promptImageModel} setImageModel={setPromptImageModel} />}
     </div>
   );
 }
@@ -2016,12 +2265,14 @@ function VideoElapsed({ startTime, active }: { startTime?: number; active?: bool
 
 // ─── Expand Mode ─────────────────────────────────────────────────────────────
 
-function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, selectedAnchors, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio }: {
+function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, selectedAnchors, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio, imageModel, setImageModel }: {
   onError: (msg: string) => void; onSuccess: (msg: string) => void; loading: boolean; setLoading: (v: boolean) => void; r18Mode: boolean;
   taskManager: TaskManagerReturn; apiKey: string; onNavigate?: (tab: TabType) => void;
   digitalHumanMode: boolean; setDigitalHumanMode: (v: boolean) => void; selectedGirlfriend: GirlfriendPreset | null; selectedAnchors: GirlfriendPreset[]; setSelectedGirlfriend: (gf: GirlfriendPreset | null) => void;
   img2imgAspectRatio: 'portrait' | 'landscape';
   setImg2imgAspectRatio: (v: 'portrait' | 'landscape') => void;
+  imageModel: PromptImageModel;
+  setImageModel: (v: PromptImageModel) => void;
 }) {
   const savedExpand = getExpandSession();
   const [input, setInput] = useState(savedExpand?.input || '');
@@ -2634,20 +2885,22 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
           setGirlfriendUploading(false);
         }
       }
-      if (digitalHumanMode && selectedGirlfriend) {
-        await taskManager.addDaotaiImgTask({ model: 'krea2-muse', ratio: '9:16', batch: 2, refs: [downloadUrl || imagePath] }, outputText);
-        onSuccess('任务已提交（Krea2-Muse 锚定生图），结果会显示在当前页面');
-      } else {
-        // 最强N版是导演台工作流，必须走 /api/daotai/image，不能走 RunningHub
-        await taskManager.addDaotaiImgTask({ model: 'krea2', ratio: '9:16', batch: 2, refs: [] }, outputText);
-        onSuccess('任务已提交，生成结果会显示在当前页面');
-      }
+      const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: outputText,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        source: 'expand',
+      });
+      onSuccess('任务已提交，生成结果会显示在当前页面');
     } catch (err) {
       onError(err instanceof Error ? err.message : '提交失败');
     } finally {
       setGeneratingMain(false);
     }
-  }, [outputText, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate]);
+  }, [outputText, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate, imageModel, img2imgAspectRatio]);
 
   const runMainGenerateVideo = useCallback(async (overridePrompt?: string, overrideImage?: string, cardKey?: string) => {
     if (!overridePrompt?.trim()) {
@@ -2720,9 +2973,12 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       publishExternalVideoTask({ id: localId, taskId: submit.taskId, status: 'RUNNING', prompt: videoText,
         imagePreview: image, images: [], coins: null, elapsedSeconds: 0, error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai' });
       let url: string | undefined;
+      // 对齐 RunningHub 后台任务 ID：轮询拿到平台真实 ID 后，历史/发布都用它。
+      let platId = submit.taskId;
       for (let i = 0; i < 480; i++) {
         await new Promise(r => setTimeout(r, 5000));
         const data = await pollDaotaiTask(key, submit.taskId);
+        if (data.taskId) platId = data.taskId;
         if (data.status === 'SUCCESS') {
           // SUCCESS 但没有任何视频地址 = 假成功，不能弹“视频已生成”
           const candidate = data.video_url || data.output?.video_url || data.url;
@@ -2737,12 +2993,12 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false, url } }));
       saveMainVideoDone(videoText, url);
       clearMainPending();
-      publishExternalVideoTask({ id: localId, taskId: submit.taskId, status: 'FINISHED', prompt: videoText,
+      publishExternalVideoTask({ id: localId, taskId: platId, status: 'FINISHED', prompt: videoText,
         imagePreview: image, images: [url], coins: null, elapsedSeconds: 0, error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai' });
       try {
         const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
         records.unshift({ id: `${localId}-${Date.now()}`, prompt: videoText, images: [url], coins: null,
-          taskId: submit.taskId, nodeInfoList: [], createdAt: Date.now(), workflowId: '2110330160000516098' });
+          taskId: platId, nodeInfoList: [], createdAt: Date.now(), workflowId: '2110330160000516098' });
         localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 50)));
       } catch {}
       onSuccess('视频已生成');
@@ -2782,32 +3038,26 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         return;
       }
     }
-    if (digitalHumanMode && selectedGirlfriend) {
-      try {
-        await taskManager.addDaotaiImgTask({ model: 'krea2-muse', ratio: '9:16', batch: 2, refs: [downloadUrl || imagePath] }, result.prompt);
-        onSuccess('任务已提交（Krea2-Muse 锚定生图），结果会显示在当前页面');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenState((prev) => {
-          const next = { ...prev };
-          delete next[result.id];
-          return next;
-        });
-      }
-    } else {
-      try {
-        await taskManager.addDaotaiImgTask({ model: 'krea2', ratio: '9:16', batch: 2, refs: [] }, result.prompt);
-        onSuccess('任务已提交，生成结果会显示在当前页面');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenState((prev) => {
-          const next = { ...prev };
-          delete next[result.id];
-          return next;
-        });
-      }
+    try {
+      const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: result.prompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        source: 'expand',
+      });
+      onSuccess('任务已提交，生成结果会显示在当前页面');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '提交失败');
+      setGenState((prev) => {
+        const next = { ...prev };
+        delete next[result.id];
+        return next;
+      });
     }
-  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate]);
+  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate, imageModel, img2imgAspectRatio]);
 
   const handleBatchGenerate = useCallback(async () => {
     if (results.length === 0) return;
@@ -2833,12 +3083,16 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       }
     }
     const toSubmit = results.slice(0, availableSlots);
+    const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
     const tasks = toSubmit.map(async (result) => {
-      if (digitalHumanMode && selectedGirlfriend) {
-        await taskManager.addDaotaiImgTask({ model: 'krea2-muse', ratio: '9:16', batch: 2, refs: [downloadUrl || imagePath] }, result.prompt);
-      } else {
-        await taskManager.addDaotaiImgTask({ model: 'krea2', ratio: '9:16', batch: 2, refs: [] }, result.prompt);
-      }
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: result.prompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        source: 'expand',
+      });
     });
     const results_await = await Promise.allSettled(tasks);
     submitted = results_await.filter((r) => r.status === 'fulfilled').length;
@@ -2851,7 +3105,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     if (submitted > 0) {
       onSuccess(`已提交 ${submitted} 个生图任务，结果会显示在当前页面`);
     }
-  }, [results, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate]);
+  }, [results, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate, imageModel, img2imgAspectRatio]);
 
   const handleBatchVideo = useCallback(async () => {
     if (type !== 'video') { onError('当前是生图模式，请切换到视频模式'); return; }
@@ -2904,35 +3158,33 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         onError('AI 女友图片上传失败'); return;
       }
     }
-    if (digitalHumanMode && selectedGirlfriend) {
-      const charId = (selectedGirlfriend.id as string).toUpperCase().slice(0, 4);
-      const anchorPrompt = `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`;
-      const finalPrompt = `${anchorPrompt}\n\n${prompt}`;
-      const nodes = buildImg2ImgNodeList({
+    try {
+      const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
+      const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
+      const anchorPrompt = selectedGirlfriend
+        ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+        : '';
+      const finalPrompt = digitalHumanMode && selectedGirlfriend
+        ? `${anchorPrompt}\n\n${prompt}`
+        : withQualityBoost(prompt);
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
         prompt: finalPrompt,
-        imagePath: downloadUrl || imagePath,
         aspectRatio: img2imgAspectRatio,
+        refUrl,
+        storyboardInfo,
+        source: 'smart-storyboard',
+        themeTitle: context?.themeTitle,
+        panelNumber: context?.panelNumber,
       });
-      try {
-        await taskManager.addTask('img2img', nodes, finalPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, storyboardInfo, 'smart-storyboard', context?.themeTitle, context?.panelNumber);
-        onSuccess('分镜图片任务已提交');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenStates((prev) => { const next = { ...prev }; delete next[key]; return next; });
-      }
-    } else {
-      const finalPrompt = withQualityBoost(prompt);
-      const nodes = buildKrea2NNodeList(finalPrompt);
-      try {
-        await taskManager.addTask('txt2img', nodes, finalPrompt, KREA2_N_STRONG_WORKFLOW, undefined, storyboardInfo, 'smart-storyboard', context?.themeTitle, context?.panelNumber);
-        console.log(`[handleExpandModeSinglePanelGenerate] submitted txt2img task, prompt length=${finalPrompt.length}`);
-        onSuccess('分镜图片任务已提交');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenStates((prev) => { const next = { ...prev }; delete next[key]; return next; });
-      }
+      console.log(`[handleExpandModeSinglePanelGenerate] submitted task, model=${imageModel}, prompt length=${finalPrompt.length}`);
+      onSuccess('分镜图片任务已提交');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '提交失败');
+      setGenStates((prev) => { const next = { ...prev }; delete next[key]; return next; });
     }
-  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId]);
+  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId, imageModel, img2imgAspectRatio]);
 
   // Handle direct video generation from storyboard panel in ExpandMode.
   // Reuses the ImageToVideoPage logic by writing to sessionStorage and navigating.
@@ -3039,25 +3291,29 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     }
 
     const toSubmit = panels.slice(0, availableSlots);
+    const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
     const tasks = toSubmit.map((panel, i) => async () => {
       const panelIdx = i;
       const panelStoryboardInfo = { historyId: newHistoryId, panelIdx };
       const panelNum = panel.panel_number || (i + 1);
-      if (digitalHumanMode && selectedGirlfriend) {
-        const charId = (selectedGirlfriend.id as string).toUpperCase().slice(0, 4);
-        const anchorPrompt = `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`;
-        const finalPrompt = `${anchorPrompt}\n\n${panel.image_prompt}`;
-        const nodes = buildImg2ImgNodeList({
-          prompt: finalPrompt,
-          imagePath: downloadUrl || imagePath,
-          aspectRatio: img2imgAspectRatio,
-        });
-        await taskManager.addTask('img2img', nodes, finalPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, panelStoryboardInfo, 'storyboard', plotLabel, panelNum);
-      } else {
-        const finalPrompt = withQualityBoost(panel.image_prompt);
-        const nodes = buildKrea2NNodeList(finalPrompt);
-        await taskManager.addTask('txt2img', nodes, finalPrompt, KREA2_N_STRONG_WORKFLOW, undefined, panelStoryboardInfo, 'storyboard', plotLabel, panelNum);
-      }
+      const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
+      const anchorPrompt = selectedGirlfriend
+        ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+        : '';
+      const finalPrompt = digitalHumanMode && selectedGirlfriend
+        ? `${anchorPrompt}\n\n${panel.image_prompt}`
+        : withQualityBoost(panel.image_prompt);
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: finalPrompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        storyboardInfo: panelStoryboardInfo,
+        source: 'storyboard',
+        themeTitle: plotLabel,
+        panelNumber: panelNum,
+      });
     });
 
     const settled = await Promise.allSettled(tasks.map((t) => t()));
@@ -3070,7 +3326,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     if (submitted > 0) {
       onSuccessMsg(`已提交 ${submitted} 个分镜生图任务`);
     }
-  }, [taskManager, apiKey, digitalHumanMode, selectedGirlfriend]);
+  }, [taskManager, apiKey, digitalHumanMode, selectedGirlfriend, imageModel, img2imgAspectRatio]);
 
   return (
     <div className="space-y-4">
@@ -3125,6 +3381,10 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
           rows={3}
           className={`w-full border rounded-xl px-4 py-3 text-sm placeholder:text-text-secondary focus:outline-none transition-colors resize-none ${r18Mode ? 'bg-red-50/50 border-red-200 focus:border-red-400' : 'bg-bg-elevated border-border focus:border-primary'}`}
         />
+
+        <div className="mt-3">
+          <PromptImageModelControls imageModel={imageModel} setImageModel={setImageModel} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />
+        </div>
 
         <div className="flex items-center gap-3 mb-3">
           <span className="text-xs text-text-tertiary">生成数量:</span>
@@ -3476,12 +3736,14 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
 
 // ─── Random Mode ─────────────────────────────────────────────────────────────
 
-function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio }: {
+function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio, imageModel, setImageModel }: {
   onError: (msg: string) => void; onSuccess: (msg: string) => void; loading: boolean; setLoading: (v: boolean) => void; r18Mode: boolean;
   taskManager: TaskManagerReturn; apiKey: string; onNavigate?: (tab: TabType) => void;
   digitalHumanMode: boolean; setDigitalHumanMode: (v: boolean) => void; selectedGirlfriend: GirlfriendPreset | null; setSelectedGirlfriend: (gf: GirlfriendPreset | null) => void;
   img2imgAspectRatio: 'portrait' | 'landscape';
   setImg2imgAspectRatio: (v: 'portrait' | 'landscape') => void;
+  imageModel: PromptImageModel;
+  setImageModel: (v: PromptImageModel) => void;
 }) {
   const savedRandom = getRandomSession();
   const [type, setType] = useState<'image' | 'video'>(savedRandom?.type || 'image');
@@ -3502,6 +3764,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     return Object.fromEntries(Object.entries(saved).map(([k, v]) => [k, normalizeCardPrompt(String(v))]));
   });
   const [genStates, setGenStates] = useState<Record<number, { loading: boolean; images: string[]; taskId?: string }>>(savedRandom?.genStates || {});
+  const [batchStartedAt, setBatchStartedAt] = useState<number>(() => savedRandom?.batchStartedAt ?? 0);
+  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(savedRandom?.activeHistoryId ?? null);
   const [batchLoading, setBatchLoading] = useState(false);
   const [h3Loading, setH3Loading] = useState(false);
   const [h3Progress, setH3Progress] = useState<{ current: number; total: number } | null>(null);
@@ -3509,6 +3773,11 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const [h3ProcessingIndices, setH3ProcessingIndices] = useState<Set<number>>(new Set());
   const autoH3Ref = useRef(false);
   const [videoStates, setVideoStates] = useState<Record<number, { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number }>>({});
+  const videoStatesRef = useRef(videoStates);
+  const batchStartedAtRef = useRef(batchStartedAt);
+  const activeHistoryIdRef = useRef<string | null>(activeHistoryId);
+  const batchTokenRef = useRef(0);
+  const pendingImageHistoryRef = useRef<Record<string, { historyId: string; prompt: string }>>({});
   const inlineRestoredRef = useRef<Set<string>>(new Set());
   const [videoClarity, setVideoClarity] = useState(0.2);
   const [videoSegments, setVideoSegments] = useState(4);
@@ -3519,13 +3788,55 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
 
   // Refs for async callbacks to access latest state
   const h3PromptsRef = useRef<Record<number, string>>(h3Prompts);
-  const genStatesRef = useRef<Record<number, { loading: boolean; images: string[] }>>(genStates);
+  const genStatesRef = useRef<Record<number, { loading: boolean; images: string[]; taskId?: string }>>(genStates);
   useEffect(() => { h3PromptsRef.current = h3Prompts; }, [h3Prompts]);
   useEffect(() => { genStatesRef.current = genStates; }, [genStates]);
+  useEffect(() => { videoStatesRef.current = videoStates; }, [videoStates]);
+  useEffect(() => { batchStartedAtRef.current = batchStartedAt; }, [batchStartedAt]);
+  useEffect(() => { activeHistoryIdRef.current = activeHistoryId; }, [activeHistoryId]);
 
   // Latest results mirror for use inside async callbacks (the `results` state
   // closure value would be stale by the time the stream finishes).
   const resultsRef = useRef<PromptResult[]>(results);
+  // Keep the current batch's generated assets synced into its history record.
+  useEffect(() => {
+    const hid = activeHistoryId;
+    if (!hid) return;
+    let changed = false;
+    results.forEach((r, idx) => {
+      if (!r.prompt) return;
+      const patch: Parameters<typeof updateRandomHistoryResult>[2] = {};
+      const gs = genStates[idx];
+      if (gs && !gs.loading && gs.images?.length) patch.images = gs.images;
+      const hp = h3Prompts[idx];
+      if (hp) patch.h3Prompt = hp;
+      const vs = videoStates[idx];
+      if (vs && !vs.loading && vs.url) {
+        patch.videoUrl = vs.url;
+        if (vs.urls?.length) patch.videoUrls = vs.urls;
+      }
+      if (Object.keys(patch).length && updateRandomHistoryResult(hid, r.prompt, patch)) changed = true;
+    });
+    if (changed) setHistory(getRandomHistory());
+  }, [activeHistoryId, results, genStates, h3Prompts, videoStates]);
+
+  // Persist images for tasks even if the user starts a new 抽卡 before they finish.
+  useEffect(() => {
+    let changed = false;
+    for (const task of taskManager.tasks) {
+      const meta = pendingImageHistoryRef.current[task.id];
+      if (!meta) continue;
+      if (task.status === 'FINISHED') {
+        if (task.images?.length && updateRandomHistoryResult(meta.historyId, meta.prompt, { images: task.images })) {
+          changed = true;
+        }
+        delete pendingImageHistoryRef.current[task.id];
+      } else if (task.status === 'FAILED') {
+        delete pendingImageHistoryRef.current[task.id];
+      }
+    }
+    if (changed) setHistory(getRandomHistory());
+  }, [taskManager.tasks]);
   // 刷新/切页后恢复当前卡片的“视频生成中”状态，继续轮询直到返回
   useEffect(() => {
     if (!apiKey) return;
@@ -3539,6 +3850,9 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const idx = results.findIndex((r) => r.prompt === item.promptKey);
       if (idx < 0) continue;
       inlineRestoredRef.current.add(item.taskId);
+      const restoreToken = batchTokenRef.current;
+      const restoreHistoryId = activeHistoryIdRef.current;
+      const restorePrompt = item.promptKey;
       setVideoStates((prev) => ({ ...prev, [idx]: { loading: true, startTime: Date.now() } }));
       void (async () => {
         let url: string | undefined;
@@ -3553,9 +3867,20 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             if (data.status === 'FAILED') throw new Error(data.message || '视频生成失败');
           }
           if (!url) throw new Error('视频生成超时');
-          setVideoStates((prev) => ({ ...prev, [idx]: { loading: false, url } }));
+          if (restoreHistoryId && updateRandomHistoryResult(restoreHistoryId, restorePrompt, { videoUrl: url })) {
+            setHistory(getRandomHistory());
+          }
+          saveInlineDone(restorePrompt, url);
+          if (batchTokenRef.current === restoreToken && (resultsRef.current[idx]?.prompt || '') === restorePrompt) {
+            videoStatesRef.current = { ...videoStatesRef.current, [idx]: { loading: false, url } };
+            setVideoStates((prev) => ({ ...prev, [idx]: { loading: false, url } }));
+          }
         } catch (err) {
-          setVideoStates((prev) => ({ ...prev, [idx]: { loading: false, error: err instanceof Error ? err.message : '视频生成失败' } }));
+          if (batchTokenRef.current === restoreToken && (resultsRef.current[idx]?.prompt || '') === restorePrompt) {
+            const errorState = { loading: false, error: err instanceof Error ? err.message : '视频生成失败' };
+            videoStatesRef.current = { ...videoStatesRef.current, [idx]: errorState };
+            setVideoStates((prev) => ({ ...prev, [idx]: errorState }));
+          }
         } finally {
           removeInlinePending(item.taskId);
         }
@@ -3604,11 +3929,11 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // is lost even without persistence.
   useEffect(() => {
     if (results.length > 0 || theme) {
-      saveRandomSession({ type, count, theme, results, expandedIdx, h3Prompts, genStates });
+      saveRandomSession({ type, count, theme, results, expandedIdx, h3Prompts, genStates, batchStartedAt, activeHistoryId });
     } else {
       clearRandomSession();
     }
-  }, [type, count, theme, results, expandedIdx, h3Prompts, genStates]);
+  }, [type, count, theme, results, expandedIdx, h3Prompts, genStates, batchStartedAt, activeHistoryId]);
 
   // Sync restored tasks from taskManager to UI state (survives page refresh)
   // Also sync images from FINISHED tasks so the UI reflects completed results immediately.
@@ -3629,9 +3954,12 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         // Normalize both sides so trailing whitespace / newlines in LLM output don't break the match
         const resultPromptNorm = (result.prompt || '').trim();
         const localTaskId = prev[i]?.taskId;
-        const matchedTask = taskManager.tasks.find(
-          (t) => (localTaskId && t.id === localTaskId) || (t.prompt || '').trim() === resultPromptNorm
-        );
+        const matchedTask = taskManager.tasks.find((t) => localTaskId && t.id === localTaskId)
+          || (resultPromptNorm ? taskManager.tasks.find(
+            (t) => (!t.source || t.source === 'random')
+              && (t.startTime || 0) >= batchStartedAtRef.current
+              && (t.prompt || '').trim() === resultPromptNorm
+          ) : undefined);
         if (matchedTask) {
           if (matchedTask.status === 'RUNNING' || matchedTask.status === 'QUEUEING') {
             // Task is still running — show loading state if not already set
@@ -3654,7 +3982,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       }
       return changed ? next : prev;
     });
-  }, [taskManager.tasks, results, genStates]);
+  }, [taskManager.tasks, results, genStates, batchStartedAt]);
 
   const THEMES = [
     { key: '', label: '完全随机' },
@@ -3723,14 +4051,51 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     { key: '姐妹3P', label: '姐妹3P' },
   ];
 
+  const persistCurrentMediaToHistory = () => {
+    const hid = activeHistoryIdRef.current;
+    if (!hid) return;
+    let changed = false;
+    resultsRef.current.forEach((r, idx) => {
+      if (!r.prompt) return;
+      const patch: Parameters<typeof updateRandomHistoryResult>[2] = {};
+      const gs = genStatesRef.current[idx];
+      if (gs && !gs.loading && gs.images?.length) patch.images = gs.images;
+      const hp = h3PromptsRef.current[idx];
+      if (hp) patch.h3Prompt = hp;
+      const vs = videoStatesRef.current[idx];
+      if (vs && !vs.loading && vs.url) {
+        patch.videoUrl = vs.url;
+        if (vs.urls?.length) patch.videoUrls = vs.urls;
+      }
+      if (Object.keys(patch).length && updateRandomHistoryResult(hid, r.prompt, patch)) changed = true;
+    });
+    if (changed) setHistory(getRandomHistory());
+  };
+
   const handleGenerate = async () => {
     if (!getYunwuKey()) { onError('请先在设置中配置 OpenLux API Key'); return; }
+    // 把当前批次已生成的资产写回历史，然后切换为全新抽卡批次。
+    persistCurrentMediaToHistory();
+    batchTokenRef.current += 1;
+    const batchToken = batchTokenRef.current;
+    const nextBatchStartedAt = Date.now();
+    batchStartedAtRef.current = nextBatchStartedAt;
+    setBatchStartedAt(nextBatchStartedAt);
+    setActiveHistoryId(null);
+    activeHistoryIdRef.current = null;
     setLoading(true);
     setExpandedIdx(null);
-    // 新主题 = 全新抽卡：旧 H3、旧视频状态全部丢弃。
+    // 新主题 = 全新抽卡：旧图、旧 H3、旧视频状态全部丢弃，避免上一批资产残留。
+    setGenStates({});
+    genStatesRef.current = {};
+    setSelectedImageIndices({});
+    setH3ProcessingIndices(new Set());
+    setH3Loading(false);
+    setH3Progress(null);
     setH3Prompts({});
     h3PromptsRef.current = {};
     setVideoStates({});
+    videoStatesRef.current = {};
     autoH3Ref.current = true;
 
     // Seed N placeholder cards so the UI renders an empty shell for every
@@ -3745,6 +4110,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       tags_used: {},
       prompt: '',
     }));
+    resultsRef.current = initialResults;
     setResults(initialResults);
 
     // `streamRandomPrompt` resolves immediately (the stream is consumed
@@ -3753,28 +4119,34 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     // the user with no spinner / "生成中" affordance. We must drive
     // `loading` from `onDone` (or the global-error path) instead.
     const completeBatch = () => {
+      if (batchTokenRef.current !== batchToken) return;
       setLoading(false);
       // 获取最新的视频提示词和图片
       const currentH3Prompts = h3PromptsRef.current;
       const currentGenStates = genStatesRef.current;
-      
-      addRandomHistory({
+      const currentVideoStates = videoStatesRef.current;
+      const createdHistoryId = addRandomHistory({
         type,
         r18: r18Mode,
         theme,
         // Snapshot only fully-completed slots (have non-empty prompt).
         results: resultsRef.current
-          .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'))
-          .map((r, idx) => ({
+          .map((r, idx) => ({ r, idx }))
+          .filter(({ r }) => r.prompt && !r.prompt.startsWith('[错误]'))
+          .map(({ r, idx }) => ({
             prompt: r.prompt,
             tags_used: r.tags_used,
             theme_label: r.theme_label,
             // 保存 H3 视频提示词
             h3Prompt: currentH3Prompts[idx] || undefined,
-            // 保存生成的图片
+            // 保存生成的图片/视频
             images: currentGenStates[idx]?.images || undefined,
+            videoUrl: currentVideoStates[idx]?.url || undefined,
+            videoUrls: currentVideoStates[idx]?.urls?.length ? currentVideoStates[idx].urls : undefined,
           })),
       });
+      activeHistoryIdRef.current = createdHistoryId;
+      setActiveHistoryId(createdHistoryId);
       setHistory(getRandomHistory());
       const themeName = THEMES.find((t) => t.key === theme)?.label || '完全随机';
       onSuccessRef.current(`[${themeName}] 抽卡完成`);
@@ -3788,6 +4160,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         (digitalHumanMode && selectedGirlfriend) ? selectedGirlfriend.characterPrompt : undefined,
         {
           onStart: ({ index, theme: presetLabel, tags_used }) => {
+            if (batchTokenRef.current !== batchToken) return;
             setResults((prev) => {
               const next = [...prev];
               while (next.length <= index) {
@@ -3822,6 +4195,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             });
           },
           onEnd: ({ index, theme_label, prompt }) => {
+            if (batchTokenRef.current !== batchToken) return;
             // When the backend sends an empty `theme_label` (second-pass LLM
             // call failed or returned non-Chinese), derive one locally from
             // the prompt itself. deriveThemeLabel() now scans the entire
@@ -3847,6 +4221,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             });
           },
           onError: ({ index, message }) => {
+            if (batchTokenRef.current !== batchToken) return;
             // Per-slot errors don't stop the whole batch — show inline
             // on the affected card. Global (no index) errors abort
             // immediately.
@@ -3871,6 +4246,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             });
           },
           onDone: ({ successful }) => {
+            if (batchTokenRef.current !== batchToken) return;
             completeBatch();
             // Suppress the unused-var lint warning on `successful` —
             // it's surfaced via the success toast for caller-context.
@@ -3879,6 +4255,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         },
       );
     } catch (err) {
+      if (batchTokenRef.current !== batchToken) return;
       // 当发生错误时，将所有还在"生成中"的 slot 标记为失败
       const errorMsg = err instanceof Error ? err.message : '抽卡失败';
       setResults((prev) => prev.map((r) => {
@@ -3897,16 +4274,26 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const handleCopyAll = () => { void copyTextToClipboard(results.map((r) => r.prompt).join('\n\n---\n\n')).then((ok) => { if (!ok) { onError('复制失败，请手动选择文本'); return; } setCopiedIdx(-1); setTimeout(() => setCopiedIdx(null), 2000); }); };
   const handleDeleteHistory = (id: string) => { removeRandomHistory(id); setHistory(getRandomHistory()); };
   const handleHistoryLoad = (item: RandomHistoryItem) => {
+    // 加载历史记录时也不允许之前批次的异步回调写回当前卡片。
+    batchTokenRef.current += 1;
+    const loadedAt = Date.now();
+    batchStartedAtRef.current = loadedAt;
+    setBatchStartedAt(loadedAt);
+    setActiveHistoryId(item.id);
+    activeHistoryIdRef.current = item.id;
     setTheme(item.theme || '');
-    setResults(item.results.map((r) => ({
+    const loadedResults = item.results.map((r) => ({
       theme_label: r.theme_label,
       theme: item.theme || '',
       tags_used: r.tags_used,
       prompt: r.prompt,
-    })));
-    // 加载历史记录中的视频提示词
+    }));
+    resultsRef.current = loadedResults;
+    setResults(loadedResults);
+    // 加载历史记录中的视频提示词、图片和视频
     let loadedH3Prompts: Record<number, string> = {};
     const loadedGenStates: Record<number, { loading: boolean; images: string[] }> = {};
+    const loadedVideoStates: Record<number, { loading: boolean; url?: string; urls?: string[] }> = {};
     item.results.forEach((r, idx) => {
       if (r.h3Prompt) {
         loadedH3Prompts[idx] = r.h3Prompt;
@@ -3914,13 +4301,21 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       if (r.images && r.images.length > 0) {
         loadedGenStates[idx] = { loading: false, images: r.images };
       }
+      if (r.videoUrl || (r.videoUrls && r.videoUrls.length > 0)) {
+        loadedVideoStates[idx] = { loading: false, url: r.videoUrl, urls: r.videoUrls || [] };
+      }
     });
     // 立即更新 ref，确保点击"生视频"时能获取到最新的 H3 提示词
     loadedH3Prompts = Object.fromEntries(Object.entries(loadedH3Prompts).map(([k, v]) => [k, normalizeCardPrompt(String(v))]));
     h3PromptsRef.current = loadedH3Prompts;
     genStatesRef.current = loadedGenStates;
+    videoStatesRef.current = loadedVideoStates;
     setH3Prompts(loadedH3Prompts);
     setGenStates(loadedGenStates);
+    setVideoStates(loadedVideoStates);
+    setSelectedImageIndices({});
+    setH3ProcessingIndices(new Set());
+    setH3Loading(false);
     setShowHistory(false);
   };
 
@@ -3961,38 +4356,30 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         return;
       }
     }
-    if (digitalHumanMode && selectedGirlfriend) {
-      try {
-        const taskId = await taskManager.addDaotaiImgTask({ model: 'krea2-muse', ratio: '9:16', batch: 2, refs: [downloadUrl || imagePath] }, prompt);
-        setGenStates((prev) => ({ ...prev, [idx]: { loading: true, images: [], taskId } }));
-        onSuccess('任务已提交（Krea2-Muse 锚定生图），结果会显示在当前页面');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenStates((prev) => {
-          const next = { ...prev };
-          delete next[idx];
-          return next;
-        });
-      }
-    } else {
-      // 随机抽卡默认使用 Krea2 最强N版（workflow 2101119999196127233），
-      // 节点仍按 Krea2 的 node id 构建。
-      const txt2imgOptions = buildUnifiedTxt2ImgOptions(prompt);
-      txt2imgOptions.workflowId = WORKFLOW.KREA2;
-      const nodes = buildTxt2ImgNodeList(txt2imgOptions);
-      try {
-        await taskManager.addTask('txt2img', nodes, prompt, '2101119999196127233', undefined, undefined, 'random', randomTheme || undefined);
-        onSuccess('任务已提交，生成结果会显示在当前页面');
-      } catch (err) {
-        onError(err instanceof Error ? err.message : '提交失败');
-        setGenStates((prev) => {
-          const next = { ...prev };
-          delete next[idx];
-          return next;
-        });
-      }
+    try {
+      const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath || referenceImageUrl) : undefined;
+      const taskId = await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        source: 'random',
+        themeTitle: randomTheme || undefined,
+      });
+      const historyId = activeHistoryIdRef.current;
+      if (historyId) pendingImageHistoryRef.current[taskId] = { historyId, prompt };
+      setGenStates((prev) => ({ ...prev, [idx]: { loading: true, images: [], taskId } }));
+      onSuccess('任务已提交，生成结果会显示在当前页面');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '提交失败');
+      setGenStates((prev) => {
+        const next = { ...prev };
+        delete next[idx];
+        return next;
+      });
     }
-  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate, theme]);
+  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, onNavigate, theme, imageModel, img2imgAspectRatio]);
 
   // ── handleRetryStuckSlot ────────────────────────────────────────────────────────
   // A "stuck" slot is one that's been in `isPromptLoading` for >90s without
@@ -4130,17 +4517,22 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         setGenStates((prev) => ({ ...prev, [idx]: { loading: true, images: [] } }));
       }
     });
-    const tasks = toSubmit.map(async (result, taskIdx) => {
+    const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
+    const tasks = toSubmit.map(async (result) => {
       const perTaskTheme = result.theme_label || '';
       const idx = results.indexOf(result);
-      if (digitalHumanMode && selectedGirlfriend) {
-        const taskId = await taskManager.addDaotaiImgTask({ model: 'krea2-muse', ratio: '9:16', batch: 2, refs: [downloadUrl || imagePath] }, result.prompt);
-        if (idx >= 0) setGenStates((prev) => ({ ...prev, [idx]: { loading: true, images: [], taskId } }));
-      } else {
-        const taskId = await taskManager.addDaotaiImgTask({ model: 'krea2', ratio: '9:16', batch: 2, refs: [] }, result.prompt);
-        const ridx = results.indexOf(result);
-        if (ridx >= 0) setGenStates((prev) => ({ ...prev, [ridx]: { loading: true, images: [], taskId } }));
-      }
+      const taskId = await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: result.prompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        source: 'random',
+        themeTitle: perTaskTheme || undefined,
+      });
+      const historyId = activeHistoryIdRef.current;
+      if (historyId) pendingImageHistoryRef.current[taskId] = { historyId, prompt: result.prompt };
+      if (idx >= 0) setGenStates((prev) => ({ ...prev, [idx]: { loading: true, images: [], taskId } }));
     });
     const settled = await Promise.allSettled(tasks);
     submitted = settled.filter((r) => r.status === 'fulfilled').length;
@@ -4154,7 +4546,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       onSuccess(`已提交 ${submitted} 个生图任务，任务已在后台运行中`);
       // 不自动跳转页面，保留在当前页面
     }
-  }, [results, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, theme]);
+  }, [results, taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, theme, imageModel, img2imgAspectRatio]);
 
   // ── 一键批量生成 H3 视频提示词 ──
   // 每个抽卡结果对应一条 H3 Ref2VA 视频提示词，确保视频画面与生成的图片一一对应。
@@ -4270,6 +4662,9 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const image = genStatesRef.current[idx]?.images?.[selectedImageIndices[idx] ?? 0]
       || genStatesRef.current[idx]?.images?.[0];
     if (!image) { onError('请先生成图片，再生成视频'); return; }
+    const resultPrompt = result.prompt;
+    const batchTokenAtStart = batchTokenRef.current;
+    const historyIdAtStart = activeHistoryIdRef.current;
 
     setVideoStates(prev => ({ ...prev, [idx]: { loading: true, startTime: Date.now() } }));
     const rhKey = apiKey;
@@ -4308,9 +4703,12 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
 
       let videoUrl: string | undefined;
       let videoUrls: string[] = [];
+      // 对齐 RunningHub 后台任务 ID：拿到平台真实 ID 后，历史/发布都用它。
+      let platId = submit.taskId;
       for (let i = 0; i < 480; i++) {
         await new Promise(r => setTimeout(r, 5000));
         const data = await pollDaotaiTask(rhKey, submit.taskId);
+        if (data.taskId) platId = data.taskId;
         if (data.status === 'SUCCESS') {
           videoUrl = data.video_url || data.output?.video_url || data.url || data.images?.[0] || data.output?.images?.[0];
           videoUrls = data.videos || data.output?.videos || (data.segments || []).map(s => s.url).filter(Boolean);
@@ -4333,11 +4731,18 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       }
       if (!videoUrl) throw new Error('视频生成超时或未返回视频地址');
 
-      setVideoStates(prev => ({ ...prev, [idx]: { loading: false, url: videoUrl, urls: videoUrls } }));
-      saveInlineDone(result.prompt, videoUrl);
+      // 无论用户是否已切换到新一批抽卡，都写回原批次的历史记录。
+      if (historyIdAtStart && updateRandomHistoryResult(historyIdAtStart, resultPrompt, {
+        videoUrl,
+        videoUrls: videoUrls.length ? videoUrls : undefined,
+        h3Prompt: h3,
+      })) {
+        setHistory(getRandomHistory());
+      }
+      saveInlineDone(resultPrompt, videoUrl);
       removeInlinePending(submit.taskId);
       publishExternalVideoTask({
-        id: localTaskId, taskId: submit.taskId, status: 'FINISHED', prompt: h3,
+        id: localTaskId, taskId: platId, status: 'FINISHED', prompt: h3,
         imagePreview: image, images: [videoUrl], coins: null, elapsedSeconds: 0,
         error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai',
       });
@@ -4345,17 +4750,30 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
         records.unshift({
           id: `${localTaskId}-${Date.now()}`, prompt: h3, images: [videoUrl],
-          coins: null, taskId: submit.taskId, nodeInfoList: [], createdAt: Date.now(),
+          coins: null, taskId: platId, nodeInfoList: [], createdAt: Date.now(),
           workflowId: '2110330160000516098',
         });
         localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 50)));
       } catch {}
-      onSuccess('视频已生成');
+      const isStillCurrent = batchTokenRef.current === batchTokenAtStart
+        && (resultsRef.current[idx]?.prompt || '') === resultPrompt;
+      if (isStillCurrent) {
+        const doneState = { loading: false, url: videoUrl, urls: videoUrls };
+        videoStatesRef.current = { ...videoStatesRef.current, [idx]: doneState };
+        setVideoStates(prev => ({ ...prev, [idx]: doneState }));
+        onSuccess('视频已生成');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '视频生成失败';
-      setVideoStates(prev => ({ ...prev, [idx]: { loading: false, error: msg } }));
       if (submittedTaskId) removeInlinePending(submittedTaskId);
-      onError(msg);
+      const isStillCurrent = batchTokenRef.current === batchTokenAtStart
+        && (resultsRef.current[idx]?.prompt || '') === resultPrompt;
+      if (isStillCurrent) {
+        const errorState = { loading: false, error: msg };
+        videoStatesRef.current = { ...videoStatesRef.current, [idx]: errorState };
+        setVideoStates(prev => ({ ...prev, [idx]: errorState }));
+        onError(msg);
+      }
     }
   }, [results, selectedImageIndices, videoClarity, videoSegments, videoRoutes, apiKey, onError, onSuccess, handleGenerateSingleH3]);
 
@@ -4412,6 +4830,26 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     onSuccess('已切换到长视频 1.1，提示词与参考图已填入');
   }, [results, r18Mode, onNavigate, onSuccess, onError]);
 
+  const handleClearResults = () => {
+    persistCurrentMediaToHistory();
+    batchTokenRef.current += 1;
+    setResults([]);
+    resultsRef.current = [];
+    setExpandedIdx(null);
+    setGenStates({});
+    genStatesRef.current = {};
+    setVideoStates({});
+    videoStatesRef.current = {};
+    setSelectedImageIndices({});
+    setH3Prompts({});
+    h3PromptsRef.current = {};
+    setH3ProcessingIndices(new Set());
+    setH3Loading(false);
+    setH3Progress(null);
+    setActiveHistoryId(null);
+    activeHistoryIdRef.current = null;
+  };
+
   return (
     <div className="space-y-4">
       <div className="rounded-2xl bg-white border border-border shadow-card p-4">
@@ -4432,6 +4870,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             </button>
           </div>
         </div>
+
+        <PromptImageModelControls imageModel={imageModel} setImageModel={setImageModel} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />
 
         <div className="flex items-center gap-3 mb-3">
           <div className="flex items-center gap-1.5">
@@ -4473,7 +4913,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-medium text-sm transition-all ${loading ? 'bg-bg-elevated text-text-secondary cursor-not-allowed' : r18Mode ? 'bg-gradient-to-r from-red-500 to-red-600 text-white hover:opacity-90 active:scale-[0.98]' : 'bg-gradient-to-r from-primary to-primary/80 text-white hover:opacity-90 active:scale-[0.98]'}`}>
             {loading ? <><Loader2 size={16} className="animate-spin" /> 抽卡中...</> : <><Sparkles size={16} />{r18Mode ? 'R18 抽卡' : '开始抽卡'}{theme ? ` [${THEMES.find(t => t.key === theme)?.label}]` : ''}</>}
           </button>
-          {results.length > 0 && <button onClick={() => { setResults([]); setExpandedIdx(null); }} className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl font-medium text-sm bg-bg-elevated text-text-tertiary hover:bg-bg-hover transition-colors"><RotateCcw size={14} />清空</button>}
+          {results.length > 0 && <button onClick={handleClearResults} className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl font-medium text-sm bg-bg-elevated text-text-tertiary hover:bg-bg-hover transition-colors"><RotateCcw size={14} />清空</button>}
         </div>
       </div>
 
@@ -4535,6 +4975,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               onFavorited={(url) => handleToggleFavorite(url, result.prompt)}
               onRetryStuck={() => handleRetryStuckSlot(idx)}
               taskManager={taskManager}
+              batchStartedAt={batchStartedAt}
               digitalHumanMode={digitalHumanMode}
               selectedGirlfriend={selectedGirlfriend}
               h3Prompt={h3Prompts[idx]}
@@ -4615,6 +5056,9 @@ function RandomHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
                           {r.h3Prompt && (
                             <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-indigo-100 text-indigo-600">有视频提示词</span>
                           )}
+                          {r.videoUrl && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-pink-100 text-pink-600">有视频</span>
+                          )}
                         </div>
                         <button onClick={() => copy(`${h.id}-${ri}`, r.prompt)}
                           className={`flex items-center gap-1 text-[10px] transition-colors ${copiedId === `${h.id}-${ri}` ? 'text-green-500' : 'text-text-tertiary hover:text-primary'}`}>
@@ -4634,6 +5078,22 @@ function RandomHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
                               +{r.images.length - 3}
                             </div>
                           )}
+                        </div>
+                      )}
+                      {r.videoUrl && (
+                        <div className="mb-2">
+                          <div className="text-[10px] text-text-tertiary mb-1">生成视频</div>
+                          <video src={r.videoUrl} controls playsInline preload="metadata" className="w-full max-w-[240px] rounded-lg bg-black border border-border" />
+                        </div>
+                      )}
+                      {r.videoUrls && r.videoUrls.length > 0 && (
+                        <div className="mb-2">
+                          <div className="text-[10px] text-text-tertiary mb-1">分段视频（{r.videoUrls.length} 段）</div>
+                          <div className="grid grid-cols-2 gap-1 max-w-[320px]">
+                            {r.videoUrls.map((u, vi) => (
+                              <video key={`${h.id}-${ri}-video-${vi}`} src={u} controls playsInline preload="metadata" className="w-full rounded border border-border bg-black" />
+                            ))}
+                          </div>
                         </div>
                       )}
                       <p className="whitespace-pre-wrap line-clamp-3">{r.prompt}</p>
@@ -4656,7 +5116,7 @@ function RandomHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
   );
 }
 
-function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r18Mode, onToggle, onCopy, genState, onGenerateImage, onGenerateVideo, onGenerateH3, onSendToH3Page, onFavorited, onRetryStuck, taskManager, digitalHumanMode, selectedGirlfriend, h3Prompt, h3Generating, videoState, videoClarity, videoSegments, videoRoutes, onVideoClarityChange, onVideoSegmentsChange, onVideoRoutesChange, sceneLabel, onGotoLongVideoWithH3, selectedImageIndex, onSelectImage, onPreviewImage }: {
+function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r18Mode, onToggle, onCopy, genState, onGenerateImage, onGenerateVideo, onGenerateH3, onSendToH3Page, onFavorited, onRetryStuck, taskManager, batchStartedAt, digitalHumanMode, selectedGirlfriend, h3Prompt, h3Generating, videoState, videoClarity, videoSegments, videoRoutes, onVideoClarityChange, onVideoSegmentsChange, onVideoRoutesChange, sceneLabel, onGotoLongVideoWithH3, selectedImageIndex, onSelectImage, onPreviewImage }: {
   index: number; result: PromptResult; isExpanded: boolean; isCopied: boolean; tagsVisible: boolean; r18Mode: boolean; onToggle: () => void; onCopy: () => void;
   genState?: { loading: boolean; images: string[] };
   onGenerateImage: () => void;
@@ -4673,6 +5133,8 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
    *  Lets the user manually retry the slow slot without a full refresh. */
   onRetryStuck?: () => void;
   taskManager: TaskManagerReturn;
+  /** 当前批次开始时间；仅匹配本批次的任务，避免上一批抽卡资产串入 */
+  batchStartedAt?: number;
   digitalHumanMode?: boolean; selectedGirlfriend?: GirlfriendPreset | null;
   /** 已生成的 H3 视频提示词（来自一键批量视频提示词按钮） */
   h3Prompt?: string;
@@ -4691,6 +5153,7 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
 }) {
   // 灯箱状态：预览大图
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const finalVideoRef = useRef<HTMLVideoElement>(null);
   // A card is "generating" until the LLM has produced at least one chunk
   // for it. With the streaming backend, prompt stays "" for ~0.5-2s after
   // the user clicks "抽卡", so we render an explicit loading affordance
@@ -4750,9 +5213,15 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
   const resultPromptNorm = (result.prompt || '').trim();
   const relatedTasks = taskManager.tasks.filter(
     (t: QueuedTask) => t.status === 'RUNNING' || t.status === 'QUEUEING' || t.status === 'FINISHED'
-  ).filter((t: QueuedTask) => (t.prompt || '').trim() === resultPromptNorm);
+  ).filter((t: QueuedTask) => {
+    if (t.source && t.source !== 'random') return false;
+    if (batchStartedAt && (t.startTime || 0) < batchStartedAt) return false;
+    return true;
+  }).filter((t: QueuedTask) => !!resultPromptNorm && (t.prompt || '').trim() === resultPromptNorm);
 
   const allDisplayImages = displayImages.length > 0 ? displayImages : relatedTasks.flatMap((t: QueuedTask) => t.images);
+  const hasGeneratedMedia = allDisplayImages.length > 0 || !!videoState?.url || (videoState?.urls?.length ?? 0) > 0;
+  const showCardBody = isExpanded || hasGeneratedMedia || !!isGenLoading || !!videoState?.loading || !!videoState?.error;
 
   return (
     <div className={`rounded-2xl bg-white border shadow-card overflow-hidden ${accentColor} ${isPromptLoading ? 'ring-1 ring-primary/20' : ''}`}>
@@ -4824,8 +5293,9 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
         </div>
       </div>
 
-      {isExpanded && (
+      {showCardBody && (
         <div className={`border-t px-4 pb-4 pt-3 ${r18Mode ? 'border-red-100' : 'border-border/50'}`}>
+          {isExpanded && (
           <div className="mb-3">
             <div className="flex items-center justify-between mb-1.5">
               <span className={`text-xs font-medium flex items-center gap-1.5 ${r18Mode ? 'text-red-500' : 'text-text-tertiary'}`}>
@@ -4886,32 +5356,10 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
               )}
             </div>
           </div>
-
-          {videoState?.url && (
-            <div className="mb-3 rounded-xl overflow-hidden border border-border bg-black">
-              <div className="px-3 pt-2 text-[11px] font-medium text-white/80">最终合成视频</div>
-              <video src={videoState.url} controls playsInline className="w-full max-h-[420px] object-contain" />
-              {videoState.urls && videoState.urls.length > 0 && (
-                <div className="p-2">
-                  <div className="mb-1 text-[11px] font-medium text-white/80">分段预览（{videoState.urls.length} 段）</div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {videoState.urls.map((u, i) => (
-                      <div key={u + i} className="relative">
-                        <video src={u} controls playsInline preload="metadata" className="w-full rounded-lg border border-border bg-black" />
-                        <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">第 {i + 1} 段</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-          {videoState?.error && (
-            <p className="mb-3 text-[11px] text-red-500">{videoState.error}</p>
           )}
 
           {/* H3 视频提示词（来自一键批量视频提示词按钮） —— 默认折叠，与电脑端展示一致 */}
-          {(
+          {isExpanded && (
             <div className="mb-3">
               <div
                 role="button"
@@ -5010,76 +5458,140 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
             </div>
           )}
 
-          {/* Generated images preview */}
-          {allDisplayImages.length > 0 && (
+          {!isExpanded && !allDisplayImages.length && (isGenLoading || videoState?.loading) && (
+            <div className="flex items-center gap-2 text-xs text-blue-500 py-1 mb-2">
+              <Loader2 size={12} className="animate-spin" />
+              {isGenLoading ? '图片生成中...' : '视频生成中...'}
+            </div>
+          )}
+
+          {/* Generated images + video preview side by side */}
+          {(allDisplayImages.length > 0 || videoState?.url || (videoState?.urls?.length ?? 0) > 0 || videoState?.loading || videoState?.error) && (
             <div className="mb-3">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-text-tertiary font-medium">生成结果（点击选中/预览）</span>
-                <span className="text-[10px] text-text-tertiary">{allDisplayImages.length} 张</span>
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                {allDisplayImages.slice(0, 6).map((img, idx) => (
-                  <div
-                    key={idx}
-                    className={`relative group cursor-pointer rounded-lg overflow-hidden transition-all ${
-                      selectedImageIndex === idx ? 'ring-2 ring-purple-500 ring-offset-2' : ''
-                    }`}
-                    onClick={() => {
-                      onSelectImage?.(idx, img);
-                      setLightboxUrl(img);
-                    }}
-                  >
-                    <AspectAwareImage
-                      src={img}
-                      alt=""
-                      maxHeight={120}
-                      objectFit="cover"
-                    />
-                    <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors pointer-events-none" />
-                    {onFavorited && (
-                      <div className="absolute top-1 right-1 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className={allDisplayImages.length > 0 ? 'min-w-0 lg:col-span-7' : 'hidden'}>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs text-text-tertiary font-medium">生成结果（点击选中/预览）</span>
+                    <span className="text-[10px] text-text-tertiary">{allDisplayImages.length} 张</span>
+                  </div>
+                  <div className="flex flex-wrap gap-3 justify-center lg:justify-start">
+                    {allDisplayImages.slice(0, 6).map((img, idx) => (
+                      <div
+                        key={idx}
+                        className={`relative group cursor-pointer rounded-xl overflow-hidden bg-black transition-all inline-flex ${
+                          selectedImageIndex === idx ? 'ring-2 ring-purple-500 ring-offset-2' : ''
+                        }`}
+                        onClick={() => {
+                          onSelectImage?.(idx, img);
+                          setLightboxUrl(img);
+                        }}
+                      >
+                        <img
+                          src={img}
+                          alt=""
+                          loading="lazy"
+                          className="h-[260px] sm:h-[340px] w-auto max-w-full object-contain bg-black"
+                        />
+                        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors pointer-events-none" />
+                        {onFavorited && (
+                          <div className="absolute top-1 right-1 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); onFavorited(img); }}
+                              title={isFavorited(img) ? '取消收藏' : '收藏'}
+                              className={`w-6 h-6 rounded-full flex items-center justify-center transition-all ${
+                                isFavorited(img) ? 'bg-red-500 text-white' : 'bg-black/55 text-white hover:bg-red-500'
+                              }`}
+                            >
+                              <Heart size={11} className={isFavorited(img) ? 'fill-white' : ''} />
+                            </button>
+                          </div>
+                        )}
+                        <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                          <div className="w-7 h-7 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto flex items-center justify-center">
+                            <ZoomIn size={14} className="text-white" />
+                          </div>
+                        </div>
+                        {selectedImageIndex === idx && (
+                          <div className="absolute top-1 left-1 bg-purple-500 text-white text-[9px] px-1.5 py-0.5 rounded font-medium flex items-center gap-0.5">
+                            <Check size={9} /> 已选
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    {allDisplayImages.length > 6 && (
+                      <div className="w-[180px] h-[260px] sm:h-[340px] rounded-xl bg-bg-elevated flex items-center justify-center text-xs text-text-tertiary">
+                        +{allDisplayImages.length - 6}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex justify-end mt-2">
+                    <button
+                      onClick={onGenerateVideo}
+                      disabled={videoState?.loading}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gradient-to-r from-purple-500 to-pink-500 text-white hover:opacity-90 transition-all disabled:opacity-50"
+                    >
+                      {videoState?.loading ? <Loader2 size={12} className="animate-spin" /> : <Video size={12} />}
+                      {videoState?.loading ? <>视频生成中 <VideoElapsed startTime={videoState.startTime} active={videoState.loading} /></> : '生视频 2.2'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className={`min-w-0 ${allDisplayImages.length > 0 ? 'lg:col-span-5' : 'lg:col-span-7 lg:col-start-1'}`}>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs text-text-tertiary font-medium">视频预览</span>
+                    <div className="flex items-center gap-1.5">
+                      {videoState?.loading && <span className="text-[10px] text-purple-500">生成中...</span>}
+                      {videoState?.url && (
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); onFavorited(img); }}
-                          title={isFavorited(img) ? '取消收藏' : '收藏'}
-                          className={`w-6 h-6 rounded-full flex items-center justify-center transition-all ${
-                            isFavorited(img) ? 'bg-red-500 text-white' : 'bg-black/55 text-white hover:bg-red-500'
-                          }`}
+                          onClick={() => {
+                            const el = finalVideoRef.current;
+                            if (!el) return;
+                            if (el.requestFullscreen) void el.requestFullscreen();
+                            else if ((el as any).webkitEnterFullscreen) (el as any).webkitEnterFullscreen();
+                          }}
+                          title="全屏预览"
+                          aria-label="全屏预览"
+                          className="p-1 rounded-md bg-bg-elevated text-text-secondary hover:bg-bg-hover transition-colors"
                         >
-                          <Heart size={11} className={isFavorited(img) ? 'fill-white' : ''} />
+                          <Maximize2 size={13} />
                         </button>
-                      </div>
-                    )}
-                    <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-                      <div className="w-7 h-7 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto flex items-center justify-center">
-                        <ZoomIn size={14} className="text-white" />
-                      </div>
+                      )}
                     </div>
-                    {selectedImageIndex === idx && (
-                      <div className="absolute top-1 left-1 bg-purple-500 text-white text-[9px] px-1.5 py-0.5 rounded font-medium flex items-center gap-0.5">
-                        <Check size={9} /> 已选
+                  </div>
+                  <div className="rounded-xl overflow-hidden border border-border bg-black min-h-[260px] flex flex-col">
+                    {videoState?.url ? (
+                      <>
+                        <div className="px-3 pt-2 text-[11px] font-medium text-white/80">最终合成视频</div>
+                        <video ref={finalVideoRef} src={videoState.url} controls playsInline className="w-full max-h-[420px] object-contain" />
+                        {videoState.urls && videoState.urls.length > 0 && (
+                          <div className="p-2">
+                            <div className="mb-1 text-[11px] font-medium text-white/80">分段预览（{videoState.urls.length} 段）</div>
+                            <div className="grid grid-cols-2 gap-2">
+                              {videoState.urls.map((u, i) => (
+                                <div key={u + i} className="relative">
+                                  <video src={u} controls playsInline preload="metadata" className="w-full rounded-lg border border-border bg-black" />
+                                  <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">第 {i + 1} 段</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : videoState?.loading ? (
+                      <div className="flex-1 min-h-[260px] flex flex-col items-center justify-center gap-2 px-4 text-center text-white/70">
+                        <Loader2 size={18} className="animate-spin" />
+                        <span className="text-xs">视频生成中 <VideoElapsed startTime={videoState.startTime} active={videoState.loading} /></span>
                       </div>
+                    ) : videoState?.error ? (
+                      <div className="flex-1 min-h-[260px] flex items-center justify-center px-3 text-center text-[11px] text-red-400">{videoState.error}</div>
+                    ) : (
+                      <div className="flex-1 min-h-[260px] flex items-center justify-center px-4 text-center text-xs text-white/35">生成视频后在此显示预览</div>
                     )}
                   </div>
-                ))}
-                {allDisplayImages.length > 6 && (
-                  <div className="aspect-square rounded-lg bg-bg-elevated flex items-center justify-center text-xs text-text-tertiary">
-                    +{allDisplayImages.length - 6}
-                  </div>
-                )}
-              </div>
-              {allDisplayImages.length > 0 && (
-                <div className="flex justify-end mt-2">
-                  <button
-                    onClick={onGenerateVideo}
-                    disabled={videoState?.loading}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gradient-to-r from-purple-500 to-pink-500 text-white hover:opacity-90 transition-all disabled:opacity-50"
-                  >
-                    {videoState?.loading ? <Loader2 size={12} className="animate-spin" /> : <Video size={12} />}
-                    {videoState?.loading ? <>视频生成中 <VideoElapsed startTime={videoState.startTime} active={videoState.loading} /></> : '生视频 2.2'}
-                  </button>
                 </div>
-              )}
+              </div>
             </div>
           )}
 
@@ -5153,7 +5665,7 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
             </div>
           )}
 
-          {tagsVisible && Object.keys(result.tags_used || {}).length > 0 && (
+          {isExpanded && tagsVisible && Object.keys(result.tags_used || {}).length > 0 && (
             <div>
               <div className="flex items-center gap-1 mb-2"><Tag size={11} className="text-text-tertiary" /><span className="text-xs text-text-tertiary font-medium">标签 ({totalTags})</span></div>
               <div className="flex flex-wrap gap-1.5">
@@ -5175,24 +5687,17 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
 
 // ─── Storyboard Mode ────────────────────────────────────────────────────────
 
-function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio }: {
+function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio, imageModel, setImageModel }: {
   onError: (msg: string) => void; onSuccess: (msg: string) => void; loading: boolean; setLoading: (v: boolean) => void; r18Mode: boolean;
   taskManager: TaskManagerReturn; apiKey: string; onNavigate?: (tab: TabType) => void;
   digitalHumanMode: boolean; setDigitalHumanMode: (v: boolean) => void; selectedGirlfriend: GirlfriendPreset | null; setSelectedGirlfriend: (gf: GirlfriendPreset | null) => void;
   img2imgAspectRatio: 'portrait' | 'landscape';
   setImg2imgAspectRatio: (v: 'portrait' | 'landscape') => void;
+  imageModel: PromptImageModel;
+  setImageModel: (v: PromptImageModel) => void;
 }) {
   const savedStoryboard = getStoryboardSession();
   const [plot, setPlot] = useState(savedStoryboard?.plot || '');
-  type StoryboardModel = 'krea2-n' | 'qwen' | 'moss' | 'official' | 'single' | 'multi' | 'krea2-muse';
-  const [storyboardModel, setStoryboardModel] = useState<StoryboardModel>('krea2-n');
-  const prevDigitalHumanRef = useRef(false);
-  useEffect(() => {
-    if (digitalHumanMode !== prevDigitalHumanRef.current) {
-      prevDigitalHumanRef.current = digitalHumanMode;
-      setStoryboardModel(digitalHumanMode ? 'krea2-muse' : 'krea2-n');
-    }
-  }, [digitalHumanMode]);
   const [panelCount, setPanelCount] = useState(() => {
     const saved = getStoryboardSession()?.panelCount;
     // Clamp to legal UI range [5,10] so a stale localStorage value (e.g. 1)
@@ -5848,21 +6353,30 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       const key = `${hid}_${idx}`;
       const existing = panelH3Prompts[key];
       const sceneHead = (p.scene_description || '').replace(/\s+/g, '').slice(0, 10);
+      // 旧版线性 H3 模板：不按首帧衣着/剧情走，按分镜序号强制升级尺度；命中则自动重建一次
+      const legacyLinearH3 = !!existing
+        && /The touch is already happening|Sensual body display and flirtatious|hands slide slowly over skin|Anatomical role lock|Explicit consensual|The mouth is already on him|\[ANCHOR:/i.test(existing);
       // 六段式但场景开头与当前分镜不一致 → 说明是上一个主题遗留的 H3 提示词，必须重建
-      if (existing && existing.includes('subject_definitions')
+      const sceneHeadIsCjk = /[\u3400-\u9fff]/.test(sceneHead);
+      if (existing && !legacyLinearH3 && existing.includes('subject_definitions')
           && existing.includes('Panel ')
-          && (!sceneHead || existing.includes(sceneHead))) return;
+          && (!sceneHead || sceneHeadIsCjk || existing.includes(sceneHead))) return;
       const text = buildPanelH3Prompt(p, { r18: r18Mode, duration: 15, isFinal: idx === activePanels.length - 1, index: idx, total: activePanels.length, themeTitle: activeThemeInfo?.title || plot, storyOutline: activeOutlineArc });
-      setPanelH3Prompts(prev => ((prev[key]?.includes('subject_definitions')) ? prev : { ...prev, [key]: text }));
+      setPanelH3Prompts(prev => {
+        const cur = prev[key];
+        if (cur === text) return prev;
+        if (cur && cur !== existing) return prev; // 并发/用户编辑保护
+        return { ...prev, [key]: text };
+      });
       setPanelH3ShotMap(prev => {
         const cur = new Map(prev[hid] || new Map<number, H3PanelShot>());
-        if (!cur.has(idx + 1)) {
-          cur.set(idx + 1, { panelIndex: idx + 1, pictureNumber: 1, shotPrompt: text });
-        }
+        const needsUpdate = !cur.has(idx + 1) || legacyLinearH3;
+        if (!needsUpdate) return prev;
+        cur.set(idx + 1, { panelIndex: idx + 1, pictureNumber: 1, shotPrompt: text });
         return { ...prev, [hid]: cur };
       });
     });
-  }, [activePanels, sbHistoryId, r18Mode, panelH3Prompts]);
+  }, [activePanels, sbHistoryId, r18Mode, panelH3Prompts, LINEAR_H3_TEMPLATE_VERSION]);
   // True when the user has selected a theme tab that has no panels yet
   // but is still generating or has failed. Used to keep the panels
   // section mounted (showing a generating placeholder) instead of
@@ -5908,12 +6422,14 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       for (let i = 0; i < activePanels.length; i++) {
         if (cancelled) return;
         const key = `${hid}_${i}`;
-        if (loadedKeysRef.current.has(key)) continue;
         const state = genStatesRef.current[key];
         if (state?.images.length && state.images[0].startsWith('data:')) {
           loadedKeysRef.current.add(key);
           continue;
         }
+        // 之前加载过、但 genStates 里的图片已经没了（切换主题时被覆盖/被 LRU 淘汰）
+        // → 允许重新加载，否则这个分镜会一直空白，只能刷新页面才能恢复。
+        if (loadedKeysRef.current.has(key)) loadedKeysRef.current.delete(key);
         const count = panelImageCounts?.[i] || 4;
         const panelZip = historyItem?.panelZipUrls?.[i] || zipUrl;
         const images = await loadCachedOrExtractPanelImages(panelZip, count, hid, i, panelZip);
@@ -5932,6 +6448,35 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
 
     return () => { cancelled = true; };
   }, [sbHistoryId, activePanels]);
+
+  // 多主题隔离：主题的 historyId 是缓存键（sb_panel_v2_<historyId>_<idx>），
+  // 切换主题时先同步读取该主题的缓存；统一缓存索引是异步加载的，这里等它就绪，
+  // 否则切回来会读不到图，只能等很久或刷新页面。
+  useEffect(() => {
+    if (activeThemeTab === null) return;
+    const hid = themeOutlineStates[activeThemeTab]?.historyId;
+    const count = themeOutlineStates[activeThemeTab]?.panels.length || 0;
+    if (!hid || count === 0 || !sbHistoryIdIsReal) return;
+    let cancelled = false;
+    _ensureSync().then(() => {
+      if (cancelled) return;
+      const cached = getAllCachedPanelImages(hid, count);
+      if (Object.keys(cached).length === 0) return;
+      setGenStates((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [idx, imgs] of Object.entries(cached)) {
+          const key = `${hid}_${idx}`;
+          const cur = next[key];
+          if (cur?.images?.length && cur.images[0] === imgs[0]) continue;
+          next[key] = { loading: false, images: imgs };
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [activeThemeTab, themeOutlineStates, sbHistoryIdIsReal]);
 
   // ── Auto H3 trigger helper ───────────────────────────────────────────────────
   // 图片生成成功后，自动调用 LLM 生成的 H3 Shot 提示词会写入 panelVideoPrompts[idx]（动画提示词区域）。
@@ -6268,6 +6813,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const [panelVideoTaskIds, setPanelVideoTaskIds] = useState<Record<string, string>>({});
   const [panelSubmittedVideoPrompts, setPanelSubmittedVideoPrompts] = useState<Record<string, string>>({});
   const videoTaskIdsRef = useRef<Record<string, string>>({});
+  // 正在按 taskId 找回视频的分镜 key（防止重复轮询）。
+  const panelVideoRecoveringRef = useRef<Set<string>>(new Set());
   // Per-panel "智能扩写" spinner state for the video prompt editor.
   const [promptEditLoading, setPromptEditLoading] = useState<Record<number, boolean>>({});
   // Per-panel "重新生成图片提示词" spinner state for the image prompt editor.
@@ -6585,8 +7132,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     // implies the panels are ready, which they aren't. The render
     // path will show the generating UI instead.
     if (state?.panels && state.panels.length > 0) {
-      const themeTitle = themeOptions.find((t) => t.id === themeId)?.title;
-      onSuccess(`已加载「${themeTitle}」的分镜`);
+      // 切换主题静默加载，不弹成功提示
     } else if (state?.error) {
       onSuccess(`「${themeOptions.find((t) => t.id === themeId)?.title}」生成失败`);
     } else if (state?.generating) {
@@ -6632,7 +7178,6 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       });
       setHistory(getStoryboardHistory());
     }
-    onSuccess(`已加载「${theme?.title}」到分镜区`);
   };
 
   // Reset everything
@@ -6950,29 +7495,24 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         : '';
       const colorSafePrompt = applyThemeWardrobeAnchor(prompt, themeOverview.outfits, activePanels[panelIdx]?.scene_description || '');
       const finalPrompt = withQualityBoost(anchorPrompt ? `${anchorPrompt}\n\n${colorSafePrompt}` : colorSafePrompt);
-      const refUrl = downloadUrl || imagePath;
-      const isImg2ImgMode = storyboardModel === 'single' || storyboardModel === 'multi';
-      if (isImg2ImgMode && refUrl) {
-        const nodes = buildImg2ImgNodeList({ prompt: finalPrompt, imagePath: refUrl, aspectRatio: img2imgAspectRatio });
-        await taskManager.addTask('img2img', nodes, finalPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, storyboardInfo, 'storyboard', activeThemeInfo?.title || plot || undefined, panelIdx + 1);
-      } else if (storyboardModel === 'official') {
-        const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(finalPrompt), workflowId: WORKFLOW.KREA2 });
-        await taskManager.addTask('txt2img', nodes, finalPrompt, WORKFLOW.KREA2, undefined, storyboardInfo, 'storyboard', activeThemeInfo?.title || plot || undefined, panelIdx + 1);
-      } else {
-        const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : storyboardModel === 'moss' ? 'moss' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
-        await taskManager.addTask('daotai-img', [], finalPrompt, undefined, undefined, storyboardInfo, 'storyboard', activeThemeInfo?.title || plot || undefined, panelIdx + 1, {
-          model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss',
-          ratio: img2imgAspectRatio === 'landscape' ? '16:9' : '9:16',
-          batch: 2,
-          refs: refUrl ? [refUrl] : [],
-        });
-      }
+      const refUrl = downloadUrl || imagePath || undefined;
+      await submitPromptImageTask({
+        taskManager,
+        imageModel,
+        prompt: finalPrompt,
+        aspectRatio: img2imgAspectRatio,
+        refUrl,
+        storyboardInfo,
+        source: 'storyboard',
+        themeTitle: activeThemeInfo?.title || plot || undefined,
+        panelNumber: panelIdx + 1,
+      });
       onSuccess('分镜图片任务已提交');
     } catch (err) {
       onError(err instanceof Error ? err.message : '提交失败');
       setGenStates((prev) => { const next = { ...prev }; delete next[key]; return next; });
     }
-  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId, activeThemeTab, activeThemeInfo, plot, storyboardModel, img2imgAspectRatio]);
+  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId, activeThemeTab, activeThemeInfo, plot, imageModel, img2imgAspectRatio, themeOverview.outfits, activePanels]);
 
   /** 重新生成分镜的图片提示词（panel.image_prompt）。
    *
@@ -7110,6 +7650,18 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     const curHistoryId = sbHistoryId || 'solo';
     const pK = promptKey(panelIdx, curHistoryId);
     setPanelH3Prompts((prev) => ({ ...prev, [pK]: newPrompt }));
+    // 同步单分镜 shotMap，避免卡片里改过的提示词在跳转生成视频时又被旧 shot 覆盖
+    setPanelH3ShotMap((prev) => {
+      const cur = new Map(prev[curHistoryId] || new Map<number, H3PanelShot>());
+      const old = cur.get(panelIdx + 1);
+      cur.set(panelIdx + 1, {
+        panelIndex: panelIdx + 1,
+        pictureNumber: old?.pictureNumber ?? 1,
+        timestamp: old?.timestamp,
+        shotPrompt: newPrompt,
+      });
+      return { ...prev, [curHistoryId]: cur };
+    });
   }, [sbHistoryId]);
 
   /** 切换 H3 强制约束开关（per historyId 隔离） */
@@ -7233,6 +7785,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
 
       const _vid = await taskManager.addTask('img2vid', nodes, finalVideoPrompt, WORKFLOW.MINIMAX_H3);
       videoTaskIdsRef.current[panelKey] = _vid;
+      setPanelVideoTaskIds((prev) => ({ ...prev, [panelKey]: _vid }));
+      // 持久化：刷新/切页后继续轮询，也能按 taskId 找回视频。
+      setPanelVideoPending(panelKey, { taskId: _vid, prompt: finalVideoPrompt, startedAt: Date.now() });
       onSuccess('视频生成任务已提交');
     } catch (err) {
       onError(err instanceof Error ? err.message : '视频生成失败');
@@ -7240,24 +7795,117 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     }
   }, [apiKey, taskManager, onError, onSuccess, r18Mode]);
 
-  // 生视频状态保持到任务真正完成，并回填预览
+  // 生视频状态保持到任务真正完成，并回填预览；同时把结果落盘，刷新后可找回。
   useEffect(() => {
     const ids = videoTaskIdsRef.current;
     for (const key of Object.keys(ids)) {
       const tid = ids[key];
       const t = taskManager.tasks.find((x) => x.id === tid);
       if (!t) continue;
+      // 对齐 RunningHub 后台任务 ID：任务拿到平台真实 ID 后，前端记录的
+      // taskId 同步替换，保证显示、历史、找回的 ID 与后台一致。
+      if (t.taskId && t.taskId !== tid) {
+        ids[key] = t.taskId;
+        setPanelVideoTaskIds((prev) => ({ ...prev, [key]: t.taskId! }));
+        const rec = readPanelVideoStore().pending[key];
+        if (rec) setPanelVideoPending(key, { ...rec, taskId: t.taskId });
+      }
       const url = (t.images || []).find((u) => /\.(mp4|webm)(\?|$)/i.test(u)) || (t as { videoUrl?: string }).videoUrl;
       if (t.status === 'FINISHED') {
-        if (url) setPanelVideoUrls((prev) => ({ ...prev, [key]: url }));
+        if (url) {
+          setPanelVideoUrls((prev) => ({ ...prev, [key]: url }));
+          setPanelVideoDone(key, url);
+        } else {
+          // 后台成功但没拿到视频地址：保留 pending，并立即按 taskId 自动找回。
+          console.warn('[panel-video] task finished without video url, start recovery:', tid);
+          if (!panelVideoRecoveringRef.current.has(key)) {
+            panelVideoRecoveringRef.current.add(key);
+            void (async () => {
+              try {
+                const url = await recoverTaskVideo(apiKey, tid);
+                if (url) {
+                  setPanelVideoUrls((prev) => ({ ...prev, [key]: url }));
+                  setPanelVideoDone(key, url);
+                }
+              } finally {
+                panelVideoRecoveringRef.current.delete(key);
+              }
+            })();
+          }
+        }
         setVideoGenLoading((prev) => { const next = { ...prev }; delete next[key]; return next; });
         delete ids[key];
       } else if (t.status === 'FAILED') {
         setVideoGenLoading((prev) => { const next = { ...prev }; delete next[key]; return next; });
+        setPanelVideoPending(key, null);
         delete ids[key];
       }
     }
   }, [taskManager.tasks]);
+
+  // 视频找回 + 任务续跑：页面刷新 / 网络断开 / ws 丢消息后，
+  // 按持久化的 taskId 继续轮询，直到拿到视频；后台已成功的直接显示。
+  useEffect(() => {
+    if (!apiKey) return;
+    const store = readPanelVideoStore();
+    // 1) 已完成但内存里没有的，直接回填显示。
+    const missingDone = Object.entries(store.done).filter(([k, url]) => url && !panelVideoUrls[k]);
+    if (missingDone.length) {
+      setPanelVideoUrls((prev) => {
+        const next = { ...prev };
+        for (const [k, url] of missingDone) if (!next[k]) next[k] = url;
+        return next;
+      });
+    }
+    // 2) 进行中的任务：恢复 loading 并继续找回。
+    for (const [panelKey, rec] of Object.entries(store.pending)) {
+      if (!rec?.taskId) continue;
+      if (panelVideoRecoveringRef.current.has(panelKey)) continue;
+      panelVideoRecoveringRef.current.add(panelKey);
+      setVideoGenLoading((prev) => ({ ...prev, [panelKey]: true }));
+      setPanelVideoTaskIds((prev) => (prev[panelKey] === rec.taskId ? prev : { ...prev, [panelKey]: rec.taskId }));
+      void (async () => {
+        try {
+          const url = await recoverTaskVideo(apiKey, rec.taskId, { maxAttempts: 150 });
+          if (url) {
+            setPanelVideoUrls((prev) => ({ ...prev, [panelKey]: url }));
+            setPanelVideoDone(panelKey, url);
+          }
+        } catch (err) {
+          console.warn('[panel-video] recovery failed:', panelKey, err);
+        } finally {
+          setVideoGenLoading((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
+          panelVideoRecoveringRef.current.delete(panelKey);
+        }
+      })();
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiKey]);
+
+  // 手动找回：按该格已提交的 taskId 重新扫描本地落库 + 后端产物。
+  const handleRecoverPanelVideo = useCallback((panelKey: string) => {
+    const taskId = panelVideoTaskIds[panelKey] || videoTaskIdsRef.current[panelKey]
+      || readPanelVideoStore().pending[panelKey]?.taskId;
+    if (!taskId) { onError('没有可找回的任务 ID'); return; }
+    if (panelVideoRecoveringRef.current.has(panelKey)) return;
+    panelVideoRecoveringRef.current.add(panelKey);
+    setVideoGenLoading((prev) => ({ ...prev, [panelKey]: true }));
+    void (async () => {
+      try {
+        const url = await recoverTaskVideo(apiKey, taskId);
+        if (url) {
+          setPanelVideoUrls((prev) => ({ ...prev, [panelKey]: url }));
+          setPanelVideoDone(panelKey, url);
+          onSuccess('已找回该分镜的视频');
+        } else {
+          onError('暂未找到该任务的视频，后台可能仍在生成');
+        }
+      } finally {
+        setVideoGenLoading((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
+        panelVideoRecoveringRef.current.delete(panelKey);
+      }
+    })();
+  }, [apiKey, panelVideoTaskIds, onError, onSuccess]);
 
   // ── H3 提示词引擎 ─────────────────────────────────────────────────────────
   /** 单个分镜：生成 H3 视频提示词（仅生成 [Shot N] 提示词，共享部分按需缓存）
@@ -7541,7 +8189,10 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     const curShotMap = panelH3ShotMap[curHistoryId] || new Map<number, H3PanelShot>();
     const shot = curShotMap.get(idx + 1);
     let h3Prompt: string;
-    if (shot) {
+    if (shot && shot.shotPrompt?.includes('subject_definitions:')) {
+      // 自动生成/迁移写入的是完整六段式 H3 提示词，直接使用，避免再被拼进 detailed_description
+      h3Prompt = shot.shotPrompt;
+    } else if (shot) {
       const singlePanelCommonParts = generateH3CommonParts(
         [{ image_prompt: panel.image_prompt }],
         { duration: panelH3Duration, r18: r18Mode },
@@ -7645,7 +8296,10 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     const curShotMap = panelH3ShotMap[curHistoryId] || new Map<number, H3PanelShot>();
     let h3Prompt: string;
     const shot = curShotMap.get(idx + 1);
-    if (shot) {
+    if (shot && shot.shotPrompt?.includes('subject_definitions:')) {
+      // 自动生成/迁移写入的是完整六段式 H3 提示词，直接使用，避免再被拼进 detailed_description
+      h3Prompt = shot.shotPrompt;
+    } else if (shot) {
       const singlePanelCommonParts = generateH3CommonParts(
         [{ image_prompt: panel.image_prompt }],
         { duration: panelH3Duration, r18: r18Mode },
@@ -8042,23 +8696,18 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         const finalPrompt = withQualityBoost(sanitizePromptForClip(
           anchorPrompt ? `${anchorPrompt}\n\n${colorSafePanelPrompt}` : colorSafePanelPrompt,
         ));
-        const refUrl = downloadUrl || imagePath;
-        const isImg2ImgMode = storyboardModel === 'single' || storyboardModel === 'multi';
-        if (isImg2ImgMode && refUrl) {
-          const nodes = buildImg2ImgNodeList({ prompt: finalPrompt, imagePath: refUrl, aspectRatio: img2imgAspectRatio });
-          await taskManager.addTask('img2img', nodes, finalPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, panelStoryboardInfo, 'storyboard', themeForTask, panelNum);
-        } else if (storyboardModel === 'official') {
-          const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(finalPrompt), workflowId: WORKFLOW.KREA2 });
-          await taskManager.addTask('txt2img', nodes, finalPrompt, WORKFLOW.KREA2, undefined, panelStoryboardInfo, 'storyboard', themeForTask, panelNum);
-        } else {
-          const daotaiModel = storyboardModel === 'qwen' ? 'qwen-image-2.1' : storyboardModel === 'moss' ? 'moss' : (storyboardModel === 'krea2-muse' ? 'krea2-muse' : 'krea2');
-          await taskManager.addTask('daotai-img', [], finalPrompt, undefined, undefined, panelStoryboardInfo, 'storyboard', themeForTask, panelNum, {
-            model: daotaiModel as 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss',
-            ratio: img2imgAspectRatio === 'landscape' ? '16:9' : '9:16',
-            batch: 2,
-            refs: refUrl ? [refUrl] : [],
-          });
-        }
+        const refUrl = downloadUrl || imagePath || undefined;
+        await submitPromptImageTask({
+          taskManager,
+          imageModel,
+          prompt: finalPrompt,
+          aspectRatio: img2imgAspectRatio,
+          refUrl,
+          storyboardInfo: panelStoryboardInfo,
+          source: 'storyboard',
+          themeTitle: themeForTask,
+          panelNumber: panelNum,
+        });
       };
     });
     const settled = await Promise.allSettled(tasks.map((t) => t()));
@@ -8073,7 +8722,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     if (submitted > 0) {
       onSuccess(`已提交 ${submitted} 个生图任务`);
     }
-  }, [activePanels, activeThemeInfo, activeThemeTab, themeOutlineStates, selectedThemes, taskManager, setGenStates, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, currentHistoryId]);
+  }, [activePanels, activeThemeInfo, activeThemeTab, themeOutlineStates, selectedThemes, taskManager, setGenStates, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, currentHistoryId, imageModel, img2imgAspectRatio, themeOverview.outfits, plot]);
 
   const hasContent = storyStep === 'panels' && panels.length > 0;
 
@@ -8169,36 +8818,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           </div>
         </div>
 
-        {/* 生图模型选择（与文生图/图生图模块一致） */}
-        <div className="flex items-center gap-2 mb-3">
-          <span className="text-xs text-text-tertiary whitespace-nowrap">生图模型:</span>
-          <select
-            value={storyboardModel}
-            onChange={(e) => setStoryboardModel(e.target.value as StoryboardModel)}
-            className="flex-1 min-w-0 bg-bg-elevated border border-border rounded-lg px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-primary"
-          >
-            <optgroup label="文生图">
-              <option value="krea2-n">Krea2 最强N版（文生图）</option>
-              <option value="qwen">Qwen-Image-2.1（文生图+图生图）</option>
-              <option value="moss">MOSS Image 25步（文生图）</option>
-              <option value="official">原官方 Krea2（文生图）</option>
-            </optgroup>
-            <optgroup label="图生图">
-              <option value="single">单图编辑</option>
-              <option value="multi">多图编辑</option>
-              <option value="krea2-muse">导演台 Krea2-muse（免扣费）</option>
-            </optgroup>
-          </select>
-          <span className="text-xs text-text-tertiary whitespace-nowrap ml-1">比例:</span>
-          <select
-            value={img2imgAspectRatio}
-            onChange={(e) => setImg2imgAspectRatio(e.target.value as 'portrait' | 'landscape')}
-            className="w-24 bg-bg-elevated border border-border rounded-lg px-2 py-1.5 text-xs text-text-primary focus:outline-none focus:border-primary"
-          >
-            <option value="portrait">竖屏 9:16</option>
-            <option value="landscape">横屏 16:9</option>
-          </select>
-        </div>
+        <PromptImageModelControls imageModel={imageModel} setImageModel={setImageModel} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />
 
         {/* Theme library button + custom mode */}
         <div className="space-y-2">
@@ -9204,6 +9824,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 videoTaskId={panelVideoTaskIds[selKey]}
                 submittedVideoPrompt={panelSubmittedVideoPrompts[selKey]}
                 onDirectGenerateVideo={(imageUrl, prompt) => handleDirectGenerateVideo(selKey, imageUrl, prompt)}
+                onRecoverVideo={() => handleRecoverPanelVideo(selKey)}
                 themeTitle={activeThemeInfo?.title || plot}
                 panelThemeBrief={activeOutlineScenes[idx] || activeOutlineArc}
                 themeWardrobe={themeOverview.outfits}
@@ -9635,7 +10256,7 @@ function FavoritesList({ favorites, r18Mode, onRemove, onClear }: {
   );
 }
 
-function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoUrl, videoTaskId, submittedVideoPrompt, onDirectGenerateVideo, themeTitle, panelThemeBrief, themeWardrobe, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
+function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoUrl, videoTaskId, submittedVideoPrompt, onDirectGenerateVideo, onRecoverVideo, themeTitle, panelThemeBrief, themeWardrobe, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
   panel: { panel_number: number; scene_description: string; image_prompt: string };
   idx: number; isExpanded: boolean; r18Mode: boolean; copiedPanel: number | null;
   onToggle: () => void; onCopyPanel: () => void;
@@ -9656,6 +10277,8 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
   videoTaskId?: string;
   submittedVideoPrompt?: string;
   onDirectGenerateVideo?: (imageUrl: string, prompt: string) => void;
+  /** 按 taskId 重新找回后台已生成的视频 */
+  onRecoverVideo?: () => void;
   themeTitle?: string;
   /** One-line story beat shown under this panel's theme. */
   panelThemeBrief?: string;
@@ -9836,7 +10459,19 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
             <div className="min-w-0">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-medium text-text-tertiary">对应视频预览</span>
-                {videoUrl && <a href={videoUrl} target="_blank" rel="noreferrer" className="text-[10px] text-purple-600 hover:underline">打开原视频</a>}
+                <div className="flex items-center gap-2">
+                  {videoTaskId && !videoGenLoading && !videoUrl && (
+                    <button
+                      type="button"
+                      onClick={onRecoverVideo}
+                      className="text-[10px] text-amber-600 hover:text-amber-800 flex items-center gap-0.5 font-medium"
+                      title="按任务 ID 重新扫描后台已生成的视频"
+                    >
+                      <RefreshCw size={10} /> 找回视频
+                    </button>
+                  )}
+                  {videoUrl && <a href={videoUrl} target="_blank" rel="noreferrer" className="text-[10px] text-purple-600 hover:underline">打开原视频</a>}
+                </div>
               </div>
               <div className="relative">
                 {videoTaskId && (
@@ -9851,7 +10486,28 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                 ) : videoUrl ? (
                   <video src={videoUrl} controls playsInline className="w-full max-h-96 rounded-lg bg-black object-contain" />
                 ) : (
-                  <div className="h-36 rounded-xl border-2 border-dashed border-border flex items-center justify-center text-xs text-text-tertiary">该分镜视频尚未生成</div>
+                  <div className="h-36 rounded-xl border-2 border-dashed border-border flex flex-col items-center justify-center gap-2 text-xs text-text-tertiary">
+                    <span>该分镜视频尚未生成</span>
+                    {hasImages && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const imageToUse = selectedImageIndex !== undefined && allDisplayImages[selectedImageIndex]
+                            ? allDisplayImages[selectedImageIndex]
+                            : allDisplayImages[0];
+                          const promptForVideo = videoPrompt || extractVideoPromptFromImagePrompt({
+                            imagePrompt: panel.image_prompt,
+                            sceneDescription: panel.scene_description,
+                            r18Mode: r18Mode,
+                          });
+                          onDirectGenerateVideo?.(imageToUse, promptForVideo);
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-purple-500 text-white hover:bg-purple-600 transition-colors"
+                      >
+                        <Video size={11} /> 生成视频
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

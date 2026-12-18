@@ -131,7 +131,7 @@ class StoryboardOutlineRequest(BaseModel):
     """Request to generate outline and panels after user selects a theme (step 2 of 2-step storyboard)"""
     theme_id: int = Field(..., description="Selected theme ID (1-5)")
     theme_title: str = Field(..., description="Selected theme title")
-    panel_count: int = Field(default=5, ge=2, le=10, description="分镜数量 2-10")
+    panel_count: int = Field(default=5, ge=2, le=30, description="分镜数量 2-30")
     r18: bool = Field(default=False, description="是否启用 R18 模式")
     model_order: Optional[List[str]] = Field(default=None, description="模型顺序，优先用第一个，失败则尝试后续模型")
     async_mode: bool = Field(default=False, description="设为 true 时立即返回 task_id，后台异步执行，前端轮询结果")

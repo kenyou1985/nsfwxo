@@ -559,9 +559,18 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       }
       // If a FINISHED task was restored from localStorage but has no images, try to
       // extract them from the task result (blob URLs expire after page refresh).
+      // daotai 任务每 30 秒重试一次：后台可能还在写盘，直到拿到视频为止。
       if (t.status === 'FINISHED' && t.images.length === 0 && t.taskId) {
         console.log('[VideoTaskList] Restoring images for completed task:', t.id);
-        extractImagesForTask(t).catch(() => {});
+        if (t.engine === 'daotai') {
+          const timer = setInterval(() => {
+            if (imagesExtractedRef.current[t.id]) { clearInterval(timer); return; }
+            extractImagesForTask(t).catch(() => {});
+          }, 30000);
+          extractImagesForTask(t).catch(() => {});
+        } else {
+          extractImagesForTask(t).catch(() => {});
+        }
       }
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -570,6 +579,34 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   const extractImagesForTask = useCallback(async (task: VideoTask) => {
     if (!task.taskId || imagesExtractedRef.current[task.id]) return;
     imagesExtractedRef.current[task.id] = true;
+    // 导演台任务没有 RunningHub 结果接口：走本地 /api/daotai/query 找回已落盘的视频，
+    // 否则刷新后“后台已成功但前端没收到”的任务永远显示为空。
+    if (task.engine === 'daotai') {
+      try {
+        const resp = await fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/query`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({ taskId: task.taskId }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        const url = data.video_url || data.final_url || data.url
+          || data.output?.video_url || data.output?.final_url
+          || (data.videos && data.videos[0])
+          || (data.segments || []).map((s: { url?: string }) => s.url).filter(Boolean)[0];
+        if (url) {
+          setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, status: 'FINISHED', images: [url] } : t));
+          console.log(`[VideoTaskList] Restored daotai video for task ${task.id}`);
+        } else {
+          // 还没落盘/仍在生成：允许下一次继续尝试，并恢复轮询。
+          imagesExtractedRef.current[task.id] = false;
+          setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, status: 'RUNNING' } : t));
+        }
+      } catch (err) {
+        imagesExtractedRef.current[task.id] = false;
+        console.warn('[VideoTaskList] daotai recover failed for task', task.id, err);
+      }
+      return;
+    }
     try {
       const resp = await getTaskResults(apiKey, task.taskId);
       const results = resp.results;
@@ -612,7 +649,8 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   }, [apiKey]);
 
   // ── 导演台（det16）任务轮询：走本地 /api/daotai/query ──────────────────────
-  const pollDaotaiTask = useCallback(async (task: VideoTask) => {
+  const pollDaotaiTask = useCallback(async (_task: VideoTask) => {
+    let task = _task;
     if (!apiKey || !task.taskId) return;
     if (pollingRef.current[task.id]) return;
 
@@ -632,8 +670,17 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           clearTimeout(timer);
         }
         const data = await resp.json();
+        // 对齐 RunningHub 后台任务 ID：后端返回平台真实 ID 时替换内部 job.id。
+        const platId = data.taskId || data.task_id;
+        if (platId && platId !== task.taskId) {
+          setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, taskId: platId } : t)));
+          task = { ...task, taskId: platId };
+        }
         if (data.status === 'SUCCESS') {
-          const videoUrl = data.video_url || data.url || '';
+          const videoUrl = data.video_url || data.final_url || data.url
+            || data.output?.video_url || data.output?.final_url
+            || (data.videos && data.videos[0])
+            || (data.segments || []).map((s: { url?: string }) => s.url).filter(Boolean)[0] || '';
           const updatedTask: VideoTask = {
             ...task,
             status: 'FINISHED',

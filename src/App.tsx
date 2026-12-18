@@ -12,6 +12,7 @@ import { useToast } from './hooks/useToast';
 import { useTaskManager, loadPersistedTasks, clearPersistedTasks, type PersistedTaskEntry } from './hooks/useTaskManager';
 import { saveTaskToHistory, type HistoryRecord } from './services/historyService';
 import { migrateLegacyStorageData } from './services/storage';
+import { migrateLegacyImageCache } from './services/imageCacheService';
 import { DEFAULT_GIRLFRIEND_PRESETS } from './data/girlfriendPresets';
 import { buildTxt2ImgNodeList } from './utils/txt2imgNodeBuilder';
 import { WORKFLOW } from './services/runninghub';
@@ -72,9 +73,11 @@ function App() {
     return () => window.removeEventListener('rh:sendModelToTxt2Img', handler);
   }, []);
 
-  // One-time migration: strip legacy data URLs from favorites and storyboard history
+  // One-time migration: strip legacy data URLs from favorites and storyboard history,
+  // and move legacy localStorage img_cache_* base64 entries into IndexedDB.
   useEffect(() => {
     const result = migrateLegacyStorageData();
+    void migrateLegacyImageCache();
     if (result.favoritesCleaned > 0 || result.storyboardsCleaned > 0) {
       console.log('[App] Legacy storage migration complete:', result);
     }

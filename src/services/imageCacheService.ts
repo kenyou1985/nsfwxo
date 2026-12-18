@@ -9,7 +9,10 @@ const FALLBACK_MAX_CACHE_MB = 100;
 const FALLBACK_STORYBOARD_MAX_MB = 500;
 
 interface CacheEntry {
-  dataUrl: string;
+  /** 遗留格式：base64 直接存 localStorage（会挤爆 5MB 配额，逐步迁移到 IndexedDB） */
+  dataUrl?: string;
+  /** 新格式：IndexedDB 统一缓存的引用，localStorage 只存轻量索引 */
+  ref?: string;
   cachedAt: number;
   sizeBytes: number;
 }
@@ -91,6 +94,26 @@ function getCacheKeyLegacy(zipUrl: string, index: number): string {
   return `${IMAGE_CACHE_PREFIX}${hashZipUrlLegacy(zipUrl)}_${index}`;
 }
 
+/** 生成缓存条目：data: URL 写入 IndexedDB 只留引用，其余小 URL 直接存 localStorage。 */
+async function makeCacheEntry(image: string): Promise<CacheEntry> {
+  const sizeBytes = image.length * 2;
+  if (image.startsWith('data:')) {
+    try {
+      const ref = await storeImage(image);
+      return { ref, cachedAt: Date.now(), sizeBytes };
+    } catch {
+      // IndexedDB 不可用时退回原行为
+    }
+  }
+  return { dataUrl: image, cachedAt: Date.now(), sizeBytes };
+}
+
+function resolveCacheEntry(entry: CacheEntry): string {
+  if (entry.dataUrl) return entry.dataUrl;
+  if (entry.ref) return resolveImageRef(entry.ref);
+  return '';
+}
+
 function getAllCacheEntries(): Map<string, CacheEntry> {
   const map = new Map<string, CacheEntry>();
   for (let i = 0; i < localStorage.length; i++) {
@@ -98,7 +121,7 @@ function getAllCacheEntries(): Map<string, CacheEntry> {
     if (key?.startsWith(IMAGE_CACHE_PREFIX)) {
       try {
         const entry = JSON.parse(localStorage.getItem(key) || '{}') as CacheEntry;
-        if (entry.dataUrl) {
+        if (entry.dataUrl || entry.ref) {
           map.set(key, entry);
         }
       } catch {
@@ -127,6 +150,7 @@ function evictLRU(targetBytes: number): void {
 
 export async function getCachedImages(zipUrl: string, count: number): Promise<string[]> {
   await ensureLimits();
+  await _ensureSync();
   const results: string[] = [];
   for (let i = 0; i < count; i++) {
     // Try the current hash first, then fall back to the legacy djb2
@@ -141,7 +165,7 @@ export async function getCachedImages(zipUrl: string, count: number): Promise<st
       if (!raw) raw = localStorage.getItem(legacyKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        results.push(entry.dataUrl);
+        results.push(resolveCacheEntry(entry));
       } else {
         results.push('');
       }
@@ -158,6 +182,7 @@ export async function getCachedImages(zipUrl: string, count: number): Promise<st
  * composite key like `${historyId}_${panelIdx}` and reads img_cache_${hash}_N entries.
  */
 async function getCachedPanelImages(key: string, count: number): Promise<string[]> {
+  await _ensureSync();
   // Use FNV-1a 64-bit to match getCacheKey; the legacy djb2 path is
   // read as a fallback so entries written by older versions still
   // resolve. Same hash-and-Math.abs footgun as elsewhere in this file
@@ -176,7 +201,7 @@ async function getCachedPanelImages(key: string, count: number): Promise<string[
       if (!raw) raw = localStorage.getItem(legacyKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        results.push(entry.dataUrl);
+        results.push(resolveCacheEntry(entry));
       } else {
         results.push('');
       }
@@ -201,11 +226,7 @@ export async function cacheImages(zipUrl: string, images: string[]): Promise<voi
 
   for (let i = 0; i < images.length; i++) {
     const key = getCacheKey(zipUrl, i);
-    const entry: CacheEntry = {
-      dataUrl: images[i],
-      cachedAt: Date.now(),
-      sizeBytes: images[i].length * 2,
-    };
+    const entry = await makeCacheEntry(images[i]);
     try {
       localStorage.setItem(key, JSON.stringify(entry));
     } catch {
@@ -221,12 +242,14 @@ export async function cacheImages(zipUrl: string, images: string[]): Promise<voi
 
 export async function getOrFetchImage(zipUrl: string, index: number, fetchUrl: string): Promise<string> {
   await ensureLimits();
+  await _ensureSync();
   const cacheKey = getCacheKey(zipUrl, index);
   try {
     const raw = localStorage.getItem(cacheKey);
     if (raw) {
       const entry = JSON.parse(raw) as CacheEntry;
-      if (entry.dataUrl) return entry.dataUrl;
+      const resolved = resolveCacheEntry(entry);
+      if (resolved) return resolved;
     }
   } catch {}
 
@@ -239,6 +262,7 @@ export async function getOrFetchImage(zipUrl: string, index: number, fetchUrl: s
 
 export async function refreshCacheFromZip(zipUrl: string, blobUrls: string[]): Promise<string[]> {
   await ensureLimits();
+  await _ensureSync();
   const dataUrls: string[] = [];
 
   for (let i = 0; i < blobUrls.length; i++) {
@@ -247,8 +271,9 @@ export async function refreshCacheFromZip(zipUrl: string, blobUrls: string[]): P
       const raw = localStorage.getItem(cacheKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        if (entry.dataUrl) {
-          dataUrls.push(entry.dataUrl);
+        const cached = resolveCacheEntry(entry);
+        if (cached) {
+          dataUrls.push(cached);
           continue;
         }
       }
@@ -257,11 +282,7 @@ export async function refreshCacheFromZip(zipUrl: string, blobUrls: string[]): P
     const dataUrl = await fetchImageAsDataUrl(blobUrls[i]);
     if (dataUrl) {
       dataUrls.push(dataUrl);
-      const entry: CacheEntry = {
-        dataUrl,
-        cachedAt: Date.now(),
-        sizeBytes: dataUrl.length * 2,
-      };
+      const entry = await makeCacheEntry(dataUrl);
       try {
         if (getTotalCacheSize() + entry.sizeBytes > _maxCacheBytes) {
           evictLRU(_maxCacheBytes - entry.sizeBytes);
@@ -299,6 +320,9 @@ export async function loadCachedOrExtractedImages(zipUrl: string, extract: () =>
  * @param panelIdx    - panel index
  * @returns           - array of data URL images (empty if nothing found)
  */
+/** 同一个 zip 的下载/解包只跑一次，多主题来回切换时共享结果。 */
+const _zipExtractInflight = new Map<string, Promise<string[]>>();
+
 export async function loadCachedOrExtractPanelImages(
   zipUrl: string | undefined,
   count: number,
@@ -307,6 +331,9 @@ export async function loadCachedOrExtractPanelImages(
   panelZipUrlOverride?: string
 ): Promise<string[]> {
   await ensureLimits();
+  // 统一缓存的索引是异步从 IndexedDB 载入内存的：页面刚打开或刚切主题时
+  // 同步读取可能还没就绪，会误判成「没有图片」→ 只能回退到重新下载 zip。
+  await _ensureSync();
   // Each panel in a batch may be generated by a separate RunningHub
   // task with its own zipUrl. Older versions of this function took a
   // single zipUrl and used it for every panel, which silently mapped
@@ -345,7 +372,16 @@ export async function loadCachedOrExtractPanelImages(
   if (!effectiveZipUrl) return [];
 
   try {
-    const allImages = await extractImagesFromZipAsDataUrls(effectiveZipUrl);
+    // 多主题来回切换时会反复请求同一个 zip：同一 zip 的下载只跑一次，
+    // 其余调用共享结果，避免每格都重新下载整包导致图片长时间空白。
+    let pending = _zipExtractInflight.get(effectiveZipUrl);
+    if (!pending) {
+      pending = extractImagesFromZipAsDataUrls(effectiveZipUrl).finally(() => {
+        setTimeout(() => _zipExtractInflight.delete(effectiveZipUrl), 30000);
+      });
+      _zipExtractInflight.set(effectiveZipUrl, pending);
+    }
+    const allImages = await pending;
     // Cache the result for future visits
     if (allImages.length > 0) {
       // Write back to both: unified cache (via storeImage) and generic cache (via cacheImages)
@@ -554,7 +590,7 @@ export async function _ensureSync(): Promise<void> {
 
 export function resolveImageRef(ref: string): string {
   if (!ref) return '';
-  if (ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('http')) return ref;
+  if (ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('http') || ref.startsWith('/')) return ref;
   if (ref.startsWith('FALLBACK:')) return ref.replace('FALLBACK:', '');
   const entry = _memStore[ref];
   // 静默处理缓存未命中的情况（当缓存为空或数据已过期时会出现）
@@ -677,8 +713,8 @@ export function getAllCachedPanelImages(
   return result;
 }
 
-export function deleteCachedStoryboardPanelImages(historyId: string): void {
-  for (let i = 0; i < 100; i++) {
+export function deleteCachedStoryboardPanelImages(historyId: string, fromIdx = 0, toIdx = 124): void {
+  for (let i = fromIdx; i < toIdx; i++) {
     const entry = getPanelCacheEntry(historyId, i);
     if (entry) {
       entry.refs.forEach((r) => releaseImage(r));
@@ -690,7 +726,11 @@ export function deleteCachedStoryboardPanelImages(historyId: string): void {
 
 async function ensureDataUrlInternal(url: string): Promise<string> {
   if (url.startsWith('data:')) return url;
-  if (url.startsWith('blob:') || url.startsWith('http://') || url.startsWith('https://')) {
+  // Server-relative paths (/api/daotai/image/media/...) are valid fetch targets
+  // in the browser (Vite proxies /api to the backend) and must be cacheable,
+  // otherwise MOSS/Daotai images never make it into the storyboard cache and
+  // history rows show no thumbnail.
+  if (url.startsWith('blob:') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/')) {
     const dataUrl = await fetchImageAsDataUrl(url);
     return dataUrl || '';
   }
@@ -715,5 +755,43 @@ export function clearUnifiedImageCache(): void {
   });
 }
 
+// ─── Legacy localStorage cache migration ──────────────────────────────────────
+// 旧版把整张 base64 data URL 写进 localStorage 的 img_cache_* 键，几张图就能占满
+// 5MB 配额，导致 nsfwxo_history / ai_prompt_grid_history 在写入时被挤掉。
+// 启动时把 dataUrl 搬进 IndexedDB（统一缓存），localStorage 只留 { ref } 小索引。
+let _legacyCacheMigration: Promise<void> | null = null;
+
+export function migrateLegacyImageCache(): Promise<void> {
+  if (_legacyCacheMigration) return _legacyCacheMigration;
+  _legacyCacheMigration = (async () => {
+    await _ensureSync();
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(IMAGE_CACHE_PREFIX)) keys.push(key);
+    }
+    let migrated = 0;
+    for (const key of keys) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        const entry = JSON.parse(raw) as CacheEntry;
+        if (!entry.dataUrl || !entry.dataUrl.startsWith('data:')) continue;
+        const sizeBytes = entry.sizeBytes || entry.dataUrl.length * 2;
+        const ref = await storeImage(entry.dataUrl);
+        localStorage.setItem(key, JSON.stringify({ ref, cachedAt: entry.cachedAt || Date.now(), sizeBytes }));
+        migrated++;
+      } catch {
+        // 单条迁移失败保留原样，下次启动再试
+      }
+    }
+    if (migrated > 0) {
+      console.log(`[imageCache] Migrated ${migrated} legacy img_cache_* entries to IndexedDB`);
+    }
+  })().catch((e) => console.error('[imageCache] Legacy cache migration failed:', e));
+  return _legacyCacheMigration;
+}
+
 // ─── Bootstrap: load IndexedDB into memory on first import ─────────────────────
 _syncMemStore().catch(console.error);
+void migrateLegacyImageCache();

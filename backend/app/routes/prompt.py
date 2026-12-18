@@ -3359,20 +3359,47 @@ def _enforce_panel_rules(
                     if not any(k in cur.lower() for k in ("squirting", "female ejaculation", "creampie residue")):
                         p["image_prompt"] = cur.rstrip(",. ") + cum_tags
                 else:
-                    cum_tags = (
-                        ", visible cum dripping from her vagina, "
-                        "cum on her inner thighs, "
-                        "cum puddle on the sheets, "
-                        "thick ropes of cum visible on skin, "
-                        "creampie residue, "
-                        "semen visible, "
-                        "cumshot aftermath"
-                    )
                     cur_lower = cur.lower()
-                    if not any(k in cur_lower for k in (
-                        "visible cum", "cum drip", "cum puddle", "creampie residue",
-                        "cum on her", "cumshot",
-                    )):
+                    # Match the cum tags to the ending the panel actually shows,
+                    # so a 口爆 / 臀部射精 ending isn't contradicted by a
+                    # creampie-only tag set.
+                    oral_ending = any(k in cur_lower for k in (
+                        "oral", "blowjob", "fellatio", "mouth", "tongue", "口爆",
+                    ))
+                    butt_ending = any(k in cur_lower for k in (
+                        "buttock", "ass cheek", "tailbone", "臀部",
+                    )) and not oral_ending
+                    if oral_ending:
+                        cum_tags = (
+                            ", visible cum on her tongue and lips, "
+                            "thick semen across her open mouth, "
+                            "cum dripping down her chin, "
+                            "semen visible, facial cumshot"
+                        )
+                        guard_keys = ("visible cum", "cum on her tongue", "semen across her mouth", "facial cumshot")
+                    elif butt_ending:
+                        cum_tags = (
+                            ", thick ropes of cum across her buttocks, "
+                            "visible semen on her ass cheeks and tailbone, "
+                            "cum dripping down her buttock curve, "
+                            "semen visible"
+                        )
+                        guard_keys = ("visible cum", "cum across her buttocks", "semen on her ass", "cum drip")
+                    else:
+                        cum_tags = (
+                            ", visible cum dripping from her vagina, "
+                            "cum on her inner thighs, "
+                            "cum puddle on the sheets, "
+                            "thick ropes of cum visible on skin, "
+                            "creampie residue, "
+                            "semen visible, "
+                            "cumshot aftermath"
+                        )
+                        guard_keys = (
+                            "visible cum", "cum drip", "cum puddle", "creampie residue",
+                            "cum on her", "cumshot",
+                        )
+                    if not any(k in cur_lower for k in guard_keys):
                         p["image_prompt"] = cur.rstrip(",. ") + cum_tags
 
     if len(panels) > 1:
@@ -5295,7 +5322,39 @@ RULES:
 8. Output VALID JSON ONLY. No prose around the JSON. No markdown fences.
 9. FIXED LOCATION — ALL panels MUST take place in the EXACT SAME PRIMARY ★ SCENARIO location. Do NOT switch locations between panels (no jumping to rest room / lounge / bar / bathroom). If a new location is needed, RESTRUCTURE the scene to fit the original ★ SCENARIO instead.
 10. CLOSE-UP / MACRO FRAMING for sex panels — For panels showing explicit sexual acts (panel_index >= 3), you MUST use close-up or macro framing. Use "close-up on penetration", "macro shot", "intimate close-up", "tight framing on bodies", "medium close-up from waist up", "POV shot of penetration". Wide / distant / establishing shots are BANNED for sex panels.
+11. PANEL-SPECIFIC POSE/STAGE LOCK — HIGHEST PRIORITY: {panel_pose_rule}
 """
+
+def _fixed_beat_override(panel_index: int, panel_count: int) -> str:
+    """Hard structural beat for tiles 4 / 6 / last in a 9+ panel R18 grid.
+
+    Overrides the generic pose-diversity and framing bans for that tile only.
+    """
+    if panel_count < 9 or panel_count == 12:
+        return ""
+    if panel_index == 4:
+        return (
+            "FIXED TILE 4 (overrides the pose/framing rules above): the woman with her back fully to the camera, "
+            "buttocks and vulva clearly presented toward the lens, legs slightly parted, tight low-angle close-up "
+            "tilted upward from below the hips. NO penetration, no man's genitals in frame. Keep the same person, "
+            "location, lighting and wardrobe/nudity continuity as the adjacent panels."
+        )
+    if panel_index == 6:
+        return (
+            "FIXED TILE 6 (overrides the pose rules above): oral beat only, no insertion. Heterosexual: fellatio "
+            "(her mouth on his penis) or mutual 69. Two women: mutual cunnilingus. Solo: clitoral masturbation with "
+            "her fingers. Close-up, same scene and same people as the adjacent panels."
+        )
+    if panel_index == panel_count:
+        return (
+            "FIXED LAST TILE (overrides the pose rules above): one unambiguous climax state, close-up with semen visible, "
+            "exactly one of: (1) internal ejaculation, penis still inside, semen flowing out at the joined point (creampie); "
+            "(2) oral climax, ejaculation into her mouth across her tongue and lips (口爆). Solo/lesbian: female squirting climax. "
+            "Keep the same couple, pose and joined point with her face or upper body in frame. Never a clothed afterglow or portrait, "
+            "and never stack extra actions (withdrawing, pulling out, turning away) into this panel."
+        )
+    return ""
+
 
 def _build_panel_user_prompt(
     req_panel_index: int,
@@ -5306,6 +5365,7 @@ def _build_panel_user_prompt(
     theme_keywords_line: str,
     theme_keywords_en_line: str,
     r18: bool,
+    panel_pose_rule: str = "",
 ) -> str:
     """Compose the user prompt for a single panel call."""
     role_map = (
@@ -5322,8 +5382,10 @@ def _build_panel_user_prompt(
             panels_text += f"\n  {marker} Panel {i + 1}: {sc}"
     if not panels_text:
         panels_text = "\n  (no arc scenes provided)"
+    fixed_override = _fixed_beat_override(req_panel_index, req_panel_count) if r18 else ""
     r18_extra = (
         "If this is panel 1, focus on FOREPLAY/INTRO only — NO explicit sex. Pacing: only escalate to explicit sex from panel 3+. Pick a UNIQUE sexual position distinct from any other panel."
+        + (f"\n{fixed_override}" if fixed_override else "")
         if r18
         else "Keep pacing consistent with the arc above. No explicit content."
     )
@@ -5334,6 +5396,7 @@ def _build_panel_user_prompt(
         f"All panels:{panels_text}\n"
         f"【STRICT THEME CONSTRAINT】You MUST use ONLY ★ SCENARIOS and ★ COSTUMES from the THEME CONTRACT above.\n"
         f"{theme_keywords_line}{theme_keywords_en_line}\n"
+        f"{panel_pose_rule}\n"
         f"Output raw JSON only. No markdown."
     )
 
@@ -5350,6 +5413,7 @@ async def _generate_single_panel(
     r18: bool,
     model_order: Optional[list],
     semaphore: asyncio.Semaphore,
+    panel_plan: Optional[dict] = None,
 ) -> dict:
     """Generate ONE panel as a coroutine. Safe to run in parallel via gather."""
     role_map = (
@@ -5359,8 +5423,11 @@ async def _generate_single_panel(
     )
     role = role_map[panel_index - 1] if panel_index - 1 < len(role_map) else f"分镜 {panel_index}"
     arc_text = (arc or {}).get("arc", "") if isinstance(arc, dict) else ""
+    fixed_override = _fixed_beat_override(panel_index, panel_count) if r18 else ""
+    panel_pose_rule = _twelve_grid_panel_rule(panel_plan) if panel_plan else ""
     r18_extra = (
         "If this is panel 1, focus on FOREPLAY/INTRO only — NO explicit sex. Pacing: only escalate to explicit sex from panel 3+. Pick a UNIQUE sexual position distinct from any other panel."
+        + (f"\n{fixed_override}" if fixed_override else "")
         if r18
         else "Keep pacing consistent with the arc above. No explicit content."
     )
@@ -5372,10 +5439,12 @@ async def _generate_single_panel(
         arc=arc_text,
         theme_coherence=coherence_context,
         r18_extra=r18_extra,
+        panel_pose_rule=panel_pose_rule,
     )
     user_prompt = _build_panel_user_prompt(
         panel_index, panel_count, arc, theme_title, coherence_context,
         theme_keywords_line, theme_keywords_en_line, r18,
+        panel_pose_rule=panel_pose_rule,
     )
     last_err: Optional[Exception] = None
     # Per-panel micro-retry: up to 2 attempts. We retry only the failing
@@ -5431,6 +5500,7 @@ async def _generate_outline_parallel(
     panel_semaphore: asyncio.Semaphore,
     task_id: str,
     store,
+    panel_pose_plan: Optional[list] = None,
 ) -> tuple[dict, list]:
     """
     Run the two-phase parallel outline generation.
@@ -5478,6 +5548,8 @@ async def _generate_outline_parallel(
         "arc": str(raw_outline.get("arc", arc_label)),
         "scenes": list(raw_outline.get("scenes", [])) if isinstance(raw_outline.get("scenes"), list) else list(arc_panels),
     }
+    if panel_pose_plan and arc_panels:
+        outline["scenes"] = [str(p) for p in arc_panels[:panel_count]]
     # ── Phase 2: N parallel panel calls (per-panel prompt is tiny) ───────────
     tasks = [
         _generate_single_panel(
@@ -5492,6 +5564,7 @@ async def _generate_outline_parallel(
             r18,
             model_order,
             panel_semaphore,
+            panel_plan=panel_pose_plan[i] if panel_pose_plan and i < len(panel_pose_plan) else None,
         )
         for i in range(panel_count)
     ]
@@ -5519,7 +5592,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
     store = get_task_store()
     try:
         store.mark_running(task_id)
-        panel_count = max(2, min(10, req.panel_count))
+        panel_count = max(2, min(30, req.panel_count))
         model_order = req.model_order or None
 
         # ── Look up theme for storyline coherence ────────────────────────────────
@@ -5643,12 +5716,12 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                 "Panel 1: 开场遇见 - 【女人单独出场】场景介绍、女人服装（主题服装）、暗示性第一眼（NO man yet，NO sex yet）",
                 "Panel 2: 升温调情 - 男人加入，暧昧对话、轻微身体接触",
                 "Panel 3: 脱衣亲密 - 衣物脱去、亲吻爱抚、口交前戏描写",
-                "Panel 4: 前戏深入 - 口交深入描写、乳房爱抚",
+                "Panel 4: 展示固定镜 - 【低位仰拍近景】女性背对镜头，臀部与阴部清晰朝向镜头，镜头从下方向上仰拍；保持同一人物、场景、光线与服装/裸露连续性，不插入、不出现男性生殖器",
                 "Panel 5: 性爱开始 - 直接插入性爱，体位由你从95姿势库中选择（禁止重复）",
-                "Panel 6: 性爱进行 - 直接性爱描写，体位由你从95姿势库中选择（禁止重复Panel 5的体位）",
+                "Panel 6: 固定镜 - 男女场景：口交（女方含住阴茎或69互口，任选其一，不插入）；双女场景：互相舔舐阴部（不插入）；单人场景：女性用手指自慰阴蒂。近景特写，同一场景与人物",
                 "Panel 7: 高潮逼近 - 直接性爱描写，体位由你从95姿势库中选择（禁止重复Panel 5-6的体位），呻吟达到顶峰",
                 "Panel 8: 高潮特写 - 直接性爱描写，体位由你从95姿势库中选择（禁止重复Panel 5-7的体位），射前最后阶段",
-                "Panel 9: 高潮射精 - 直接性爱描写，体位由你从95姿势库中选择（禁止重复Panel 5-8的体位），高潮特写、颜射/内射【画面必须可见精液】",
+                "Panel 9: 高潮收尾 - 必须落在以下三种之一（近景/特写，精液可见）：①体内射精内射（creampie，精液从阴道口流出）；②口爆（射入口中/舌面/嘴边）；③臀部射精特写（精液射在臀部曲线与尾骨上）。单人/双女场景改为女性高潮潮吹特写。不得以穿衣合影或余韵镜头收尾",
             ],
             10: [
                 "Panel 1: 开场遇见 - 【女人单独出场】场景介绍、女人服装（主题服装）、暗示性第一眼（NO man yet，NO sex yet）",
@@ -5675,9 +5748,17 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
             10: ["开场", "发展", "亲密", "高潮", "高潮2", "高潮3", "高潮4", "高潮5", "高潮6", "结尾"],
         }
 
+        twelve_grid_plan = (
+            _build_twelve_grid_panel_plan(selected_theme)
+            if req.r18 and panel_count == 12 else None
+        )
         if req.r18:
-            arc_panels = (_build_long_arc(panel_count, True) if panel_count > 10
-                          else _R18_ARC_PANELS.get(panel_count, _R18_ARC_PANELS[5]))
+            if panel_count == 12 and twelve_grid_plan:
+                arc_panels = _build_twelve_grid_arc(twelve_grid_plan)
+            else:
+                arc_panels = (_build_long_arc(panel_count, True) if panel_count > 10
+                              else _R18_ARC_PANELS.get(panel_count, _R18_ARC_PANELS[5]))
+            arc_panels = _apply_fixed_grid_beats(arc_panels, True, panel_count)
             system_template = _R18_OUTLINE_SYSTEM
             arc_label = "开场遇见 → 升温调情 → 脱衣前戏 → 性爱进行 → 高潮射精"
             # Randomly select 2-3 diverse poses with detailed prompts
@@ -5882,6 +5963,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                 panel_semaphore=asyncio.Semaphore(4),
                 task_id=task_id,
                 store=store,
+                panel_pose_plan=twelve_grid_plan,
             )
             # ── Post-process identical to legacy path (anchor lock,
             # theme coherence enforcement, panel rules, sanity).
@@ -5956,6 +6038,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
             if panels:
                 try:
                     from app.services.outfit_consistency import enforce_outfit_consistency
+                    from app.services.theme_costume_canon import theme_outfit_anchors
                     _costs = []
                     if isinstance(canon_theme_pp, dict):
                         _costs = list(canon_theme_pp.get("costumes", []) or [])
@@ -5963,6 +6046,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                         panels,
                         fields=("scene_description", "image_prompt"),
                         allowed_garments=_costs or None,
+                        canonical_anchors=theme_outfit_anchors(_costs) if _costs else None,
                     )
                     for _c in _outfit_conflicts:
                         logging.warning("[outline:parallel] %s", _c)
@@ -5975,6 +6059,11 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                         "[outline:parallel] outfit color drift detected (%d issues): %s",
                         len(drifts_pp), "; ".join(drifts_pp[:3]),
                     )
+            # Force the returned panel list to exactly panel_count before
+            # building the response (LLMs occasionally return 12 for a 9-grid).
+            panels = _normalize_storyboard_panel_count(panels, panel_count)
+            if panels and req.r18 and panel_count == 12 and twelve_grid_plan:
+                panels = _enforce_twelve_grid_pose_lock(panels, twelve_grid_plan)
             # Convert parallel panel dicts to the same shape the legacy
             # mark_done payload expects. The schema-aware layer (StoryboardPanel
             # Pydantic model) handles int conversion at the route layer.
@@ -6220,6 +6309,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                 if panels:
                     try:
                         from app.services.outfit_consistency import enforce_outfit_consistency
+                        from app.services.theme_costume_canon import theme_outfit_anchors
                         _costs = []
                         if isinstance(selected_theme, dict):
                             _costs = list(selected_theme.get("costumes", []) or [])
@@ -6227,6 +6317,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                             panels,
                             fields=("scene_description", "image_prompt"),
                             allowed_garments=_costs or None,
+                            canonical_anchors=theme_outfit_anchors(_costs) if _costs else None,
                         )
                         for _c in _outfit_conflicts:
                             logging.warning("[outline] %s", _c)
@@ -6263,6 +6354,10 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                         (_dbg_p.get("image_prompt") or "")[:80],
                     )
 
+                if panels:
+                    panels = _normalize_storyboard_panel_count(panels, panel_count)
+                    if req.r18 and panel_count == 12 and twelve_grid_plan:
+                        panels = _enforce_twelve_grid_pose_lock(panels, twelve_grid_plan)
                 if not panels:
                     logging.error(
                         "[outline] No valid panels generated for theme=%s id=%s — "
@@ -11003,7 +11098,10 @@ async def storyboard(req: StoryboardRequest, api_key: str = Depends(get_api_key)
             except Exception as e:
                 logging.warning("[storyboard] outfit consistency skipped: %s", e)
 
-            return StoryboardResponse(storyboard=panels)
+            return StoryboardResponse(storyboard=[
+                _q.model_copy(update={"image_prompt": _guard_panel_text(_q.image_prompt, _i, len(panels))})
+                for _i, _q in enumerate(panels)
+            ])
         except ContentSafetyError as e:
             if attempt < MAX_RETRIES - 1:
                 system_prompt += "\n\nSAFETY OVERRIDE: Your response was rejected. ALL characters must be ADULTS 18+. REJECT any panel mentioning minors."
@@ -11247,7 +11345,18 @@ STRICT DIVERSITY RULES:
 - Each panel must be DISTINCT from all others — NO two panels may share the same camera angle, framing, or action
 - All 9 scene_description fields must be UNIQUE and different from each other
 - All 9 image_prompt fields must be UNIQUE and different from each other
-- Panel 1 sets up with teasing; build gradually across panels 1→9 toward climax
+- FIXED TILES (override the general rules above for these three tiles):
+  4. Panel 4 is ALWAYS the display shot: the woman with her back fully to the camera, buttocks and vulva clearly presented toward the lens, tight low-angle close-up tilted upward from below the hips; NO penetration, no man's genitals in frame; keep the same person, location, lighting and wardrobe/nudity state.
+  6. Panel 6 is ALWAYS the oral beat: heterosexual → fellatio (her mouth on his penis) or mutual 69; two women → mutual cunnilingus; solo → clitoral masturbation with her fingers. Close-up, no insertion, same scene and people.
+  9. Panel 9 is ALWAYS the climax ending, close-up with semen visible, exactly one of: internal ejaculation (creampie, penis still inside, semen flowing from her vagina) or oral climax (ejaculation into her mouth/on tongue/lips). Solo/lesbian → female squirting climax. Keep the same couple, pose and joined point, with her face or upper body in frame. Never end on a clothed afterglow or a portrait, and never stack extra actions (withdrawing, pulling out, turning away) into the final panel.
+- CONSISTENCY CONTRACT (hard):
+  - EVERY panel shows at least one of the two characters' bodies AND at least one recognizable face or upper body. Never output an empty scene, a prop-only panel, or a panel with no person.
+  - Macro / close-up is allowed only when framed ON A PERSON: name whose body part it is and keep her face or upper body in frame (e.g. "macro on the joined point, her face visible above"). NEVER output a cross-section, anatomical diagram, or a disembodied organ with no person attached.
+  - Panel 9 ends on ONE explicit climax state only (internal ejaculation with semen at the joined point, or oral ejaculation into her mouth). Do NOT stack extra actions such as withdrawing, pulling out, or a long chain of events; keep it short and unambiguous.
+- CONSISTENCY CONTRACT (hard):
+  - EVERY panel shows at least one of the two characters' bodies AND at least one recognizable face or upper body. Never output an empty scene, a prop-only panel, or a panel with no person.
+  - Macro / close-up is allowed only when framed ON A PERSON: name whose body part it is and keep her face or upper body in frame (e.g. "macro on the joined point, her face visible above"). NEVER output a cross-section, anatomical diagram, or a disembodied organ with no person attached.
+  - Panel 9 ends on ONE explicit climax state only (internal ejaculation with semen at the joined point, or oral ejaculation into her mouth). Do NOT stack extra actions such as withdrawing, pulling out, or a long chain of events; keep it short and unambiguous.
 - CONSENTING ADULTS (18+) ONLY — absolutely NO minors, teenagers, or school uniforms
 - Style: concrete photorealistic or painterly descriptors (lens, fabric, lighting, skin texture) — avoid generic quality tags
 - Output STRICTLY as a raw JSON array — NO markdown code fences, NO markdown formatting, NO prose before or after the JSON array"""
@@ -11430,6 +11539,10 @@ ALL 9 panels must share the IDENTICAL [ANCHOR: ...] prefix verbatim.
                     ))
             panels.sort(key=lambda p: p.panel_number)
 
+            # 每格必有人 / 特写对着人 / 最后一格单一收尾状态
+            for _i, _p in enumerate(panels):
+                _p.image_prompt = _guard_panel_text(_p.image_prompt, _i, len(panels))
+
             return GridStoryboardResponse(grid=panels)
         except ContentSafetyError as e:
             if attempt < MAX_RETRIES - 1 and not safety_override_added:
@@ -11566,6 +11679,7 @@ async def _storyboard_grid_stream_ndjson(
 
             # Emit each panel as it becomes available, in panel_number order
             for idx, p in enumerate(panels):
+                p.image_prompt = _guard_panel_text(p.image_prompt, idx, len(panels))
                 yield _ndjson_event({
                     "event": "panel",
                     "index": idx,
@@ -11874,6 +11988,340 @@ _NORMAL_ARC_PANELS = {
 _LONG_ARC_POSITIONS = ["后入式", "女上位", "传教士体位", "侧入", "站立后入", "跪姿后入", "抱姿", "69互舔"]
 
 
+# ── 12-grid structural plan ──────────────────────────────────────────────────
+# A 12-grid is not a stretched 9-grid: panels 1-6 establish the story and the
+# two fixed beats (5 masturbation, 6 oral), while panels 7-12 lock six DISTINCT
+# insertion categories.  Positions constrain body mechanics only; location,
+# props, lighting and wardrobe still come entirely from the selected theme.
+# The pool is generic structure, never keyed to a theme name.
+_TWELVE_GRID_POSE_CATEGORIES = [
+    {
+        "key": "doggy",
+        "zh": "后入式",
+        "en": "doggy-style rear entry — the woman braced on her hands and knees or bent forward over a stable surface from the current theme scene, the man behind her gripping her hips",
+        "arc_zh": "成年女性双手双膝支撑或扶着当前主题场景里的稳定表面，成年男性在她身后扶住腰臀，以后入式抽插；画面贴合当前主题场景、道具与光线",
+    },
+    {
+        "key": "spooning",
+        "zh": "侧卧侧入",
+        "en": "spooning side-lying entry — both lying on their sides, the man behind her, her upper leg lifted, his arm around her waist",
+        "arc_zh": "两人侧卧在同一主题场景的床/沙发/地面，成年男性从身后贴近，抬起成年女性上侧腿，以侧卧侧入抽插",
+    },
+    {
+        "key": "missionary",
+        "zh": "传教士体位",
+        "en": "missionary position — the woman lying on her back, the man above her between her legs, her knees raised",
+        "arc_zh": "成年女性仰卧于当前主题场景的床/沙发/地面，成年男性在她双腿之间俯身压上，以传教士体位抽插",
+    },
+    {
+        "key": "standing",
+        "zh": "站立后入",
+        "en": "standing rear entry — both standing, the woman bent forward bracing her hands on the current theme scene's wall or furniture, the man behind her",
+        "arc_zh": "两人站立，在当前主题场景的墙边/台面/家具旁，成年女性俯身撑住表面，成年男性从身后以站立后入式抽插",
+    },
+    {
+        "key": "seated",
+        "zh": "坐姿抱姿",
+        "en": "seated embrace / lotus position — the man seated, the woman on his lap facing him with her legs around his waist, bodies embracing",
+        "arc_zh": "成年男性坐在当前主题场景的座椅/床沿/地面，成年女性跨坐在他腿上双腿环住他的腰，以坐姿抱姿相互拥抱并抽插",
+    },
+    {
+        "key": "cowgirl",
+        "zh": "女上位",
+        "en": "cowgirl — the woman on top straddling the man, seated upright and riding him, the man beneath her",
+        "arc_zh": "成年男性仰卧于当前主题场景，成年女性跨坐在他身上，以女上位上下起伏主动抽插",
+    },
+]
+
+_TWELVE_GRID_STAGE_RULES = {
+    1: "PANEL 1 — INTRO: the adult woman alone in the theme's primary ★ SCENARIO, wearing a ★ COSTUME with concrete colors; no man, no nudity, no sexual contact; cinematic establishing shot matching the theme.",
+    2: "PANEL 2 — APPROACH: the adult man joins the SAME theme scenario; eye contact, moving closer, a first light touch; both still wearing the theme costume fully; no nudity, no sex.",
+    3: "PANEL 3 — FOREPLAY START: kissing and caressing; the theme costume begins to open or slip partially (keep colors and garment identity continuous); no insertion yet; adapt the interaction to the theme's roles/props.",
+    4: "PANEL 4 — FOREPLAY CONTINUE: deeper caressing and further undressing, still in the same theme scene and before insertion; keep wardrobe progression continuous with panel 3.",
+    5: "PANEL 5 — SELF-MASTURBATION FIXED BEAT: the adult woman alone in the theme scenario, touching herself with her fingers; NO man, NO penetration, NO squirting in the first frame; wardrobe continuous with adjacent panels; adapt her support (wall/bench/seat) to the theme props.",
+    6: "PANEL 6 — ORAL FIXED BEAT: adult woman performing oral sex on the adult man (or mutual oral if the theme/composition implies it); no insertion; close-up; same theme scene, lighting, characters and wardrobe continuity.",
+}
+
+
+def _twelve_grid_pose_pattern(key: str) -> str:
+    return {
+        "doggy": r"后入式|跪趴|双手双膝|doggy(?:[- ]style)?|all fours|hands and knees",
+        "spooning": r"侧卧侧入|侧卧|侧躺|侧入|spooning|side[- ]lying",
+        "missionary": r"传教士体位|传教士|missionary",
+        "standing": r"站立后入|standing\s+(?:rear[- ]entry|behind)|站立.{0,12}(?:墙|台面|家具|撑|扶|俯身)",
+        "seated": r"坐姿抱姿|坐姿|抱姿|莲花坐|lotus(?:\s+position)?|seated\s+embrace|on his lap",
+        "cowgirl": r"女上位|骑乘位|骑在他身上|cowgirl|woman on top|riding him",
+    }.get(key, r"(?!)")
+
+
+_TWELVE_GRID_CONFLICT_PATTERNS = {
+    "doggy": r"后入式|跪趴|doggy(?:[- ]style)?|all fours|hands and knees",
+    "spooning": r"侧卧侧入|侧卧|侧躺|侧入|spooning|side[- ]lying",
+    "missionary": r"传教士体位|传教士|missionary(?:\s+position)?",
+    "standing": r"站立后入|standing\s+rear[- ]entry|standing\s+behind",
+    "seated": r"坐姿抱姿|坐姿|莲花坐|seated\s+embrace|lotus\s+position",
+    "cowgirl": r"反向女上位|女上位|骑乘位|cowgirl|woman\s+on\s+top|riding\s+him",
+}
+
+
+def _strip_twelve_grid_other_poses(text: str, target_key: str) -> str:
+    """Remove other position categories and old pose-lock tails before re-locking."""
+    s = re.sub(r"【体位[：:][^】]*】", " ", str(text or ""))
+    s = re.sub(
+        r"POSE LOCK(?:\s*\(hard requirement for this panel\))?\s*[—\-:]?.*?"
+        r"(?:adapted to the current theme scene and props\.?|adapt its support to the available props\.?|available props\.?)",
+        " ",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for cat_key, pattern in _TWELVE_GRID_CONFLICT_PATTERNS.items():
+        if cat_key == target_key:
+            continue
+        s = re.sub(pattern, " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s{2,}", " ", s)
+    s = re.sub(r"\s+([,.;:])", r"\1", s)
+    return s.strip()
+
+
+def _twelve_grid_pose_text_has(text: str, key: str) -> bool:
+    return bool(re.search(_twelve_grid_pose_pattern(key), str(text or ""), re.IGNORECASE))
+
+
+def _build_twelve_grid_panel_plan(selected_theme: Optional[dict] = None) -> list:
+    """Build the deterministic 12-panel plan (generic structure + theme adapt)."""
+    plan = []
+    for n in range(1, 7):
+        plan.append({
+            "panel_number": n,
+            "stage": ("intro", "approach", "foreplay", "foreplay_continue", "solo_masturbation", "oral")[n - 1],
+            "rule": _TWELVE_GRID_STAGE_RULES[n],
+        })
+    cats = list(_TWELVE_GRID_POSE_CATEGORIES)
+    random.shuffle(cats)
+    for offset, cat in enumerate(cats):
+        n = 7 + offset
+        item = dict(cat)
+        item["panel_number"] = n
+        item["stage"] = "climax" if n == 12 else "sex"
+        plan.append(item)
+    return plan[:12]
+
+
+def _twelve_grid_panel_rule(panel_plan: Optional[dict]) -> str:
+    if not isinstance(panel_plan, dict):
+        return ""
+    n = int(panel_plan.get("panel_number") or 0)
+    stage = str(panel_plan.get("stage") or "")
+    if stage in ("intro", "approach", "foreplay", "foreplay_continue", "solo_masturbation", "oral"):
+        return str(panel_plan.get("rule") or "")
+    if stage in ("sex", "climax"):
+        rule = (
+            f"REQUIRED SEX POSITION FOR PANEL {n} (HARD POSE LOCK): {panel_plan.get('zh')} / "
+            f"{panel_plan.get('en')}. Adapt the exact body arrangement and support to the current "
+            "theme's ★ SCENARIO and props while keeping both adult characters, the same location, "
+            "lighting, wardrobe continuity and cinematic single-frame style. This panel's "
+            "scene_description and image_prompt MUST visibly describe this exact position category; "
+            "do not substitute a different position category."
+        )
+        if stage == "climax":
+            rule += (
+                " FINAL CLIMAX PANEL: show one unambiguous visible climax with semen at the joined "
+                "point (creampie or oral/body finish consistent with the established act), while "
+                "keeping this exact position category; never an afterglow, clothed portrait or pull-out."
+            )
+        return rule
+    return ""
+
+
+def _build_twelve_grid_arc(plan: list) -> list:
+    out = []
+    for item in plan:
+        n = int(item.get("panel_number") or 0)
+        stage = str(item.get("stage") or "")
+        if n == 1:
+            out.append("Panel 1: 开场 - 成年女性单独出场，主题场景与主题服装（具体颜色+品类），建立氛围；无男性、无裸露、无性行为。")
+        elif n == 2:
+            out.append("Panel 2: 靠近 - 成年男性加入同一主题场景；对视、靠近、第一次轻触，双方服装完整，尚未脱衣，无性行为。")
+        elif n == 3:
+            out.append("Panel 3: 升温 - 亲吻与爱抚，主题服装开始解开/半褪（保留服装颜色与款式连续），尚未插入。")
+        elif n == 4:
+            out.append("Panel 4: 前戏 - 继续脱衣与身体接触，衣物进一步褪去，仍在同一场景，尚未插入。")
+        elif n == 5:
+            out.append("Panel 5: 自慰固定镜 - 成年女性独自在主题场景中自慰，首帧无男性、无插入、无潮吹；服装与相邻分镜连续，画面贴合该主题场景与道具。")
+        elif n == 6:
+            out.append("Panel 6: 口交固定镜 - 成年女性为成年男性口交（或按主题关系适配为互口），不插入；近景，同一主题场景、人物与服装连续。")
+        elif stage == "sex":
+            out.append(
+                f"Panel {n}: 性爱进行 {n - 6} - 【固定体位：{item.get('zh')}】{item.get('arc_zh')}；"
+                "画面必须清晰呈现该体位类别，并贴合当前主题场景、道具、服装与光线连续；单画面单机位。"
+            )
+        else:
+            out.append(
+                f"Panel {n}: 高潮收尾 - 【固定体位：{item.get('zh')}】{item.get('arc_zh')}；"
+                "最后高潮画面必须出现可见精液/体液（内射或口爆/身体射精等与已建立动作一致），"
+                "保持同一对成年男女、场景与体位连续；单画面单机位。"
+            )
+    return out
+
+
+def _enforce_twelve_grid_pose_lock(panels: list, plan: list) -> list:
+    if not panels or not plan:
+        return panels
+    for idx in range(min(len(panels), len(plan))):
+        item = plan[idx]
+        if not isinstance(item, dict) or item.get("stage") not in ("sex", "climax"):
+            continue
+        p = panels[idx]
+        if not isinstance(p, dict):
+            continue
+        zh = str(item.get("zh") or "")
+        key = str(item.get("key") or "")
+        marker = f"【体位：{zh}】"
+        scene = _strip_twelve_grid_other_poses(str(p.get("scene_description") or ""), key)
+        p["scene_description"] = f"{marker}{scene}"
+        image = _strip_twelve_grid_other_poses(str(p.get("image_prompt") or ""), key)
+        if not _twelve_grid_pose_text_has(image, key):
+            image = (
+                f"{image} " if image else ""
+            ) + (
+                f"POSE LOCK (hard requirement for this panel): {item.get('en')}. "
+                "Use the same theme location, lighting, characters and wardrobe continuity as adjacent "
+                "panels; keep this exact position category and adapt its support to the available props."
+            ).strip()
+        p["image_prompt"] = image
+    return panels
+
+# ── Fixed 九宫格 beats ───────────────────────────────────────────────────────
+# The 4th, 6th and last tiles are structural, not theme-specific: the theme
+# supplies people/location/wardrobe, these beats supply the shot. Applied by
+# _apply_fixed_grid_beats() so every arc template (9, 10, 12, long arc) obeys
+# them without per-theme branches.
+_FIXED_PANEL4_BEAT = (
+    "Panel 4: 展示固定镜 - 【低位仰拍近景】女性背对镜头，臀部与阴部清晰朝向镜头，双腿微张，"
+    "镜头从下方向上仰拍；保持同一人物、场景、光线与服装/裸露连续性，不插入、不出现男性生殖器。"
+)
+_FIXED_PANEL6_BEAT = (
+    "Panel 6: 口交固定镜 - 男女场景：女方含住阴茎口交或69互口（任选其一，不插入）；"
+    "双女场景：互相舔舐阴部；单人场景：手指自慰阴蒂。近景特写，同一场景与人物。"
+)
+_FIXED_LAST_BEAT = (
+    "Panel {n}: 高潮收尾 - 只写一个明确的收尾状态（近景/特写，精液可见）："
+    "①体内射精内射（creampie，阴茎仍在体内，精液从阴道口流出）；②口爆（射入口中/舌面/嘴边）。"
+    "双女场景改为女性高潮潮吹特写。保持同一对男女、同一姿势与交合处，人物面部或上半身在画面内。"
+    "不要写拔出、抽离、转身、穿衣、余韵等额外动作，也不要堆叠多段剧情。"
+)
+
+
+def _apply_fixed_grid_beats(arc_panels: list, r18: bool, panel_count: int) -> list:
+    """Overwrite the structural tiles (4th, 6th, last) of an R18 九宫格 arc."""
+    if not r18 or panel_count < 9 or panel_count == 12 or not arc_panels:
+        return arc_panels
+    out = list(arc_panels)
+    if len(out) >= 4:
+        out[3] = _FIXED_PANEL4_BEAT
+    if len(out) >= 6:
+        out[5] = _FIXED_PANEL6_BEAT
+    out[-1] = _FIXED_LAST_BEAT.format(n=len(out))
+    return out
+
+
+# ── Panel sanity guard ───────────────────────────────────────────────────────
+# 图像模型会丢掉「没有人」的空镜，也会把堆满解剖细节的格子画成剖面图/脱离人体的
+# 器官。这里在分镜文本出口统一兜一层：每格必须有人，特写必须对着人体并保留脸，
+# 最后一格只保留一个明确的收尾状态。
+_PERSON_RE = _re.compile(
+    r"\b(?:woman|women|man|men|she|her|he|his|girl|boy|body|face|breasts?|thighs?|hips?|buttocks)\b"
+    r"|女人|女性|男人|男性|她|他|身体|脸",
+    _re.IGNORECASE,
+)
+_EMPTY_MACRO_RE = _re.compile(
+    r"\b(?:cross[-\s]?section(?: view)?|anatomical diagram|cutaway(?: view)?|internal ejaculation)\b|剖面图?|解剖图",
+    _re.IGNORECASE,
+)
+_WITHDRAW_RE = _re.compile(
+    r"\b(?:slowly\s+)?(?:withdraw(?:s|ing)?|pull(?:s|ed|ing)?\s+out)\b|拔出|抽离",
+    _re.IGNORECASE,
+)
+_EJAC_RE = _re.compile(r"\b(?:creampie|ejaculat\w*|semen|cum)\b|内射|口爆|射精", _re.IGNORECASE)
+# 一格里堆积的解剖/动作细节：这类从句会被整段剔除，而不是就地替换，
+# 否则会留下「thick penis keeps his penis fully inserted from ... vagina」这种残句。
+_CLUTTER_RE = _re.compile(
+    r"\b(?:cross[-\s]?section|anatomical|cutaway|internal ejaculation|withdraw\w*|pull(?:s|ed|ing)? out|"
+    r"glistening|swollen|thick penis|fully nude|nude)\b|剖面|解剖|拔出|抽离|全裸",
+    _re.IGNORECASE,
+)
+
+
+def _guard_panel_text(text: str, idx: int, total: int) -> str:
+    t = str(text or "").strip()
+    if not t:
+        return t
+    is_last = total >= 9 and idx == total - 1
+    if is_last and (_CLUTTER_RE.search(t) or _WITHDRAW_RE.search(t)):
+        # 保留人物与场景从句，剔掉解剖/拔出的堆叠描述，再补一句唯一收尾。
+        keep = [c.strip() for c in _re.split(r"[,;]", t)
+                if c.strip() and not _CLUTTER_RE.search(c)]
+        scene = ", ".join(keep) or "the adult woman and man together in frame"
+        t = (f"{scene}. Intimate close-up with his penis fully inserted: he thrusts deep and "
+             "ejaculates inside her, semen overflowing at the joined point (creampie), "
+             "her face or upper body visible above the joined point.")
+    if not _PERSON_RE.search(t):
+        # 空镜：补回人物主体，保留原有场景描述。
+        t = f"the adult woman and man together in frame, {t}"
+    if _EMPTY_MACRO_RE.search(t):
+        t = _EMPTY_MACRO_RE.sub("intimate macro close-up on the two people's joined bodies", t)
+        t += (" Frame it on the two people, never as a medical diagram or a detached organ: "
+              "her face or upper body stays visible above the joined point.")
+    return t
+
+
+
+def _normalize_storyboard_panel_count(panels, panel_count: int):
+    """Force storyboard output to exactly the requested number of panels.
+
+    LLMs sometimes ignore the requested count (for example returning 12 panels
+    for a 3x3 request). Trim extra panels, renumber sequentially, and pad a
+    short result with a clone of the last panel so every downstream consumer
+    sees the validated grid size.
+    """
+    if not panels:
+        return list(panels) if isinstance(panels, list) else []
+    ordered = list(panels)
+    try:
+        ordered.sort(
+            key=lambda p: int(p.get("panel_number", 0) or 0)
+            if isinstance(p, dict)
+            else int(getattr(p, "panel_number", 0) or 0)
+        )
+    except Exception:
+        pass
+    target = max(2, min(30, int(panel_count or 2)))
+    if len(ordered) > target:
+        ordered = ordered[:target]
+    elif len(ordered) < target:
+        last = ordered[-1]
+        while len(ordered) < target:
+            if isinstance(last, dict):
+                ordered.append(dict(last))
+            elif hasattr(last, "model_copy"):
+                ordered.append(last.model_copy(deep=True))
+            else:
+                ordered.append(last)
+    out = []
+    for i, panel in enumerate(ordered, 1):
+        if isinstance(panel, dict):
+            q = dict(panel)
+            q["panel_number"] = i
+            out.append(q)
+        elif hasattr(panel, "model_copy"):
+            out.append(panel.model_copy(update={"panel_number": i}))
+        elif hasattr(panel, "copy"):
+            out.append(panel.copy(update={"panel_number": i}))
+        else:
+            out.append(panel)
+    return out
+
+
 def _sanitize_arc_panel(text: str) -> str:
     t = str(text or "")
     t = t.replace("【分屏画面】", "")
@@ -11962,9 +12410,9 @@ _R18_ARC_PANELS = {
         "Panel 1: 开场遇见 - 【女人单独出场】场景介绍（NO man yet，NO sex yet）【中景】",
         "Panel 2: 升温调情 - 男人加入，69姿势（sixty-nine），俯视。",
         "Panel 3: 脱衣亲密 - 乳交（titjob），近景。【俯视】",
-        "Panel 4: 前戏深入 - 口交深喉（deepthroat），近景特写。【侧视】",
+        "Panel 4: 展示固定镜 - 【低位仰拍近景】女性背对镜头，臀部与阴部清晰朝向镜头，双腿微张，镜头从下方向上仰拍；保持同一人物、场景、光线与服装/裸露连续性，不插入、不出现男性生殖器。",
         "Panel 5: 性爱开始 - 后入式（prone bone），俯视中景。",
-        "Panel 6: 【分屏画面】性爱进行 - 女上位（cowgirl）骑乘。分屏格式：左=女方身体律动全景 | 右=性爱部位腰部特写。低角度仰视。",
+        "Panel 6: 口交固定镜 - 男女场景：女方含住阴茎口交或69互口（任选其一，不插入）；双女场景：互相舔舐阴部；单人场景：手指自慰阴蒂。近景特写，同一场景与人物。",
         "Panel 7: 高潮逼近 - 传教士体位（missionary），近景特写两人面部和上半身。【平视角度】",
         "Panel 8: 高潮加速 - 侧入式（spooning），侧面近景。",
         "Panel 9: 高潮射精 - 站立式（standing），侧面全身近景。【画面必须可见精液】",
@@ -12408,14 +12856,17 @@ async def generate_storyboard_outline(
         )
 
     if req.r18:
-        arc_panels = _R18_ARC_PANELS.get(panel_count, _R18_ARC_PANELS[5])
+        arc_panels = (_build_long_arc(panel_count, True) if panel_count > 10
+                      else _R18_ARC_PANELS.get(panel_count, _R18_ARC_PANELS[5]))
+        arc_panels = _apply_fixed_grid_beats(arc_panels, True, panel_count)
         system_template = _R18_OUTLINE_SYSTEM
         arc_label = "开场遇见 → 升温调情 → 脱衣前戏 → 性爱进行 → 高潮射精"
         # Randomly select 2-3 diverse poses with detailed prompts for maximum variety
         selected_poses = get_random_poses(3)
         pose_list_str = "\n".join(f"  - {p['name']}: {p['prompt']}" for p in selected_poses)
     else:
-        arc_panels = _NORMAL_ARC_PANELS.get(panel_count, _NORMAL_ARC_PANELS[4])
+        arc_panels = (_build_long_arc(panel_count, False) if panel_count > 10
+                      else _NORMAL_ARC_PANELS.get(panel_count, _NORMAL_ARC_PANELS[4]))
         system_template = _NORMAL_OUTLINE_SYSTEM
         arc_label = "开场 → 发展 → 亲密 → 高潮 → 结尾"
         pose_list_str = ""
@@ -12766,6 +13217,8 @@ async def generate_storyboard_outline(
                         "; ".join(drifts_sync[:3]),
                     )
 
+            if panels:
+                panels = _normalize_storyboard_panel_count(panels, panel_count)
             if not panels:
                 # q3+ bugfix: empty panels — retry instead of immediate 500.
                 # Strengthen the prompt with a "no drift, output valid JSON" note.
@@ -12796,7 +13249,8 @@ async def generate_storyboard_outline(
                 theme_id=req.theme_id,
                 theme_title=req.theme_title,
                 outline=outline,
-                storyboard=panels,
+                storyboard=[_q.model_copy(update={"image_prompt": _guard_panel_text(_q.image_prompt, _i, len(panels))})
+                            for _i, _q in enumerate(panels)],
             )
         except ContentSafetyError as e:
             logging.warning(

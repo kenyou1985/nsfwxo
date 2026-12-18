@@ -1,7 +1,6 @@
 import React from 'react';
-import { Film, Copy, Check, Wand2, Loader2, Eye, RefreshCw, ZoomIn, Download, Heart, X } from 'lucide-react';
+import { Film, Copy, Check, Wand2, Loader2, RefreshCw, ZoomIn, Download, Heart } from 'lucide-react';
 import type { GridPanel } from '../services/storage';
-import { buildGridH3VideoPrompt } from '../services/themeVideoPrompt';
 import { normalizeMossPrompt } from '../utils/mossPrompt';
 
 interface GridPanelEditorProps {
@@ -57,7 +56,6 @@ export function GridPanelEditor({
 }: GridPanelEditorProps) {
   const [copiedIdx, setCopiedIdx] = React.useState<number | null>(null);
   const effectiveFullPrompt = imageModel === 'moss' ? normalizeMossPrompt(fullPrompt) : fullPrompt;
-  const [showFullPrompt, setShowFullPrompt] = React.useState(true);
 
   const handleCopy = async (text: string, idx: number) => {
     try {
@@ -104,17 +102,6 @@ export function GridPanelEditor({
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setShowFullPrompt(!showFullPrompt)}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-medium transition-colors ${
-              showFullPrompt
-                ? 'bg-purple-100 text-purple-700'
-                : 'bg-white border border-border text-text-secondary hover:text-purple-600 hover:border-purple-300'
-            }`}
-          >
-            <Eye size={10} />
-            <span>{displayLang === 'zh' ? '完整提示词' : 'Full Prompt'}</span>
-          </button>
-          <button
             onClick={handleCopyFullPrompt}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-medium bg-white border border-border text-text-secondary hover:text-purple-600 hover:border-purple-300 transition-colors"
           >
@@ -124,63 +111,34 @@ export function GridPanelEditor({
         </div>
       </div>
 
-      {/* Full prompt editor (collapsible) */}
-      {showFullPrompt && (
-        <div className="bg-purple-50/50 rounded-lg p-3 border border-purple-100">
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[10px] text-purple-600 font-medium">
-              {generateSeparatePanels
-                ? (displayLang === 'zh' ? '完整分镜提示词预览（每个分镜独立生成）' : 'Full Prompt Preview (separate per-panel)')
-                : (displayLang === 'zh' ? '完整九宫格提示词（一次性生成一张图）' : 'Full Grid Prompt (generates one image)')}
-            </span>
-          </div>
-          <textarea
-            value={effectiveFullPrompt}
-            onChange={(e) => onFullPromptChange(e.target.value)}
-            rows={8}
-            className="w-full px-3 py-2 rounded-md border border-purple-200 bg-white text-[11px] text-text-primary font-mono resize-y focus:outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-200"
-            placeholder={displayLang === 'zh' ? '完整的九宫格分镜提示词...' : 'Full grid storyboard prompt...'}
-          />
-        </div>
-      )}
-
-      {/* MiniMax H3 60s 六段式视频提示词 */}
-      <div className="rounded-lg border border-violet-300 bg-violet-50/70 p-3">
+      {/* Full prompt editor — always visible (per-panel prompts removed) */}
+      <div className="bg-purple-50/50 rounded-lg p-3 border border-purple-100">
         <div className="flex items-center justify-between mb-1.5">
-          <span className="text-[10px] font-semibold text-violet-700">MiniMax H3 · 60s · 六段式视频提示词（九宫格分镜驱动）</span>
-          <button
-            type="button"
-            onClick={async () => { const t=buildGridH3VideoPrompt(panels); try { await navigator.clipboard.writeText(t); } catch { const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } }}
-            className="text-[9px] px-2 py-1 rounded bg-violet-600 text-white"
-          >复制 H3</button>
+          <span className="text-[10px] text-purple-600 font-medium">
+            {generateSeparatePanels
+              ? (displayLang === 'zh' ? '完整分镜提示词（每个分镜独立生成）' : 'Full Prompt (separate per-panel)')
+              : (displayLang === 'zh' ? '完整九宫格提示词（一次性生成一张图）' : 'Full Grid Prompt (generates one image)')}
+          </span>
         </div>
         <textarea
-          readOnly
-          value={buildGridH3VideoPrompt(panels)}
-          rows={7}
-          className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-2 resize-y"
+          value={effectiveFullPrompt}
+          onChange={(e) => onFullPromptChange(e.target.value)}
+          rows={Math.min(30, Math.max(10, effectiveFullPrompt.split('\n').length + 2))}
+          className="w-full px-3 py-2 rounded-md border border-purple-200 bg-white text-[11px] text-text-primary font-mono resize-y focus:outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-200"
+          placeholder={displayLang === 'zh' ? '完整的九宫格分镜提示词...' : 'Full grid storyboard prompt...'}
         />
       </div>
 
-      {/* Individual panel descriptions with edit + redraw */}
+      {/* MiniMax H3 60s 六段式视频提示词：已与下方「单格视频提示词」重复，移除。 */}
+
+      {/* Per-panel rows: prompt text removed (only the full grid prompt is shown
+          above). Each row keeps the redraw / copy actions and redrawn previews. */}
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-[10px] text-text-tertiary font-medium">
-            {displayLang === 'zh' ? '各镜场景描述（可编辑 / 可单独重绘）' : 'Panel Descriptions (editable / redrawable)'}
-          </span>
-          <span className="text-[9px] text-text-tertiary bg-bg-elevated px-1.5 py-0.5 rounded">
-            {displayLang === 'zh' ? '✏️ 点击文字编辑' : '✏️ Click to edit'}
+            {displayLang === 'zh' ? '各镜操作（可单独重绘）' : 'Panel Actions (redraw individually)'}
           </span>
         </div>
-        {/* 
-          Layout: 2 columns per row on every breakpoint ≥ sm.
-          Was previously `lg:grid-cols-3` (3 cards × 3 rows for 9 panels),
-          but each card was so narrow that the textarea text was clipped on
-          standard laptop viewports. At 2 cards per row, each card takes
-          ~50% of the row width which gives the prompt textarea enough
-          horizontal space to show full sentences without truncation.
-          Single column on mobile to keep cards readable on phones.
-        */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-2 gap-2">
           {panels.map((panel, idx) => (
             <div
@@ -228,27 +186,6 @@ export function GridPanelEditor({
                   </button>
                 </div>
               </div>
-              <textarea
-                value={panel.scene_description}
-                onChange={(e) => onUpdatePanel(idx, 'scene_description', e.target.value)}
-                rows={2}
-                className="w-full px-2 py-1 rounded-md border border-purple-100 bg-white text-[10px] text-text-primary resize-none focus:outline-none focus:border-purple-300 focus:ring-1 focus:ring-purple-200"
-                placeholder={displayLang === 'zh' ? '描述这个镜头的场景...' : 'Describe this scene...'}
-              />
-              {/* Image prompt preview (editable) */}
-              <details className="mt-1">
-                <summary className="text-[9px] text-text-tertiary cursor-pointer hover:text-purple-500">
-                  {displayLang === 'zh' ? '编辑英文提示词' : 'Edit English Prompt'}
-                </summary>
-                <textarea
-                  value={imageModel === 'moss' ? normalizeMossPrompt(panel.image_prompt) : panel.image_prompt}
-                  onChange={(e) => onUpdatePanel(idx, 'image_prompt', e.target.value)}
-                  rows={3}
-                  className="w-full mt-1 px-2 py-1 rounded-md border border-purple-100 bg-white text-[9px] text-text-primary font-mono resize-none focus:outline-none focus:border-purple-300"
-                  placeholder={displayLang === 'zh' ? '英文提示词...' : 'English prompt...'}
-                  disabled={redrawPanelIdx === idx}
-                />
-              </details>
 
               {/* ── Redraw progress indicator (per-panel) ── */}
               {redrawPanelIdx === idx && (
