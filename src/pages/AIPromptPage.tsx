@@ -8,11 +8,11 @@ import { normalizeH3Script, normalizeDialogueSpeakers, normalizeH3PromptStructur
 import { selfCheckH3Prompt } from '../utils/h3SelfCheck';
 
 const H3_SEX_FILLERS = [
-  'He fucks her hard in the same position, hips snapping.',
-  'He drives into her from behind, one hand in her hair.',
-  'He pins her to the pole and thrusts deep, breathing at her ear.',
-  'He holds her hips and pounds into her, the steel creaking under them.',
-  'He takes her hard against the metal, her body jolting with each thrust.',
+  'He keeps their bodies joined and moves with her in the same position.',
+  'She follows his rhythm, hands braced against him as they stay close.',
+  'He steadies her hips and keeps the same pace without pulling away.',
+  'Their bodies remain connected while the rhythm deepens and breathing quickens.',
+  'She rocks with him and holds his shoulders, the same position continuing.',
 ];
 import { applyFramework, detectFramework, ensureCoerciveArc, H3_FRAMEWORKS, enforceH3Speakers, cleanSpeakerProse, extractScriptLocations, collapseLocations } from '../utils/h3Frameworks';
 import { clampOneAction } from '../utils/oneAction';
@@ -1248,7 +1248,7 @@ summary:
 
 retention_analysis:
 <Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. ${isGroping ? (wantsSkirtOff ? 'Shot 1 wears the theme outfit; from Shot 4 the skirt is already gone, panties, blouse and bra still on; no full nudity.' : 'She remains fully clothed; only the blouse and skirt are displaced by hands; no nudity.') : 'Starting clothing is used only for Shot 1, then the shot sequence controls nudity.'}
-<Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is not used as a static first frame.
+<Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is the opening frame reference for Shot 1 only, then the scene continues in the same location with the written continuity.
 ${hasMaleRef && hasMan ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}
 Scene and action: fully_preserved from the source image prompt; only positions progress, location never changes.
 
@@ -1316,13 +1316,13 @@ function deriveSceneAnchor(text: string): string {
     return `Scene: the theme's location progression is ${locs.join(' → ')}; the walk and the following happen only in the earlier locations, and all binding and sexual acts happen only at the final location (${finalLoc}); follow only these locations in order, and do not add any location not listed.`;
   }
   if (locs.length === 1) {
-    return `Scene: the ${locs[0]} described by the current theme; keep that same place from Shot 1 to the end.`;
+    return `Scene: the ${locs[0]} shown in the opening frame; keep that same place from Shot 1 to the end.`;
   }
   const indoor = /(indoor|inside|interior|室内|房间|屋里|公寓|酒店|浴室|卧室|厨房|电梯|商场)/i.test(t);
   const outdoor = /(outdoor|outside|street|alley|park|beach|forest|rooftop|室外|户外|街道|巷子|公园|海边|天台)/i.test(t);
-  if (indoor) return 'Scene: indoors, in the location described by the current theme; keep the same interior from Shot 1 to the end.';
-  if (outdoor) return 'Scene: outdoors, in the location described by the current theme; keep the same exterior from Shot 1 to the end.';
-  return 'Scene: the location described by the current theme; keep the same place from Shot 1 to the end.';
+  if (indoor) return 'Scene: indoors, in the location shown in the opening frame; keep the same interior from Shot 1 to the end.';
+  if (outdoor) return 'Scene: outdoors, in the location shown in the opening frame; keep the same exterior from Shot 1 to the end.';
+  return 'Scene: the location shown in the opening frame; keep the same place from Shot 1 to the end.';
 }
 
 function extractWardrobe(text: string): string {
@@ -1413,7 +1413,90 @@ function isMasturbationImagePrompt(t: string): boolean {
   return /(?:masturbat|self[- ]touch|fingers? (?:herself|between her)|hand (?:slides|between).{0,40}(?:thigh|pussy|clit)|rubs? (?:her )?(?:clit|pussy)|touching herself|vibrator|dildo|wand|rabbit)/i.test(String(t || ''));
 }
 
-function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan = true, forceSolo = false, adult = false): string[] {
+type FirstFrameClothingState = 'nude' | 'partial' | 'clothed' | 'unknown';
+
+interface FirstFrameClothingInfo {
+  state: FirstFrameClothingState;
+  exposed: boolean;
+  fullyNude: boolean;
+  partiallyNude: boolean;
+  maleExposed: boolean;
+  maleFullyNude: boolean;
+  bothNude: boolean;
+  maleClothed: boolean;
+}
+
+const FIRST_FRAME_EXPLICIT_NUDE_RE = /\b(?:fully\s+nude|completely\s+nude|totally\s+nude|fully\s+naked|completely\s+naked|naked|nude(?!\s+(?:colou?red?|heels?|lipstick|makeup|polish|tone))|unclothed|undressed|no\s+clothes|without\s+clothes|without\s+clothing|nothing\s+on)\b|全裸|裸体|赤裸|一丝不挂|没穿衣服|未着衣物/i;
+const FIRST_FRAME_PARTIAL_EXPOSURE_RE = /\b(?:topless|bare\s+breasts?|bare[- ]chested|shirtless|breasts?\s+(?:are\s+)?(?:bare|exposed|naked|visible)|(?:bare|exposed)\s+(?:nipples?|breasts?|chest(?:ed)?|genitals?|pussy|vulva)|no\s+(?:bra|panties|underwear)|without\s+(?:bra|panties|underwear))\b|上身赤裸|胸口暴露|没穿内衣|没穿内裤|半裸|露出胸部/i;
+const FIRST_FRAME_PRIMARY_CLOTHING_RE = /\b(?:blouse|shirt|top|sweater|hoodie|jacket|coat|blazer|suit|vest|waistcoat|dress|gown|skirt|miniskirt|pants|trousers|jeans|shorts|leggings|stockings|tights|garter|lingerie|bra|bustier|camisole|panties|thong|underwear|bodysuit|leotard|bikini|swimsuit|corset|uniform|robe|kimono|yukata|apron|outfit|towel|sarong)\b|衬衫|衬衣|上衣|裙子|半身裙|连衣裙|裤子|长裤|短裤|牛仔裤|内衣|内裤|胸罩|丝袜|长袜|套装|制服|浴衣|和服|睡袍|外套|西装|衣物|浴巾/i;
+const FIRST_FRAME_UPPER_GARMENT_RE = /\b(?:blouse|shirt|t-shirt|tee|top|sweater|sweatshirt|hoodie|jacket|coat|blazer|vest|waistcoat|dress|gown|bra|bustier|bikini(?:\s+top)?|swimsuit|corset|bodysuit|leotard|camisole|tank\s+top|uniform|robe|kimono|yukata|apron|towel|sarong|cardigan|overcoat)\b|衬衫|衬衣|上衣|胸罩|内衣|外套|西装|连衣裙|浴衣|和服|睡袍|浴巾/i;
+// 上衣已脱到腰部/肩下/推到胸部上方时，不能算还穿在身上，否则首帧被误判为 clothed。
+const FIRST_FRAME_UPPER_DISPLACED_RE = /\b(?:bustier|bra|top|blouse|shirt|camisole|dress|gown|robe|kimono|corset|bodysuit|lingerie|bodice)\b[^.]{0,90}\b(?:hangs?|hanging|pulled|pushed|bunched|hiked|lifted|drawn|slipped|unhooked|unbuttoned|unfastened|open)\b[^.]{0,60}\b(?:at|around|to|down at|below|above|off)?\s*(?:her\s+|the\s+)?(?:waist|hips?|ribs?|midriff|shoulders?|breasts?)\b|\b(?:top|dress|shirt|blouse|bustier|bra|corset)\b[^.]{0,60}\b(?:off|from)\s+(?:her\s+)?shoulders\b/i;
+const FIRST_FRAME_LOWER_MINIMAL_RE = /\b(?:thong|g-string|panties|underwear|bikini(?:\s+bottom)?|lingerie|bodysuit|leotard|bra)\b|内裤|丁字裤|比基尼/i;
+const FIRST_FRAME_MALE_CLOTHING_RE = /\b(?:shirt|t-shirt|tee|blouse|jacket|coat|blazer|suit|trousers|pants|jeans|shorts|trunks|swim\s*trunks?|swimsuit|bathing\s+suit|speedos?|briefs|boxers?|jammers?|wetsuit|underwear|robe|towel|uniform|vest|sweater|hoodie|cardigan|tie|apron)\b|衬衫|西装|外套|裤子|长裤|短裤|泳裤|泳衣|内裤|浴巾/i;
+const FIRST_FRAME_SKIN_EXPOSURE_RE = /\b(?:wet|slick|oiled|oil\s*sheen\w*|glossy|glisten\w*|gleam\w*|bare|exposed|uncovered|naked|topless|bubbles?)\b[^.]{0,80}\b(?:breasts?|chest|nipples?|torso|body|skin|thighs?|hips?|belly|abdomen)\b|\b(?:breasts?|chest|nipples?|torso|body|skin|thighs?|hips?|belly|abdomen)\b[^.]{0,80}\b(?:wet|slick|oiled|oil\s*sheen\w*|glossy|glisten\w*|gleam\w*|bare|exposed|uncovered|naked|topless)\b/i;
+const IMAGE_EXPLICIT_SEX_RE = /\b(?:penetrat\w*|creampie|thrust\w*|fuck\w*|pound\w*|cock|penis|shaft|cum(?:s|ming)?\s+(?:inside|in\s+(?:her|his)\s+mouth)|(?:deep\s+)?inside\s+(?:her|him)|bur[ie]ed\s+(?:in|inside)\s+(?:her|him)|hips?\s+(?:are\s+|is\s+)?(?:joined|pressed\s+(?:flush|together)|flush|locked)|joined\s+(?:beneath|together|at\s+the\s+hips|where)|(?:slowly\s+)?sinks?\s+(?:down\s+)?(?:into|onto)\s+(?:her|him)|enters?\s+(?:her|him)|sits?\s+astride\s+(?:her\s+|his\s+|the\s+)?(?:adult\s+)?(?:partner|man|lover|boyfriend|husband|woman|girlfriend)|rid(?:e|es|ing)\s+(?:him|his\s+(?:lap|shaft|cock|penis|hips)|her\s+(?:partner|man|lover|boyfriend|husband))|straddl\w*\s+(?:him|his\s+lap|her\s+(?:partner|man|lover|boyfriend|husband))|on\s+top\s+of\s+(?:him|her\s+(?:partner|man|lover|boyfriend|husband))|lower(?:s|ed|ing)?\s+(?:herself\s+)?onto\s+(?:him|his\s+(?:lap|shaft|cock|penis))|mounts?\s+(?:him|her)|mouth\s+around\s+(?:his|her)\s+(?:shaft|cock|penis)|takes?\s+(?:his|her)\s+(?:shaft|cock|penis)\s+into\s+(?:his|her)\s+mouth|semen|ejaculate|cum\s*(?:shot)?s?|cumming)\b/i;
+
+function hasImageExplicitSexCue(text: string): boolean {
+  return IMAGE_EXPLICIT_SEX_RE.test(text);
+}
+
+type FirstFrameSexAct = 'female_oral' | 'male_oral' | 'penetration' | 'none';
+
+// 首帧画面里的具体性行为判断。必须优先贴合 Picture 1，不能把“口交/颜射首帧”套成脱衣前戏或泛化插入。
+const IMAGE_ORAL_FEMALE_TO_MALE_RE = /\b(?:blowjob|fellatio|deep[- ]?throat|deepthroat)\b|\b(?:cock|penis|shaft|dick)\b[^.]{0,90}\b(?:against|at|near|to|on|between|inside|in|touching|pressed)\b[^.]{0,45}\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b|\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b[^.]{0,70}\b(?:around|full\s+of|stuffed\s+with|against|on|touching|wrapped\s+around)\b[^.]{0,35}\b(?:cock|penis|shaft|dick)\b|\b(?:semen|cum|ejaculate)\b[^.]{0,90}\b(?:streak\w*|on|across|drip\w*|covering|spilling|seeping)\b[^.]{0,60}\b(?:lips?|face|cheek|mouth|tongue|chin|hair)\b|\b(?:takes?|taking|took|has|had)\b[^.]{0,45}\b(?:cock|penis|shaft|dick)\b[^.]{0,35}\b(?:mouth|throat|lips)\b/i;
+const IMAGE_ORAL_MALE_TO_FEMALE_RE = /\b(?:cunnilingus|eating\s+her\s+out|goes\s+down\s+on\s+her|licks?\s+her\s+(?:pussy|clit|vulva|cunt))\b|\b(?:mouth|tongue|lips)\b[^.]{0,80}\b(?:her\s+)?(?:pussy|clit|vulva|cunt|vagina)\b|\b(?:head|face|mouth)\b[^.]{0,70}\b(?:between|at|on)\b[^.]{0,45}\b(?:her\s+)?(?:thighs|legs|pussy|clit)\b/i;
+const IMAGE_PENETRATION_RE = /\b(?:penetrat\w*|creampie|thrust\w*|fuck\w*|pound\w*)\b|\b(?:cock|penis|shaft|dick)\b[^.]{0,70}\b(?:inside|deep\s+inside|buried\s+(?:in|inside)|deep\s+in|sliding\s+into|entering)\b|\b(?:deep\s+)?inside\s+(?:her|him)\b|\b(?:bur[ie]ed|joint?ed)\b[^.]{0,30}\b(?:in|inside|beneath|together|where|at\s+the\s+hips)\b|\bhips?\b[^.]{0,35}\b(?:joined|locked|pressed\s+flush|flush)\b|\b(?:slowly\s+)?sinks?\s+(?:down\s+)?(?:into|onto)\s+(?:her|him)\b|\benters?\s+(?:her|him)\b|\bsits?\s+astride\b|\b(?:riding|rides)\s+(?:him|his\s+(?:lap|shaft|cock|penis)|her\s+(?:partner|man|lover|boyfriend|husband))\b|\bstraddl\w*\s+(?:him|his\s+lap|her\s+(?:partner|man|lover|boyfriend|husband))\b|\bon\s+top\s+of\s+(?:him|her\s+(?:partner|man|lover|boyfriend|husband))\b|\blower(?:s|ed|ing)?\s+(?:herself\s+)?onto\s+(?:him|his\s+(?:lap|shaft|cock|penis))\b|\bmounts?\s+(?:him|her)\b/i;
+
+function detectImageFirstFrameSexAct(imagePrompt: string): FirstFrameSexAct {
+  const text = String(imagePrompt || '').toLowerCase();
+  if (IMAGE_ORAL_FEMALE_TO_MALE_RE.test(text)) return 'female_oral';
+  if (IMAGE_ORAL_MALE_TO_FEMALE_RE.test(text)) return 'male_oral';
+  if (IMAGE_PENETRATION_RE.test(text)) return 'penetration';
+  return 'none';
+}
+
+function detectImagePromptFirstFrameState(imagePrompt: string): FirstFrameClothingInfo {
+  const text = String(imagePrompt || '').toLowerCase();
+  const explicitNude = FIRST_FRAME_EXPLICIT_NUDE_RE.test(text);
+  const directPartial = FIRST_FRAME_PARTIAL_EXPOSURE_RE.test(text);
+  const hasClothing = FIRST_FRAME_PRIMARY_CLOTHING_RE.test(text);
+  const upperDisplaced = FIRST_FRAME_UPPER_DISPLACED_RE.test(text);
+  const hasUpperGarment = FIRST_FRAME_UPPER_GARMENT_RE.test(text) && !upperDisplaced;
+  const hasLowerMinimal = FIRST_FRAME_LOWER_MINIMAL_RE.test(text);
+  const hasSkinExposure = FIRST_FRAME_SKIN_EXPOSURE_RE.test(text);
+  const explicitSex = hasImageExplicitSexCue(text);
+  // 强暴露线索：明确露肤/布料拨开，才把“穿着衣服”判成半裸；只在领口解开不应误判。
+  const strongExposureCue = /\b(?:bare|exposed|visible|uncovered|naked)\s+(?:breasts?|nipples?|chest|genitals?|pussy|vulva|butt(?:ocks)?|ass)\b|\b(?:breasts?|nipples?|chest|genitals?|pussy|vulva|butt(?:ocks)?|ass)\s+(?:are\s+|is\s+)?(?:bare|exposed|visible|uncovered)\b|\b(?:pulled|drawn|moved|pushed|slipped)\s+aside\b|\b(?:hiked|pulled|pushed)\s+up\b|\bunbuttoned\b[^.]{0,80}\b(?:breasts?|nipples?|cleavage|bare)\b|\bopen\s+at\s+the\s+(?:front|chest)\b/i.test(text);
+  const explicitExposureCue = /\b(?:pulled|drawn|moved|pushed)\s+aside\b|\b(?:hiked|pulled|pushed)\s+up\b/i.test(text);
+  // 图片生成器不一定把 "nude" 写出来；用“无上衣 + 贴身下装/肌肤暴露 + 明确性行为”组合判断隐式裸露，避免把裸体/半裸首帧误判成穿衣。
+  const inferredExposure = (!hasUpperGarment && (explicitSex || hasLowerMinimal || (hasSkinExposure && !hasClothing) || strongExposureCue))
+    || (explicitSex && (hasSkinExposure || hasLowerMinimal || explicitExposureCue || upperDisplaced || strongExposureCue));
+  const partialExposure = !explicitNude && (directPartial || strongExposureCue || upperDisplaced || (!hasUpperGarment && (explicitSex || hasLowerMinimal || hasSkinExposure)) || inferredExposure);
+  const exposed = explicitNude || partialExposure;
+  const fullyNude = explicitNude && !hasClothing;
+  const clauses = text.split(/[.;\n]+/).map((x) => x.trim()).filter(Boolean);
+  const maleCue = /\b(?:man|male|he|his|him|boyfriend|husband|partner|lover)\b/;
+  const maleFullNudity = /\b(?:nude|naked|unclothed|undressed|no\s+clothes|without\s+clothes|without\s+clothing|nothing\s+on)\b/;
+  const malePartial = /\b(?:shirtless|bare[- ]chested|bare\s+chest(?:ed)?|topless)\b|\b(?:bare|exposed)\s+(?:chest|torso|nipples?)\b/;
+  const maleClothingInClause = (c: string) => FIRST_FRAME_MALE_CLOTHING_RE.test(c);
+  const anyMaleClothed = clauses.some((c) => maleCue.test(c) && maleClothingInClause(c))
+    || /\b(?:man|male|he|his)\b[^.]{0,80}\b(?:wearing|wears|in)\b[^.]{0,50}\b(?:shirt|suit|trousers|jeans|pants|shorts|trunks|swim\s*trunks?|swimsuit|speedos?|briefs|boxers?|jammers?|wetsuit|jacket|coat|robe|towel|blazer)\b/i.test(text);
+  const maleExplicitNude = !anyMaleClothed && (clauses.some((c) => maleCue.test(c) && maleFullNudity.test(c))
+    || /\bboth\b[^.]{0,120}\b(?:nude|naked|unclothed|undressed)\b/i.test(text));
+  const maleExposedBySex = clauses.some((c) => maleCue.test(c) && hasImageExplicitSexCue(c) && !maleClothingInClause(c));
+  const maleFullyNude = maleExplicitNude || (explicitSex && maleExposedBySex && !anyMaleClothed);
+  const maleExposed = maleFullyNude || clauses.some((c) => maleCue.test(c) && malePartial.test(c)) || (maleExposedBySex && !anyMaleClothed);
+  const maleClothed = anyMaleClothed && !maleFullyNude && !maleExposed;
+  const pairNudityCue = /\b(?:both|two\s+women|two\s+girls|both\s+women|the\s+two)\b[^.]{0,120}\b(?:nude|naked|unclothed|undressed)\b/i.test(text);
+  const bothNude = fullyNude && (maleFullyNude || pairNudityCue);
+  let state: FirstFrameClothingState = 'unknown';
+  if (exposed) state = fullyNude ? 'nude' : 'partial';
+  else if (hasClothing) state = 'clothed';
+  return { state, exposed, fullyNude, partiallyNude: exposed && !fullyNude, maleExposed, maleFullyNude, bothNude, maleClothed };
+}
+
+function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan = true, forceSolo = false, adult = false, themeHint = ''): string[] {
   const rawSrc = String(imagePrompt || '').trim();
   // LLM 偶尔会把首帧描述截断在 “as / with / and / her” 这类连接词上，
   // 直接送进 H3 会生成半句 + 错位人体。这里补成一个完整、静止的首帧句。
@@ -1424,22 +1507,65 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   // The H3 canonicalizer strips photography-quality tails from each shot; cut the
   // same tail here cleanly so the opening frame never ends on a dangling "as".
   src = src
+    .replace(/[,\s]+(?:framed|captured|shot)\b[^.]*\b(?:lens|depth of field|photorealistic|cinematic|editorial|lighting|8K|ultra-detailed)[^]*$/i, '.')
     .replace(/\s+as\s+(?:a\s+)?photorealistic[\s\S]*$/i, '.')
     .replace(/[,\s]+(?:high-fashion editorial photography|photorealistic|shallow depth of field|natural skin texture|anatomically correct proportions|50mm lens|cinematic lighting|8K|ultra-detailed)[\s\S]*$/i, '')
+    .replace(/[,\s]+(?:the\s+)?(?:image|scene|photograph)\s+is\s*\.?$/i, '')
     .replace(/,\s*,/g, ', ')
     .replace(/\.\s*\./g, '.')
     .trim();
+  // "subway tiles" 是墙砖材质，不是地点；避免被场景识别/视频模型理解成地铁场景。
+  src = src
+    .replace(/\bwhite\s+subway\s+tiles?\b/gi, (m) => /^W/.test(m) ? 'Small white ceramic wall tiles' : 'small white ceramic wall tiles')
+    .replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles');
   if (src && !/[.!?]$/.test(src)) src += '.';
   const lower = src.toLowerCase();
-  const hasManInText = /\b(?:man|he|his|him|cock|penis)\b/i.test(lower);
+  const hasManInText = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(lower);
   const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(lower);
-  const sexualVisual = isSexualImagePrompt(src);
-  const explicitSolo = forceSolo || isExplicitSoloImagePrompt(src);
-  const imageHasPenetration = /\b(?:cock|penis|shaft|penetrat\w*|creampie|bur[ie]ed|thrust\w*|fuck\w*)\b|\binside her\b|\brid(?:e|es|ing)\s+(?:him|his|her lover|the man)\b|\bstraddl\w*\s+(?:him|his|her lover|the man)\b|\bon top of him\b|\benters? her\b/i.test(lower);
-  const solo = !twoWomen && !hasManInText && (forceSolo || !hasMan) && (!sexualVisual || explicitSolo);
-  const maleMode = !twoWomen && !solo && (hasMan || sexualVisual);
-  // 全局：地点取图片文本里第一个合法地点名词，不再硬编码 office/bed
-  const _loc = (/\bfashion design studio\b/i.test(lower) ? 'fashion design studio'
+  // 单人女性图片：只要画面没有男性线索，就一律走女生自慰脚本，不再因为性感服装而凭空补一个男人。
+  const solo = !twoWomen && (forceSolo || !hasManInText);
+  const maleMode = !twoWomen && !solo && hasManInText;
+  // 车辆内景里的 “cabin” 不是电梯：先识别车辆/车库，再判断电梯，避免把车内场景误写成 elevator。
+  const _isCar = /\b(?:car|sedan|coupe|suv|hatchback|vehicle|automobile|convertible|backseat|back seat|rear seat|front seat|passenger seat|windshield|dashboard|steering wheel)\b|车震|汽车|轿车|车内|后座|后排/i.test(lower);
+  const _isGarage = /\b(?:garage|underground garage|parking garage|parking lot|concrete pillars?|stall lines?)\b|车库|地下车库|停车库|停车位/i.test(lower);
+  const _isElevator = !_isCar && !_isGarage && (/\b(?:elevator|lift)\b|电梯/i.test(lower) || (/\bcabin\b/i.test(lower) && /\b(?:elevator|floor buttons?|handrail|folding doors?|lift doors?)\b/i.test(lower)));
+  const _sceneLower = lower.replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles');
+  const _isBathtub = /\b(?:bathtub|bathtubs|jacuzzi|hot tub|tub)\b|浴缸/i.test(_sceneLower);
+  const _carSeatName = /\bfront seat\b/i.test(lower) ? 'front seat' : /\brear seat\b|\bback ?seat\b/i.test(lower) ? 'rear seat' : 'car seat';
+  const _isLoungeChair = /\b(?:lounge chair|sun lounger|sunlounger|chaise longue|chaise|deck chair|recliner|beach chair|pool chair|sunbed)\b|躺椅|沙滩椅|泳池椅/i.test(lower);
+  const _isPool = /\b(?:outdoor pool|swimming pool|pool edge|poolside|pool deck|pool water|by the pool|at the pool)\b|泳池|池边/i.test(_sceneLower);
+  const _rawPenetration = hasImageExplicitSexCue(lower) || /\b(?:cock|penis|shaft|penetrat\w*|creampie|bur[ie]ed|thrust\w*|fuck\w*)\b|\binside her\b|\brid(?:e|es|ing)\s+(?:him|his|her lover|the man)\b|\bstraddl\w*\s+(?:him|his|her lover|the man)\b|\bon top of him\b|\benters? her\b/i.test(lower);
+  // 首帧状态严格以图片提示词为准：视频首帧就是这张生成图，后续 H3 必须延续同一衣物/裸体状态。
+  const _firstFrame = detectImagePromptFirstFrameState(src);
+  const _fullyNudeFirstFrame = _firstFrame.fullyNude;
+  const _partiallyNudeFirstFrame = _firstFrame.partiallyNude;
+  const _exposedFirstFrame = _firstFrame.exposed;
+  const _bothNudeFirstFrame = _firstFrame.bothNude;
+  const _firstFrameAct = detectImageFirstFrameSexAct(src);
+  const _femaleOralFirstFrame = _firstFrameAct === 'female_oral';
+  const _maleOralFirstFrame = _firstFrameAct === 'male_oral';
+  const _oralFirstFrame = _femaleOralFirstFrame || _maleOralFirstFrame;
+  const imageHasPenetration = _firstFrameAct === 'penetration'
+    || (_firstFrameAct === 'none' && _rawPenetration && _exposedFirstFrame && /\b(?:inside her|from behind|enters? her|hips? (?:are )?joined|sits? astride|riding|straddles?|on top of him)\b/i.test(lower));
+  const imageSexStarted = _oralFirstFrame || imageHasPenetration;
+  const _firstStateNote = _exposedFirstFrame
+    ? (_fullyNudeFirstFrame
+      ? (_bothNudeFirstFrame
+        ? 'Both are already fully nude as in Picture 1; preserve that exact nudity in every shot, never add clothing.'
+        : solo
+          ? 'She is already fully nude as in Picture 1; preserve that exact nudity in every shot, never add clothing.'
+          : hasMan
+            ? 'She is already fully nude as in Picture 1; start with his exact visible clothing state from Picture 1, keep each remaining garment until a shot explicitly removes it, then keep the new state; never add clothing or reset to dressed.'
+            : 'The first frame is already fully nude as in Picture 1; preserve that exact nudity in every shot, never add clothing.')
+      : 'Start with the exact Picture 1 partial clothing state (only the visible garments and exposed areas shown); keep each remaining garment until a shot explicitly removes it, then keep the new state and never dress again; never add clothing or reset to dressed.')
+    : 'Start with the exact Picture 1 clothing state; keep each garment until a shot explicitly removes it, then keep the new state; never add clothing or reset to dressed.';
+  // 全局：地点取图片文本里第一个合法地点名词；电梯单独识别，避免落入 bed 默认。
+  const _loc = (_isCar ? 'car interior'
+    : _isGarage ? 'garage'
+    : _isElevator ? 'elevator'
+    : _isBathtub ? 'bathtub'
+    : _isPool ? 'pool'
+    : /\bfashion design studio\b/i.test(lower) ? 'fashion design studio'
     : /\bdesign studio\b/i.test(lower) ? 'design studio'
     : /\bdining room\b/i.test(lower) ? 'dining room'
     : /\bliving room\b/i.test(lower) ? 'living room'
@@ -1450,32 +1576,49 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     : '';
 
   // Scene-aware furniture. Word boundaries prevent "shallow" from matching "hall".
-  // "fashion design studio" is a workroom (drafting table), NOT a seamless photo studio.
+  // 只使用画面明确写到的家具/场景；无家具场景落到 floor，绝不默认 bed。
   const _isOffice = /\b(?:office|cubicle|conference room|boss)\b|办公室|办公桌|老板|职场/i.test(lower);
-  const _isSubway = /\b(?:subway|train|metro|carriage)\b|地铁|车厢|列车/i.test(lower) || /\b(?:subway|train|metro|carriage)\b|地铁|车厢/i.test(_loc);
+  const _isSubway = /\b(?:subway|train|metro|carriage)\b|地铁|车厢|列车/i.test(_sceneLower) || /\b(?:subway|train|metro|carriage)\b|地铁|车厢/i.test(_loc);
   const _isKitchen = /\b(?:kitchen|counter)\b|厨房|料理台/i.test(lower);
   const _isStudio = /\b(?:photo studio|photography studio|cyclorama|seamless backdrop)\b|摄影棚|无缝背景/i.test(lower);
   const _isDraftingTable = /\b(?:drafting table|drawing table|work table|worktable)\b|画板桌|制图桌|工作台/i.test(lower);
   const _isTable = /\b(?:desk|table|counter|countertop)\b|办公桌|书桌|桌子|桌面|台面/i.test(lower);
   const _isHall = /\b(?:corridor|hall|manor|entryway|foyer)\b|走廊|大厅|门厅/i.test(lower);
   const _isSofa = /\b(?:sofa|couch)\b|沙发/i.test(lower);
-  const _surface = _isOffice ? 'office desk'
+  const _isBed = /\b(?:bed|bedroom|mattress|headboard)\b|床|卧室/i.test(lower);
+  const _isTerrace = /\b(?:terrace|balcony|rooftop)\b|露台|阳台|天台/i.test(lower);
+  const _canLie = !_isElevator && !_isBathtub;
+  const _surface = _isElevator ? 'elevator floor'
+    : _isCar ? _carSeatName
+    : _isBathtub ? 'bathtub edge'
+    : _isLoungeChair ? 'lounge chair'
+    : _isPool ? 'pool deck'
+    : _isOffice ? 'office desk'
     : _isDraftingTable ? 'drafting table'
-    : _isTable ? 'table edge'
-    : _isStudio ? 'seamless studio floor'
     : _isKitchen ? 'kitchen counter'
-    : _isSubway ? 'bench seat'
+    : _isStudio ? 'seamless studio floor'
+    : _isSubway ? 'subway car floor'
     : _isHall ? 'hall floor'
-    : /\b(?:terrace|balcony)\b|露台|阳台/i.test(lower) ? 'stone ledge'
-    : 'bed';
-  const _seat = _isOffice ? 'office chair'
+    : _isSofa ? 'sofa'
+    : _isBed ? 'bed'
+    : _isTerrace ? 'stone ledge'
+    : _isTable ? 'table edge'
+    : `${_loc} floor`;
+  const _seat = _isElevator ? ''
+    : _isCar ? _carSeatName
+    : _isBathtub ? 'bathtub rim'
+    : _isLoungeChair ? 'lounge chair'
+    : _isPool ? ''
+    : _isOffice ? 'office chair'
     : (_isDraftingTable || _isTable) ? 'stool'
     : _isSubway ? 'bench seat'
     : _isKitchen ? 'stool'
     : _isSofa ? 'sofa'
-    : 'bed edge';
-  const _wall = _isSubway ? 'steel pole' : 'wall';
-  const _floor = _isSubway ? 'subway car floor' : _isOffice ? 'office floor' : `${_loc} floor`;
+    : _isBed ? 'bed edge'
+    : '';
+  const _hasSeat = !!_seat;
+  const _wall = _isElevator ? 'elevator wall' : _isCar ? 'car door' : _isSubway ? 'steel pole' : _isBathtub ? 'bathtub edge' : _isPool ? 'poolside wall' : 'wall';
+  const _floor = _isElevator ? 'elevator floor' : _isCar ? 'car floor' : _isSubway ? 'subway car floor' : _isBathtub ? 'bathtub floor' : _isPool ? 'pool deck' : _isOffice ? 'office floor' : (_isBed && (_loc === 'bed' || _loc === 'wide bed')) ? 'floor' : `${_loc} floor`;
 
   const n = Math.max(6, shotCount);
   const cut1 = Math.max(2, Math.round(n * 0.25));
@@ -1484,19 +1627,27 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const out: string[] = [];
 
   if (twoWomen) {
+    const _twSeat = _seat || _floor;
+    const _twSeatEdge = _seat ? `${_seat} edge` : _wall;
+    const _twBack = _seat ? (_seat === 'bed edge' ? 'bed' : _seat) : _wall;
+    const _twSurface = _surface.replace(/^the\s+/i, '');
+    const _twFloorSurface = /floor/i.test(_twSurface);
+    const _twOver = _twFloorSurface ? `onto the ${_twSurface}` : `over the edge of the ${_twSurface}`;
     const beats = [
-      `At the ${_loc}, the two women face each other, kiss deeply, and peel away each other's clothing piece by piece; hands slide over hips and breasts, mouths meeting again. Camera: medium two-shot from the side, both bodies clearly separated.`,
-      `One woman leans back against the ${_seat === 'bed edge' ? 'bed' : _seat}, the other kisses down her neck and chest, then kneels between her open thighs and licks her slowly, hands holding her hips. Camera: side medium shot; the kneeling woman's shoulders stay between her thighs, no extra limbs.`,
+      _exposedFirstFrame
+        ? `At the ${_loc}, the two women face each other in the exact first-frame state from Picture 1; they kiss deeply, hands sliding over already exposed skin and waist while open garments stay as shown; no reset to fully clothed. ${_firstStateNote} Camera: medium two-shot from the side, both bodies clearly separated.`
+        : `At the ${_loc}, the two women face each other, kiss deeply, and peel away each other's clothing piece by piece; hands slide over hips and breasts, mouths meeting again. Camera: medium two-shot from the side, both bodies clearly separated.`,
+      `One woman leans back against the ${_twBack}, the other kisses down her neck and chest, then kneels between her open thighs and licks her slowly, hands holding her hips. Camera: side medium shot; the kneeling woman's shoulders stay between her thighs, no extra limbs.`,
       `She lies back on the ${_surface}, knees bent and open, while the other kneels between her legs and licks her deeper, one hand on her stomach; her head turns aside, breathing faster. Camera: three-quarter side view, both torsos and legs visible on the ${_surface}.`,
       `They shift into mutual oral 69 on the ${_surface}: one woman lies on her back with her head toward the other's hips; the second kneels reversed above her, facing her hips, thighs bracketing her head; both mouths between the other's thighs, hips rolling. Camera: three-quarter overhead side view, both bodies clearly separated.`,
       `They keep the 69 rhythm on the ${_surface}: the woman on top grinds down gently against the other's mouth, the one below grips her thighs and licks deeper; breath and hips stay synchronized. Camera: same side angle, no new limbs or wardrobe.`,
-      `One woman sits on the ${_seat} edge, braced on her hands, while the other kneels between her thighs and licks her, then presses two fingers inside and curls them upward. Camera: side medium shot; clear separation between the seated woman's legs and the kneeling woman's arms.`,
-      `The other woman settles on the ${_seat} and pulls her partner over her face; the standing woman straddles her head, knees outside her partner's head, hands braced on the ${_seat} back, hips rolling as the other licks her. Camera: side three-quarter view, both bodies fully supported and distinct.`,
+      `One woman sits on the ${_twSeatEdge}, braced on her hands, while the other kneels between her thighs and licks her, then presses two fingers inside and curls them upward. Camera: side medium shot; clear separation between the seated woman's legs and the kneeling woman's arms.`,
+      `The other woman settles on the ${_twSeat} and pulls her partner over her face; the standing woman straddles her head, knees outside her partner's head, hands braced on the ${_seat ? `${_seat} back` : _wall}, hips rolling as the other licks her. Camera: side three-quarter view, both bodies fully supported and distinct.`,
       `They move onto the ${_surface} for scissoring/tribbing: one lies back with one knee lifted, the other straddles her, their vulvas pressed together, hips grinding in shared rhythm, hands clasped. Camera: side view, bent legs and hips clearly separated.`,
-      `One woman puts on a strap-on; she bends the other forward over the edge of the ${_surface}, hands braced flat on top, feet planted on the ${_floor}, and enters her from behind. Camera: side three-quarter view; both torsos separated, no overlapping limbs.`,
+      `One woman puts on a strap-on; she bends the other forward ${_twOver}, hands braced flat on top, feet planted on the ${_floor}, and enters her from behind. Camera: side three-quarter view; both torsos separated, no overlapping limbs.`,
       `Strap-on rhythm from behind at the ${_surface}: the receiving woman pushes back into each stroke, the other holds her hips; then the receiving woman sinks to her knees in front of the seated partner and takes the strap-on deep into her throat, lips stretched around the base, nose close to the harness. Camera: side medium shot, both positions clearly supported.`,
       `Close on the kneeling woman's mouth and throat as she takes the strap-on deep, pulls back to the head, then takes it fully again; the seated woman's hand rests on the back of her head, legs still open. Camera: side medium close-up, no extra limbs; same position.`,
-      `Strap-on insertion close-up from the side at the ${_surface}: the harness shaft sliding into the receiving woman from behind, her hands gripping the ${_surface} edge, the other woman's hands on her hips; keep her feet on the ${_floor}. No full-body view in this close-up.`,
+      `Strap-on insertion close-up from the side at the ${_surface}: the harness shaft sliding into the receiving woman from behind, her hands gripping the ${_twFloorSurface ? _twSurface : `${_twSurface} edge`}, the other woman's hands on her hips; keep her feet on the ${_floor}. No full-body view in this close-up.`,
     ];
     const afterglow = `Afterglow in the exact same place: both women lie still on the ${_surface}, chests heaving, hands resting on each other, no new act and no reset.`;
     const out2 = [src];
@@ -1510,28 +1661,89 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   }
 
   if (solo) {
-    const soloBeats = [
-      `Standing against the wall of the same ${_loc}: her own hand slides down her stomach and between her thighs, hips pushing back, head turned over her shoulder.`,
-      `She sinks to her knees on the ${_loc} floor, thighs apart, her own fingers circling her clit then sliding inside, back arching.`,
-      `She lies back on the ${_loc} floor, legs spread wide, her own fingers working her clit and entrance, breasts rising with each breath.`,
-      `Side-lying with one leg lifted: her own hand reaches between her thighs, fingers curling inside, the other hand gripping her breast.`,
-      `She kneels and presses a small vibrator to her clit, then sinks it in, riding it with her hips, mouth open.`,
-      `On all fours, she reaches back with her own hand to finger herself, then presses the same vibrator in from behind, hips rocking.`,
-      `Sitting on the edge of the ${_loc} surface, she presses the vibrator to her clit, thighs trembling, free hand clawing the edge.`,
-      `Standing on one leg with the other foot raised, she works the vibrator over her clit, hips bucking, breath breaking.`,
-      `She lies on her side and rocks two fingers deep, thumb circling her clit, toes curling against the ${_loc} floor.`,
-      `She straddles a cushion on the ${_loc} floor and grinds down, back arched, one hand braced behind her.`,
-      `Close on her hand between her thighs: wet fingers sliding in and out, wrist flexing, skin glistening.`,
-      `She rolls onto her stomach, hips lifted, one hand reaching back between her legs, face pressed to the floor.`,
-      `She sits against the headboard, legs open, working the vibrator in slow circles while the other hand pulls her nipple.`,
-      `She turns onto all fours again, the vibrator held between her thighs, hips rocking back and forth.`,
-      `Her thighs clamp around her own hand, body curling forward, breath breaking into a moan.`,
-      `She lies back and speeds up, fingers a blur, hips lifting off the floor, breasts shaking.`,
-      `First squirting climax: clear fluid gushes around her fingers/vibrator, splashing her thighs and the ${_loc} floor.`,
-      `Second wet aftershock: a thinner stream runs down her wrist as she keeps circling, thighs soaking.`,
-      `Afterglow: wet thighs and slick floor in frame, chest heaving, toy resting against her, skin flushed, eyes dazed.`,
+    const _soloSurfaceName = _surface.replace(/^the\s+/i, '');
+    const _soloGrip = _isElevator ? _wall : _hasSeat ? _seat : _floor;
+    const _soloTop = /\bblouse\b/i.test(lower) ? 'blouse'
+      : /\bshirt\b/i.test(lower) ? 'shirt'
+      : /\b(?:top|sweater|hoodie|jacket|coat|blazer|bra|lingerie|bodysuit|leotard|robe|kimono|yukata|dress|gown)\b/i.exec(lower)?.[0]?.toLowerCase() || 'top';
+    const _soloBottom = /\bpencil skirt\b/i.test(lower) ? 'pencil skirt'
+      : /\b(?:miniskirt|skirt)\b/i.test(lower) ? 'skirt'
+      : /\b(?:jeans|trousers|pants)\b/i.test(lower) ? 'trousers'
+      : /\b(?:shorts|leggings)\b/i.test(lower) ? 'shorts'
+      : /\b(?:panties|thong|underwear)\b/i.test(lower) ? 'panties'
+      : 'lower garment';
+    const _soloDress = /\b(?:dress|gown)\b/i.test(lower);
+    const _soloNudeFirst = _fullyNudeFirstFrame;
+    const _soloPartialFirst = _partiallyNudeFirstFrame;
+    const _soloPrepClothed = [
+      `She keeps the Picture 1 pose in the ${_loc}, her eyes on the camera as her fingers find the fastening of her ${_soloDress ? _soloTop : _soloTop}; she slowly works it open, breathing deeper.`,
+      _soloDress
+        ? `She slides the ${_soloTop} off her shoulders and lets it fall to the ${_floor}; her bare shoulders and chest are revealed, no other person enters frame.`
+        : `She pushes the ${_soloTop} off her shoulders and lets it fall to the ${_floor}; she hooks her thumbs into the waistband of her ${_soloBottom} and eases it down her legs, breathing deeper.`,
+      _soloDress
+        ? `She steps out of the ${_soloTop}, now fully nude in the same ${_loc}; she runs both hands from her collarbone over her breasts and stomach, no other person in frame.`
+        : `She steps out of her ${_soloBottom} and lets it pool on the ${_floor}; she is now fully nude in the same ${_loc}, no other person in frame.`,
+      `She cups her breasts with both hands, thumbs circling her nipples, then slides one hand down her stomach toward her inner thigh while her hips shift against the ${_wall}.`,
+      `She leans back against the ${_wall}, one knee bending outward, and lets her fingertips trace her inner thigh without touching herself yet; her breath catches.`,
+      `She turns slightly toward the camera, spreading her feet on the ${_floor}, and lets her hand move between her thighs; her eyes flutter closed.`,
+      `She braces one hand on the ${_wall} and rolls her hips against her own fingers, head tipped back, breath breaking into a soft sound.`,
+      `She slides down the ${_wall} to sit on the ${_floor}, knees bent apart, one hand still working between her legs.`,
     ];
-    return [src, ...soloBeats].slice(0, n);
+    const _soloPrepPartial = [
+      `She keeps the Picture 1 pose in the ${_loc} and the exact first-frame state from the image; she traces the skin already exposed in Picture 1 while the remaining garment stays exactly where it is, no reset and no new clothing. ${_firstStateNote}`,
+      `She shifts her hips against the ${_wall}, one hand sliding from her bare skin down toward her inner thigh, breathing deeper; the first-frame garment stays exactly in place.`,
+      `She leans back, keeps the same partially dressed look from Picture 1, and lets her hand move between her thighs; her eyes flutter closed.`,
+      `She braces one hand on the ${_wall}, rolls her hips against her own fingers, and keeps the same ${_loc} and first-frame wardrobe state.`,
+    ];
+    const _soloPrepNude = [
+      `She is already fully nude in Picture 1; keeping the first-frame pose in the ${_loc}, she cups her breasts and passes her thumbs over her nipples, then slides one hand down her stomach. ${_firstStateNote}`,
+      `She leans back against the ${_wall}, one knee bending outward, fingertips tracing her inner thigh before moving between her legs; her breath deepens.`,
+      `She braces one hand on the ${_wall} and rolls her hips against her own fingers, head tipped back, eyes on the camera.`,
+      `She slides down the ${_wall} to sit on the ${_floor}, knees bent apart, one hand working between her thighs.`,
+      `She turns onto her side on the ${_floor}, one leg bent up, her hand moving in slow circles; her other hand rests on her breast.`,
+      `She arches her back against the ${_wall}, two fingers curling inside while her thumb circles her clit.`,
+      `She lets her thighs fall open, breathing faster, and speeds her fingers without changing the image angle.`,
+      `She presses the heel of her palm against her clit and rocks her hips, mouth falling open.`,
+    ];
+    const _soloTouch = [
+      `She slides her middle finger between her folds, gathers wetness, then circles her clit in slow, steady strokes; her hips lift slightly from the ${_floor}.`,
+      `She adds a second finger, pressing gently inside and curling upward while her thumb keeps circling; her back arches, breath quickening.`,
+      `She rocks her hand in a steady rhythm, fingers sliding in and out, wrist pressing against her clit; her thighs tremble.`,
+      `Close on her hand between her thighs: slick fingers sliding in and out, wrist flexing, skin glistening; her breathing breaks into soft moans.`,
+      `She spreads her knees wider and moves her fingers faster, the heel of her hand grinding against her clit; her head tips back.`,
+      `She slows for one breath, then curls her fingers deeper and holds the pressure while her hips circle; her thighs clamp around her wrist.`,
+      `She uses her free hand to roll her nipple, pulling lightly, while the fingers of her other hand keep a quick rhythm below.`,
+      `Close on her face and hand: eyes fluttering, mouth open, hair sticking to her cheek as she works herself faster.`,
+      `She leans forward over her knees, fingers working deeper while her hips rock; her breathing uneven and wet.`,
+      `She leans back against the ${_wall}, spreads her knees, and moves two fingers in and out while her thumb presses circles on her clit.`,
+      `She braces one hand on the ${_soloGrip} and lifts her hips, grinding against her palm while her fingers curl deeper.`,
+      `She keeps the same single-woman framing and quickens the rhythm, fingers slick and wrist turning, breath catching on each stroke.`,
+    ];
+    const _soloBuild = [
+      `Her hips roll faster against her hand, thighs shaking, breath breaking into a moan; she keeps the same ${_loc} and camera angle.`,
+      `Close on her clit and fingers: slick skin, quick circles, fingers curling inside; her stomach tightens and she gasps.`,
+      `She pulls her hand away for a beat, chest rising, then slides it back between her legs and presses two fingers deeper, chasing the edge.`,
+      `Her thighs clamp around her wrist and she rocks in short, urgent movements, mouth open, eyes unfocused.`,
+      `She braces one hand behind her on the ${_soloGrip} and lifts her hips, grinding against her palm while her fingers curl.`,
+      `She arches against the ${_wall}, one leg bent up, body tightening as the rhythm turns sharp and uneven.`,
+      `She holds the angle, keeps her fingers deep, and circles her clit with her thumb until her breath breaks.`,
+      `She trembles on the edge, hips bucking, a low moan escaping as she tilts her hips up toward her hand.`,
+      `Her fingers speed up in a tight rhythm; her thighs tense and a visible shudder runs through her stomach.`,
+      `She bites her lip, keeps her hand steady and presses her thumb hard against her clit, breathing in short gasps.`,
+    ];
+    const _pickSolo = (arr: string[], count: number) => Array.from({ length: count }, (_, i) => arr[i % arr.length]);
+    const _prep = _soloNudeFirst ? _soloPrepNude : _soloPartialFirst ? _soloPrepPartial : _soloPrepClothed;
+    const _inner = Math.max(3, n - 3);
+    const _prepMin = _exposedFirstFrame ? 1 : 3;
+    const _prepCount = Math.max(Math.min(_prep.length, _prepMin), Math.min(_prep.length, Math.round(_inner * 0.28)));
+    const _rest = Math.max(2, _inner - _prepCount);
+    const _touchCount = Math.max(1, Math.round(_rest * 0.62));
+    const _buildCount = Math.max(1, _rest - _touchCount);
+    const _climax = `Her climax breaks through her: thighs clamp around her hand, back arches, breath turns into a shaking cry and clear fluid gushes down her fingers to the ${_floor}; the same single woman and same ${_loc}.`;
+    const _after = _canLie
+      ? `Afterglow in the exact same position and location: she lies still on the ${_soloSurfaceName}, chest heaving, wet fingers resting against her thigh, eyes half closed; no new person, no reset.`
+      : `Afterglow in the exact same position and location: she sits still on the ${_floor} with her back against the ${_wall}, chest heaving, wet fingers resting against her thigh, eyes half closed; no new person, no reset.`;
+    return [src, ..._pickSolo(_prep, _prepCount), ..._pickSolo(_soloTouch, _touchCount), ..._pickSolo(_soloBuild, _buildCount), _climax, _after].slice(0, n);
   }
   const pick = (pairs: Array<[string, RegExp]>): string => {
     for (const [name, re] of pairs) if (re.test(lower)) return name;
@@ -1540,12 +1752,14 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const isPen = /\b(?:thrust\w*|penetrat\w*|fuck\w*|insert\w*|cock|penis|riding|from behind|enters? her|pounds?)\b/i.test(lower);
   const pose = pick([
     ['piledriver', /pile[- ]?driver|knees folded toward her shoulders|legs (?:are )?raised and folded/],
-    ['reverse_cowgirl', /reverse cowgirl/],
-    ['cowgirl', /cowgirl|rides him|straddles him/],
-    ['prone', /prone bone|face down|flat on her stomach/],
-    ['doggy', /doggy|from behind|all fours|kneeling/],
-    ['missionary', /missionary|on her back/],
-    ['standing', /pinned against|against the (?:pole|wall)|standing pressed|chest to chest/],
+    ['reverse_cowgirl', /reverse cowgirl|riding him backwards|facing away[^.]{0,60}(?:riding|straddling|on his lap)/],
+    ['cowgirl', /cowgirl|rides? (?:him|his)|straddles? (?:him|his)|sits? astride/],
+    ['prone', /prone bone|prone[^.]{0,30}(?:behind|entry|sex)|face[- ]down|flat on her stomach|lying on her stomach/],
+    ['bentStanding', /bent over[^.]{0,80}(?:thrust|behind|enters?|from behind)|bends? forward[^.]{0,80}(?:hands?|palms?)[^.]{0,40}(?:wall|surface)/],
+    ['doggy', /doggy|from behind|all fours|on her hands and knees|kneel(?:s|ing)? behind/],
+    ['missionary', /missionary|reclin(?:e|es|ed|ing)|lies? back|lying back|on her back|spread (?:her )?thighs|spread[- ]eagled|kneel(?:s|ing)? between (?:her )?(?:spread )?thighs|between her spread thighs/],
+    ['standing', /pinned against|against the (?:pole|wall)|standing pressed|chest to chest|standing[^.]{0,60}(?:thrust|enters?|behind)/],
+    ['lifted', /lift(?:s|ed|ing)? (?:her|one of her) legs?|leg (?:wrapped|hooked) around his (?:hip|waist)/],
     ['manual', /hand (?:slides|between)|fingers? (?:her|between)|stroke between her thighs/],
   ]);
   const second: Record<string, string> = {
@@ -1588,126 +1802,229 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   // 初见衣着 → 亲吻/脱衣 → 男给女口交（舔阴）→ 女给男口交/深喉 → 多姿势插入 → 口爆或内射收尾。
   // 每一镜只做一件事，并在下一镜明确时间/位置延续，避免 1 镜内反复跳跃。
   const _isSexual = /(?:\bsex\b|nude|naked|penetrat|cowgirl|reverse cowgirl|riding|rides?\s+(?:him|his)|inside her|arousal|thrust|oral|blowjob|cock|penis|vagina|pussy|\bbra\b|panties|lingerie|fishnet|stockings|garter|bodysuit|leotard|bikini|cum|fuck)/i.test(lower);
-  const _adultArc = adult || _isSexual || imageHasPenetration;
+  const _adultArc = adult || _isSexual || _rawPenetration || imageHasPenetration;
   if (maleMode && _adultArc) {
-    const _wideCam = 'Camera: three-quarter side view, both bodies and their supporting surfaces visible from head to knees, torsos separated with clear space at the hips and no overlapping limbs.';
+    // 首帧有衣物时，先把图片提示词里“已经在插入”的句子改成贴身站立/前戏状态，
+    // 否则 H3 会按原始句子直接生成穿着衣服的插入画面。
+    const _clothedSrc = imageSexStarted ? src : src
+      .replace(/(\bas\s+a\s+man[^.]{0,140}?)\b(?:thrusts?|fucks?|pounds?|penetrat\w*|enters?|railing|rails?)\s+(?:into\s+)?her\b/gi, '$1 stands close to her')
+      .replace(/\b(?:thrusts?|fucks?|pounds?|penetrat\w*|enters?)\s+(?:into\s+)?her(\s+from behind)?\b/gi, 'stands close to her')
+      .replace(/\b(?:is|are|was|were|being)\s+(?:thrusting|fucking|pounding|penetrating|railing)\s+(?:into\s+)?her\b/gi, 'stands close to her')
+      .replace(/\b(?:inside her|deep inside her|buried (?:in|inside) her|joined)\b/gi, 'close against her')
+      .replace(/\b(?:cock|penis|shaft)\s+(?:is\s+)?(?:inside|buried in|thrusting into)\s+her\b/gi, 'his body close against hers')
+      .replace(/\b(?:creampie|visible trickle[^.]*|cum\s+(?:inside|dripping|seeping)[^.]*)/gi, '')
+      .replace(/\s+/g, ' ').replace(/\s+([,.])/g, '$1').trim();
     const _manAlreadyInImage = /\b(?:man|he|his|him|male)\b/i.test(lower);
     const _surfaceName = _surface.replace(/^the\s+/i, '');
-    const _isFloorSurface = /floor/i.test(_surfaceName);
-    const _againstSurface = _isFloorSurface ? `on the ${_surfaceName}` : `against the edge of the ${_surfaceName}`;
-    const _braceNoun = _isFloorSurface ? _surfaceName : `edge of the ${_surfaceName}`;
+    const _isFloorSurface = /floor|pool deck/i.test(_surfaceName);
+    const _supportPhrase = _surfaceName === _floor ? _surfaceName : `${_surfaceName} and ${_floor}`;
+    const _wideCam = `Camera: three-quarter side view, both bodies and the supporting ${_supportPhrase} clearly visible from head to knees; each person's torso and hips stay naturally aligned, weight stays supported on the ${_supportPhrase}, and any touching points are clear and physically plausible; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet.`;
+    const _againstSurface = _isElevator ? `against the ${_wall}` : _isFloorSurface ? `on the ${_surfaceName}` : _surfaceName.endsWith('edge') ? `against the ${_surfaceName}` : `against the ${_surfaceName}`;
+    const _braceNoun = _isElevator ? _wall : _isFloorSurface ? _surfaceName : _surfaceName.endsWith('edge') ? _surfaceName : `edge of the ${_surfaceName}`;
+    const _gripPlace = _isElevator ? _wall : _surfaceName;
+    const _hipsEdge = _isFloorSurface || _isElevator ? 'hips raised' : 'hips at the edge';
     const _topName = /\bblouse\b/i.test(lower) ? 'blouse' : /\bshirt\b/i.test(lower) ? 'shirt' : /\bdress\b/i.test(lower) ? 'dress' : 'top';
     const _bottomName = /\bpencil skirt\b/i.test(lower) ? 'pencil skirt' : /\bskirt\b/i.test(lower) ? 'skirt' : /\bdress\b/i.test(lower) ? 'dress' : /\b(?:trousers|pants)\b/i.test(lower) ? 'trousers' : /\bshorts\b/i.test(lower) ? 'shorts' : 'outfit';
+    const _bottomLabel = _bottomName === 'outfit' ? 'remaining lower garment' : `her ${_bottomName}`;
     const _undress = _bottomName === 'dress'
-      ? `he pulls her dress up over her hips and lifts it off over her head`
-      : `he pushes the open ${_topName} off her shoulders and lets it fall, then hooks his fingers into her ${_bottomName} and slides it down her legs while she steps out of it`;
+      ? `he pulls her ${_topName === 'dress' ? 'dress' : _topName} up over her hips and lifts it off over her head`
+      : `he pushes the open ${_topName} off her shoulders and lets it fall, then hooks his fingers into the waistband of ${_bottomLabel} and slides it down her legs while she steps out of it`;
     const _nudeNote = '';
-    const _stateNote = imageHasPenetration
-      ? 'Clothing and nudity state stay exactly as in Picture 1; do not reset or add garments.'
+    const _stateNote = (imageSexStarted || _exposedFirstFrame)
+      ? _firstStateNote
       : _nudeNote;
     let _hash = 0;
     for (let ci = 0; ci < lower.length; ci++) _hash = ((_hash * 31) + lower.charCodeAt(ci)) >>> 0;
-    const _finishMode: 'oral' | 'creampie' = /(?:口爆|颜射|吞精|cum in (?:her )?mouth|oral finish|finishes? in (?:her )?mouth)/i.test(lower)
+    const _finishHint = `${lower}\n${String(themeHint || '').toLowerCase()}`;
+    const _finishMode: 'oral' | 'creampie' = /(?:口爆|颜射|吞精|cum in (?:her )?mouth|oral finish|finishes? in (?:her )?mouth)/i.test(_finishHint)
       ? 'oral'
-      : /(?:内射|中出|creampie|finish inside|finishes? inside)/i.test(lower)
+      : /(?:内射|中出|creampie|finish inside|finishes? inside)/i.test(_finishHint)
         ? 'creampie'
         : (_hash % 2 === 0 ? 'oral' : 'creampie');
 
-    const _startPose = imageHasPenetration ? (pose || 'missionary') : '';
-    const _poseOrder: Record<string, string[]> = {
-      cowgirl: ['doggy', 'missionary', 'prone'],
-      reverse_cowgirl: ['cowgirl', 'doggy', 'missionary'],
-      doggy: ['missionary', 'cowgirl', 'prone'],
-      missionary: ['doggy', 'cowgirl', 'prone'],
-      standing: ['doggy', 'missionary', 'cowgirl'],
-      prone: ['doggy', 'missionary', 'cowgirl'],
-      piledriver: ['missionary', 'doggy', 'cowgirl'],
+    const _standingPool = ['standing', 'bentStanding', 'lifted'];
+    const _poseAllowed = (p: string): boolean => {
+      if (_isElevator) return _standingPool.includes(p);
+      if (_isCar) return ['missionary', 'cowgirl', 'reverse_cowgirl', 'doggy', 'prone'].includes(p);
+      if (_isBathtub) return p === 'cowgirl' || p === 'reverse_cowgirl';
+      if (_isPool && !_isLoungeChair) return ['missionary', 'doggy', 'prone'].includes(p);
+      if ((p === 'cowgirl' || p === 'reverse_cowgirl') && !_hasSeat) return false;
+      if (p === 'doggy' || p === 'missionary' || p === 'prone' || p === 'piledriver') return _canLie;
+      return true;
     };
-    const _alt = (_poseOrder[_startPose] || ['doggy', 'missionary', 'cowgirl'])
-      .filter((p) => p !== _startPose)
-      .slice(0, 3);
-    const _poseA = _alt[0] || 'doggy';
-    const _poseB = _alt[1] || 'missionary';
+    const _defaultPool = _isElevator
+      ? _standingPool
+      : _isCar
+        ? ['missionary', 'cowgirl', 'reverse_cowgirl', 'doggy', 'prone'].filter(_poseAllowed)
+      : _isBathtub
+        ? ['cowgirl', 'reverse_cowgirl']
+        : _isLoungeChair
+          ? ['cowgirl', 'reverse_cowgirl', 'missionary', 'doggy', 'prone'].filter(_poseAllowed)
+          : _isPool
+            ? ['missionary', 'doggy', 'prone'].filter(_poseAllowed)
+            : ['doggy', 'missionary', 'cowgirl', 'prone', 'reverse_cowgirl'].filter(_poseAllowed);
+    const _poseOrder: Record<string, string[]> = _isLoungeChair
+      ? {
+        cowgirl: ['reverse_cowgirl', 'missionary', 'doggy'],
+        reverse_cowgirl: ['cowgirl', 'missionary', 'doggy'],
+        missionary: ['cowgirl', 'reverse_cowgirl', 'doggy'],
+        doggy: ['cowgirl', 'reverse_cowgirl', 'missionary'],
+        prone: ['missionary', 'cowgirl', 'reverse_cowgirl'],
+        standing: ['cowgirl', 'missionary', 'doggy'],
+        bentStanding: ['cowgirl', 'missionary', 'doggy'],
+        lifted: ['cowgirl', 'missionary', 'reverse_cowgirl'],
+        piledriver: ['cowgirl', 'missionary', 'doggy'],
+      }
+      : {
+        cowgirl: ['doggy', 'missionary', 'prone'],
+        reverse_cowgirl: ['cowgirl', 'doggy', 'missionary'],
+        doggy: ['missionary', 'cowgirl', 'prone'],
+        missionary: ['doggy', 'cowgirl', 'prone'],
+        standing: ['doggy', 'missionary', 'cowgirl'],
+        bentStanding: ['missionary', 'doggy', 'cowgirl'],
+        lifted: ['bentStanding', 'standing', 'missionary'],
+        prone: ['doggy', 'missionary', 'cowgirl'],
+        piledriver: ['missionary', 'doggy', 'cowgirl'],
+      };
+    const _rawStartPose = imageHasPenetration ? (pose || '') : '';
+    const _startPose = _poseAllowed(_rawStartPose) ? _rawStartPose : '';
+    const _fallbackPool = _defaultPool.length ? _defaultPool : _standingPool;
+    const _alt = (_startPose ? (_poseOrder[_startPose] || _fallbackPool) : _defaultPool)
+      .filter((p) => p !== _startPose && _poseAllowed(p));
+    const _poseA = _alt[0] || _fallbackPool.find((p) => p !== _startPose) || _fallbackPool[0];
+    const _poseB = _alt.find((p) => p !== _poseA && _poseAllowed(p)) || _poseA;
     const _poseLabel: Record<string, string> = {
-      doggy: 'from behind', missionary: 'in missionary', cowgirl: 'in cowgirl',
-      reverse_cowgirl: 'in reverse cowgirl', standing: 'standing', prone: 'prone from behind',
+      doggy: 'from behind', missionary: 'missionary', cowgirl: 'cowgirl',
+      reverse_cowgirl: 'reverse cowgirl', standing: 'standing', bentStanding: 'standing from behind against the wall', lifted: 'standing with one leg lifted', prone: 'prone from behind',
     };
+    const _kneelSupport = _isFloorSurface ? _surfaceName : _floor;
     const _adultPos: Record<string, { enter: string; rhythm: string }> = {
       doggy: {
-        enter: `She bends forward and plants both palms flat on the ${_surfaceName}, hips at the edge and feet planted on the ${_floor}; he stands behind her with feet shoulder-width apart, hands on her hips, and enters her from behind. ${_stateNote} ${_wideCam}`,
-        rhythm: `He holds her hips and drives into her from behind in a steady rhythm, pulling her back into each thrust while she braces on the ${_surfaceName}; her back arches and her breasts sway. ${_stateNote} Camera: slightly closer rear three-quarter angle, both bodies and the supporting ${_surfaceName} visible; no cut.`,
+        enter: `He guides her onto her hands and knees on the ${_surfaceName}, facing away from him, hips raised; he settles behind her on the ${_kneelSupport} and enters her from behind in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He holds her hips and drives into her from behind in a steady rhythm, pulling her back to meet each thrust while she braces on the ${_surfaceName}; her back arches and her breasts sway. ${_stateNote} Camera: three-quarter rear view, both bodies and the supporting ${_surfaceName} visible; no cut.`,
       },
       missionary: {
-        enter: `She lies back on the ${_surfaceName} with her head away from the edge, hips at the edge, knees bent and thighs apart, feet flat on the ${_surfaceName}; he stands between her legs with both feet on the ${_floor}, braces his hands beside her ribs and enters her in missionary. ${_stateNote} ${_wideCam}`,
-        rhythm: `He keeps a steady missionary rhythm on the ${_surfaceName}; she braces one hand on the surface and hooks her other arm around his neck, arching her back as his hips meet hers. ${_stateNote} Camera: three-quarter side medium close-up, both bodies and the supporting ${_surfaceName} visible; no cut.`,
+        enter: `He guides her onto her back on the ${_surfaceName}, knees bent and thighs apart; he kneels between her thighs on the ${_kneelSupport} and enters her in missionary in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He braces above her and rocks into her in a steady missionary rhythm, his hips meeting hers while she grips the ${_braceNoun} with one hand and arches her back. ${_stateNote} ${_wideCam}`,
       },
       cowgirl: {
-        enter: `He sits back on the ${_seat} with feet planted on the ${_floor} and knees apart; she straddles his lap facing him, knees outside his thighs, hands on his shoulders, and lowers onto him in cowgirl. ${_stateNote} ${_wideCam}`,
-        rhythm: `She rides him upright in cowgirl, hips rolling and lifting while he sits on the ${_seat} and holds her waist; her knees stay outside his thighs. ${_stateNote} ${_wideCam}`,
+        enter: `He sits back on the ${_seat || _floor} with his feet planted on the ${_floor}; she straddles his lap facing him, hands on his shoulders, and lowers onto his shaft in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `She rides him upright in cowgirl, hips rolling and lifting while he rests his hands on her waist; her knees stay outside his thighs and her hands stay on his shoulders. ${_stateNote} ${_wideCam}`,
       },
       reverse_cowgirl: {
-        enter: `He sits back on the ${_seat}; she straddles his lap facing away from him, back against his chest, knees outside his thighs, hands braced on his knees, and sinks onto him in reverse cowgirl. ${_stateNote} ${_wideCam}`,
-        rhythm: `She rides him facing away in reverse cowgirl, back arched against his chest, hips rolling while he sits on the ${_seat} and guides her waist. ${_stateNote} ${_wideCam}`,
+        enter: `He sits back on the ${_seat || _floor} with his feet planted on the ${_floor}; she turns her back to him and lowers onto his lap facing away, hands braced on his knees, in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `She rides him facing away in reverse cowgirl, back arched against his chest, hips rolling while he holds her waist; her knees stay outside his thighs. ${_stateNote} ${_wideCam}`,
       },
       standing: {
-        enter: `She faces the ${_wall} and braces both palms on it; he stands close behind, one hand on her hip, lifts her near leg with the other and enters her standing. ${_stateNote} ${_wideCam}`,
-        rhythm: `He drives upward into her against the ${_wall}; she keeps both palms planted and one foot on the ${_floor}, the lifted leg shaking around his hip. ${_stateNote} ${_wideCam}`,
+        enter: `She stands facing the ${_wall} and braces both palms on it; he steps close behind her, lifts one of her legs to his hip and enters her standing in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He drives upward into her against the ${_wall} while she keeps both palms planted and one foot on the ${_floor}; his arm supports her lifted thigh. ${_stateNote} ${_wideCam}`,
+      },
+      bentStanding: {
+        enter: `She stands facing the ${_wall}, bends forward and braces both palms on it; he steps behind her on the ${_floor}, holds her hips and enters her from behind in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He holds her hips and drives into her from behind while she keeps both palms braced on the ${_wall} and both feet planted on the ${_floor}; her back arches. ${_stateNote} Camera: rear three-quarter view, both bodies and the ${_floor} visible.`,
+      },
+      lifted: {
+        enter: `He faces her against the ${_wall} and lifts one of her legs to his hip; she braces back against the ${_wall} with arms around his shoulders and one foot on the ${_floor}, and he enters her standing in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He supports her raised thigh and thrusts steadily while her back stays against the ${_wall}, one foot on the ${_floor}, her arms around his shoulders. ${_stateNote} ${_wideCam}`,
       },
       prone: {
-        enter: `She lies face-down on the ${_surfaceName}, head turned to one side, hips at the edge and lifted slightly; he kneels behind her on the ${_floor} with knees wide and enters her from behind. ${_stateNote} ${_wideCam}`,
-        rhythm: `He keeps a deep prone rhythm from behind, one hand on her lower back, the other braced on the ${_surfaceName}; her fingers grip the ${_braceNoun}. ${_stateNote} ${_wideCam}`,
+        enter: `She lies face-down on the ${_surfaceName}, head turned to one side, hips slightly raised; he kneels on the ${_kneelSupport} behind her and enters her from behind in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He keeps a deep prone rhythm from behind, one hand on her lower back and the other braced on the ${_surfaceName}; her fingers grip the ${_braceNoun}. ${_stateNote} ${_wideCam}`,
+      },
+      piledriver: {
+        enter: `She lies back on the ${_surfaceName} with her hips at the edge and legs folded toward her shoulders; he stands between her hips on the ${_floor} and enters her in a piledriver in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He holds her hips at the edge and thrusts steadily in the piledriver while her shoulders stay supported on the ${_surfaceName} and her legs rest against his chest. ${_stateNote} ${_wideCam}`,
       },
     };
 
-    const _opening = `${src} The image is the exact opening frame: same pose, same clothing, same ${_loc}, same lighting. ${_manAlreadyInImage ? 'The man is already beside her and keeps his current position.' : 'The adult man steps into frame from the side, his hand finding her waist.'} Camera starts on the Picture 1 framing and holds one continuous push-in as they face each other; her clothing stays exactly as in Picture 1, no undressed or nude state yet.`;
-    const _foreplay1 = `He steps into the two-shot, slides one hand around her waist and kisses her deeply, his other hand unbuttoning her ${_topName} from the top down while she grips his shoulders and leans into him, breathing faster. ${_wideCam} Same ${_loc}; her clothing is opening but is still on, and the first-frame pose flows directly into this touch without a reset.`;
-    const _foreplay2 = `${_undress}; she pulls at his shirt and trousers until they fall away too. Both are fully nude; no clothing remains on either body, and both stay that way for every later shot. They kiss and press together beside the ${_surfaceName}, hands moving over bare shoulders, waist, hips and breasts; her breath catches at his neck. ${_wideCam} Same ${_loc}.`;
-    const _cunni1 = `He sinks to his knees in front of her, presses her back until she braces ${_againstSurface}, and guides one of her thighs over his shoulder so it rests there. He kisses her inner thigh, then licks slowly from her entrance up to her clit, tongue flat and deliberate; one hand grips her hip while the other steadies her raised thigh. Camera: low three-quarter side medium close-up, his head between her thighs, her braced hand and raised leg visible, both bodies physically distinct. She looks down at him, lips parted, breath hitching. ${_stateNote}`;
-    const _cunni2 = `Same position and same continuous action: he circles her clit with the tip of his tongue, then slides two fingers inside her and curls them while his mouth stays on her; wet sounds and her hips roll against his mouth. Her free hand grips the ${_braceNoun}, head tipped back, breathing faster. Camera: closer side angle on the same two bodies, his shoulders between her thighs, her hand and raised leg clearly positioned; no position change and no cut. ${_stateNote}`;
-    const _cunni1Pen = `He slows and withdraws, then slides down her body to his knees; he presses her back until she braces ${_againstSurface}, guides one of her thighs over his shoulder and kisses her inner thigh before licking slowly from her entrance up to her clit, tongue flat and deliberate. Camera: low three-quarter side close-up, his head between her thighs, her braced hand visible; one continuous change from the previous position. ${_stateNote}`;
-    const _fellatio1 = `He rises and she slides down onto her knees in front of him on the ${_floor}; she takes the base of his shaft in one hand, licks slowly from the shaft to the head, then closes her lips around him and takes him into her mouth. He rests one hand on the back of her head without pushing yet. Camera: side medium shot, both bodies, her knees on the ${_floor} and his feet planted, the ${_surfaceName} behind them; single continuous setup. ${_stateNote}`;
-    const _fellatio2 = `Same kneeling position: she looks up at him while taking his shaft deeper, lips stretched around it, tongue working the underside, saliva shining on her chin; he gathers her hair in one hand and gently guides her head as she deep-throats, nose close to his lower abdomen, then pulls back to the head before taking him deep again. Camera: side medium close-up, his hand in her hair, her mouth and eyes, his hips and her shoulders in frame; no cut and no position change. ${_stateNote}`;
-    const _oralTransition = `He withdraws and steadies her shoulder; she sinks onto her knees in front of him on the ${_floor}, takes his shaft in one hand and guides it back into her mouth, keeping her lips sealed around him. Same ${_loc}, both fully nude. Camera: side medium shot, both bodies and the ${_floor} visible; one continuous setup, no position jump. ${_stateNote}`;
-    const _oralDeep = `Same kneeling oral position: she takes him deep into her throat, hollows her cheeks and works her tongue along the underside, one hand braced on his thigh; he gathers her hair and guides her rhythm without forcing. Camera: side medium close-up, her mouth, eyes and his hand in her hair, his hips and her shoulders in frame; no cut. ${_stateNote}`;
-    const _oralFinish = `Same kneeling position: his hips tense and he finishes in her mouth with a deep oral release; she keeps her lips sealed around him, swallows with a soft breath, then pulls back to the head, cum visible on her tongue and lower lip as she looks up at him. Camera: side medium close-up, her mouth, his shaft and his hand in her hair visible, continuous motion through the finish; no position change. ${_stateNote}`;
-    const _creamBuildup1 = `Same ${_poseLabel[_poseB]} position on the ${_surfaceName}: his strokes shorten into deep, firm thrusts, their breaths quickening, her fingers gripping him as the rhythm builds toward climax. Camera: three-quarter side medium close-up, both bodies and their supporting surface visible; continuous motion, no new position. ${_stateNote}`;
-    const _creamBuildup2 = `Same position continues: he keeps his hips flush and drives in slow, deep strokes, one hand braced beside her head, the other holding her hip; she tightens around him, eyes closing, breath breaking as he nears the edge. Camera: same side medium close-up, no cut, no position change. ${_stateNote}`;
-    const _creampieFinish = `Same ${_poseLabel[_poseB]} position: he stays buried inside her and finishes with a deep creampie, his hips pressing flush against hers; she tightens around him and trembles through her orgasm, a visible trickle of cum seeping from where they are joined. Camera: side medium close-up, both bodies and the supporting ${_surfaceName} visible, continuous motion into the final moment; no cut and no position change. ${_stateNote}`;
+    const _opening = _exposedFirstFrame
+      ? `${_clothedSrc} The image is the exact opening frame: same pose, same ${_fullyNudeFirstFrame ? (_bothNudeFirstFrame ? 'fully nude state for both' : 'nudity state') : 'partially clothed / partially nude state'}, same ${_loc}, same lighting. ${_firstStateNote} ${_manAlreadyInImage ? 'The man keeps his current position in Picture 1.' : 'The adult man steps into frame from the side, keeping the same first-frame wardrobe state.'} Camera starts on the Picture 1 framing and holds one continuous push-in as they face each other.`
+      : `${_clothedSrc} The image is the exact opening frame: same pose, same clothing and level of dress, same ${_loc}, same lighting. ${_manAlreadyInImage ? 'The man is already beside her and keeps his current position.' : 'The adult man steps into frame from the side, his hand finding her waist.'} Camera starts on the Picture 1 framing and holds one continuous push-in as they face each other; her clothing stays as in Picture 1 and stays on in this shot, with no additional undressing yet.`;
+    const _nudeIntimacy = `Same ${_loc}, same two bodies and the exact first-frame state: ${_manAlreadyInImage ? 'He keeps his position and kisses her deeply' : 'He steps close and kisses her deeply'}, one hand sliding over her already exposed shoulder and waist while she leans into him, breathing faster; no clothing is added or reset. ${_wideCam} ${_firstStateNote}`;
+    const _foreplay1 = `He steps into the two-shot, slides one hand around her waist and kisses her deeply, his other hand unfastening and further opening her ${_topName} from the top down while she grips his shoulders and leans into him, breathing faster. ${_wideCam} Same ${_loc}; her clothing is opening but is still on, and the first-frame pose flows directly into this touch without a reset.`;
+    const _foreplay2 = `${_undress}; she pulls at his shirt and trousers until they fall away too. Both are fully nude; no clothing remains on either body, and both stay that way for every later shot. They kiss and press together in the same ${_loc}, hands moving over bare shoulders, waist, hips and breasts; her breath catches at his neck. ${_wideCam} Same ${_loc}.`;
+    const _cunni1 = `He kneels between her thighs and lowers his mouth to her pussy, licking slowly from her entrance up to her clit with a flat tongue while one hand steadies her thigh; she looks down at him, lips parted, breathing faster. Camera: low three-quarter side medium close-up, his head between her thighs, her braced hand and raised leg visible, both bodies clearly separated. ${_stateNote}`;
+    const _cunni2 = `Same position: he seals his lips around her clit and flicks his tongue rapidly, then drags his tongue back down to her entrance; her hips roll against his mouth and her thighs tighten around his head. Camera: closer low side angle, same two bodies and support, no cut. ${_stateNote}`;
+    const _cunni1Pen = `He withdraws and lowers himself between her thighs on the ${_floor}, his head level with her pussy. Camera: low three-quarter side medium close-up, his head between her thighs, her braced hand visible; one continuous reposition from the previous pose. ${_stateNote}`;
+    const _toCunni = `He carefully withdraws and lowers himself between her thighs on the ${_kneelSupport}, his face level with her pussy. Camera: low three-quarter side medium close-up, her hips on the ${_surfaceName}, his shoulders between her thighs, both positions clear; one continuous reposition, no cut. ${_stateNote}`;
+    const _cunniDeep = `Same position: he seals his lips around her clit and flicks his tongue rapidly, then drags his tongue back down to her entrance and pushes it inside; her thighs tighten around his head and her hips rock against his mouth. Camera: same low side close-up, continuous motion, no position change. ${_stateNote}`;
+    const _cunniSuck = `Same position: he suckles her clit hard while his tongue presses and circles against it, one hand holding her thigh open; her head tips back and she grips the ${_braceNoun}. Camera: low side close-up on his mouth and her clit, her hand and thigh visible; no cut. ${_stateNote}`;
+    const _cunniFaster = `Same position: he licks faster from her clit down to her entrance, tongue working in quick strokes while both hands hold her thighs open; saliva shines on his chin and she pants, hips rocking. Camera: low side medium close-up, same bodies and support; continuous motion. ${_stateNote}`;
+    const _cunniEdge = `Same position: he keeps his mouth sealed over her clit and flutters his tongue rapidly, one hand pressed flat on her lower belly; her hips twitch and she gasps, close to the edge. Camera: low side close-up, his mouth, her belly and gripping hand visible; no cut. ${_stateNote}`;
+    const _fingerIn = `Same position between her thighs: he slides two fingers into her vagina and curls them forward against her inner wall while his mouth stays on her clit; his knees stay planted on the ${_kneelSupport}. Camera: low side close-up, his hand between her thighs and his mouth on her clit, both clearly visible; one continuous action, no cut. ${_stateNote}`;
+    const _fingerDeep = `Same position: he thrusts two fingers deeper into her vagina, wrist turning and fingers curling while his tongue circles her clit; her hips buck against his hand and her breathing turns sharp. Camera: same low side close-up, his fingers and her hips visible; continuous motion. ${_stateNote}`;
+    const _fingerTease = `Same position: he pushes his fingers deep inside her and presses his mouth to her clit, licking in quick circles while her thighs tremble around his head. Camera: low side close-up, his hand and mouth clearly framed; no cut. ${_stateNote}`;
+    const _squirt = `Same position: he drives his fingers fast inside her and presses his tongue to her clit; her thighs clamp around his head, her back arches, and she squirts a clear stream over his fingers and chin with a sharp cry. Camera: low side medium close-up, her arching body, his hand and the spray visible; continuous motion through the release, no cut. ${_stateNote}`;
+    const _toFellatio = `He withdraws and guides her down onto her knees on the ${_kneelSupport} in front of him, facing his hips; she settles with her knees planted on the ${_kneelSupport}, her face level with his shaft, and leans in to take the head between her lips in one continuous motion. Camera: side medium shot, both bodies and the ${_kneelSupport} visible, his feet planted on the ${_floor} and her knees supported; one continuous reposition, no cut. ${_stateNote}`;
+    const _fellatioOpen = `Same kneeling position: she wraps one hand around the base of his shaft and takes the head into her mouth, lips sealing around it while she looks up at him. Camera: side medium close-up, her mouth, his shaft and her hand visible; no position change. ${_stateNote}`;
+    const _fellatioDeep = `Same kneeling position: she pushes her mouth down his shaft and takes him deep into her throat until her nose meets his lower abdomen, throat relaxing around him; she holds him there for a beat as saliva runs down the shaft. Camera: side medium close-up, her mouth, eyes and his hips visible; continuous motion, no cut. ${_stateNote}`;
+    const _fellatioThroat = `Same kneeling position: he gathers her hair in one hand and guides a fast deep-throat rhythm; she slides from his base to the head in quick strokes, taking him deep each time with soft gagging sounds in her throat. Camera: side medium close-up, his hand in her hair, her mouth and his hips visible; one continuous action, no cut. ${_stateNote}`;
+    const _fellatioFast = `Same kneeling position: she hollows her cheeks and bobs rapidly on his shaft, one hand cupping his balls and the other braced on his thigh, eyes watering as she keeps him deep. Camera: side close-up, her mouth and his hand in her hair visible; continuous motion. ${_stateNote}`;
+    const _fellatioEdge = `Same kneeling position: she keeps him deep in her throat and swallows around him, tongue pressing the underside of his shaft; his hips tense and his grip in her hair tightens. Camera: side medium close-up, her eyes, throat and his hips visible; no cut. ${_stateNote}`;
+    const _fellatio1 = _toFellatio;
+    const _fellatio2 = _fellatioDeep;
+    const _oralTransition = `He withdraws and guides her down onto her knees on the ${_floor} in front of him; she keeps her lips near the head of his shaft. Camera: side medium shot, both bodies and the ${_floor} visible; one continuous setup, no position jump. ${_stateNote}`;
+    const _oralDeep = _fellatioDeep;
+    const _oralBuildup = `Same kneeling oral position: his hips tense and he guides her head in a quick deep rhythm; she stays sealed around him, tears at her lashes as she takes him to the base. Camera: side medium close-up, her mouth, his hand and hips visible; no cut. ${_stateNote}`;
+    const _oralDeepAgain = `Same kneeling position: she takes him deep into her throat again, holds him there for a beat while swallowing around the shaft, then eases back only to the head. Camera: side close-up, her mouth and his shaft visible; continuous motion. ${_stateNote}`;
+    const _oralHold = `Same kneeling position: she keeps the head deep in her throat while swallowing around him, one hand braced on his thigh and eyes lifted; his hips twitch and his breath catches. Camera: side close-up, her eyes, neck and his hand in her hair; no position change. ${_stateNote}`;
+    const _oralFaster = `Same kneeling position: she hollows her cheeks and bobs faster on his shaft, saliva shining on her chin while one hand cups his balls. Camera: side close-up, continuous action on the same ${_floor}; no cut. ${_stateNote}`;
+    const _oralEdge = `Same kneeling position: his hips tense and he holds her head steady, staying deep in her throat; she swallows around him and grips his thigh as he nears release. Camera: side medium close-up, his hips, her mouth and gripping hand visible; no cut. ${_stateNote}`;
+    const _oralFinish = `Same kneeling position: he reaches his climax and ejaculates directly into her mouth with a deep oral finish; she keeps his shaft between her lips until he stops, swallows, then lets him slip out, visible white semen filling her mouth and coating her tongue and lower lip as she looks up at him. Camera: side medium close-up, her mouth, his shaft and his hand in her hair visible; continuous motion through the finish, no position change. ${_stateNote}`;
+    const _creamBuildup1 = `Same ${_poseLabel[_poseA]} position in the ${_loc}: his strokes shorten into firmer, quicker thrusts, their breaths quickening, her fingers gripping the ${_braceNoun} as the rhythm builds toward climax. Camera: three-quarter side medium close-up, both bodies and the supporting ${_surfaceName} visible; continuous motion, no new position. ${_stateNote}`;
+    const _braceHead = _isElevator ? `one hand braced on the ${_wall}` : (_poseA === 'cowgirl' || _poseA === 'reverse_cowgirl') ? 'one hand steadying her waist' : 'one hand braced beside her head';
+    const _creamBuildup2 = `Same position continues: he keeps his hips close and drives in slow, measured strokes, ${_braceHead}, the other holding her hip; she tightens around him, eyes closing, breath breaking as he nears the edge. Camera: same side medium close-up, no cut, no position change. ${_stateNote}`;
+    const _creampieFinish = `Same ${_poseLabel[_poseA]} position: he stays buried to the base inside her, drives in once more and ejaculates deep inside her in a clear internal creampie; his hips press flush against hers as the release lands, she tightens around him and trembles through her orgasm, and visible white semen seeps and trickles from where they are joined. Camera: side medium close-up, both bodies and the supporting ${_surfaceName} visible, continuous motion into the final moment; no cut and no position change. ${_stateNote}`;
 
-    const _samePen = `Same opening penetration position, same two bodies and same room: he keeps the current rhythm, hips driving in steady strokes while she braces and breathes through each one. Camera: same angle as Picture 1, single continuous setup; no position reset. ${_stateNote}`;
-    const _penOpening = `${src} The image is the exact opening frame: keep the exact penetration pose, body positions, clothing or nudity state, camera and lighting from Picture 1; no reset or new setup.`;
+    const _samePen = `Same opening ${_startPose ? _poseLabel[_startPose] : 'penetration'} position, same two bodies and same ${_loc}: he keeps the current rhythm, hips driving in steady strokes while she braces and breathes through each one. Camera: same angle as Picture 1, single continuous setup; no position reset. ${_stateNote}`;
+    const _penOpening = `${_clothedSrc} The image is the exact opening frame: keep the exact penetration pose, body positions, clothing or nudity state, camera and lighting from Picture 1; no reset or new setup. ${_firstStateNote}`;
+    // 尾段专用：换到第二个体位后的节奏与内射收尾，避免仍沿用第一个体位的描述。
+    const _penBLabel = _poseLabel[_poseB] || _poseLabel[_poseA] || 'penetration';
+    const _penBRhythm = `Same ${_penBLabel} position: he keeps a steady rhythm, his hips meeting hers while she braces and breathes faster; same bodies, same support, no cut. ${_stateNote} ${_wideCam}`;
+    const _creampieB1 = `Same ${_penBLabel} position: his strokes shorten into firmer, quicker thrusts, their breaths quickening as she grips him and the rhythm builds toward climax. Camera: three-quarter side medium close-up, both bodies and the supporting ${_surfaceName} visible; continuous motion, no new position. ${_stateNote}`;
+    const _creampieB2 = `Same ${_penBLabel} position: he keeps his hips close and drives deeper in measured strokes, one hand holding her hip; she tightens around him, eyes closing, breath breaking as he nears the edge. Camera: same side medium close-up, no cut, no position change. ${_stateNote}`;
+    const _creampieB3 = `Same ${_penBLabel} position: he tenses, his rhythm turning short and deep, and she clings to him as her body tightens around his shaft. Camera: side medium close-up, both bodies and the ${_surfaceName} visible; continuous motion. ${_stateNote}`;
+    const _creampieFinishB = `Same ${_penBLabel} position: he stays buried to the base inside her, drives in once more and ejaculates deep inside her in a clear internal creampie; his hips press flush against hers as the release lands, she trembles through her orgasm, and visible white semen seeps and trickles from where they are joined. Camera: side medium close-up, both bodies and the supporting ${_surfaceName} visible, continuous motion into the final moment; no cut and no position change. ${_stateNote}`;
 
     const _extraForeplay = [
       `Same foreplay, no cut: he cups her bare breast and rolls a nipple between his fingers while kissing her neck; she arches into his palm, one hand sliding down his chest. ${_wideCam} ${_stateNote}`,
-      `He turns her slightly and presses her back against the ${_surfaceName}, one hand on her waist and the other sliding between her thighs, kissing her slowly while her breathing deepens. ${_wideCam} ${_stateNote}`,
+      `He turns her slightly and presses her back against the ${_isElevator ? _wall : _surfaceName}, one hand on her waist and the other sliding between her thighs, kissing her slowly while her breathing deepens. ${_wideCam} ${_stateNote}`,
       `She breaks the kiss to pull his mouth back to hers, her fingers in his hair; he presses his thigh between hers and holds her close, both still in the same two-shot. ${_wideCam} ${_stateNote}`,
     ];
     const _extraCunni = [
-      `He keeps his mouth on her clit, tongue circling in steady pressure while two fingers slide slowly in and out, curling upward; her hips rock against his face and her breath turns into a soft moan. Camera: low side medium close-up, same two bodies, his head between her thighs, her hand gripping the ${_braceNoun}; no position change. ${_stateNote}`,
+      `He looks up at her while his tongue moves in slow, flat strokes, then closes his lips around her clit and suckles gently; her hand tightens on the ${_braceNoun} and she breathes his name. Camera: low side medium close-up, same two bodies, his head between her thighs, her hand and raised leg visible; no position change. ${_stateNote}`,
       `He pauses to kiss her inner thigh, then returns to her clit and licks faster, his fingers continuing inside her; her raised leg tightens around his shoulder and her head tips back. Camera: same low side angle, motion continuous. ${_stateNote}`,
       `He looks up at her while licking, his tongue flat and steady; she meets his eyes, lips parted, and pushes her hips gently toward his mouth. Camera: same close-up on his face between her thighs, her hand and leg still in place. ${_stateNote}`,
       `Her thighs tremble around his head as he adds a third finger and licks in long strokes, slowing only when she gasps; he keeps the same rhythm and position. Camera: same side close-up, no cut. ${_stateNote}`,
     ];
     const _extraFellatio = [
-      `Same kneeling position: she takes him deep again, throat relaxing around his shaft, then pulls back with her tongue dragging along the underside; saliva glistens on her lips as she keeps her eyes on his face. Camera: side medium close-up, same floor position; no cut. ${_stateNote}`,
+      `Same kneeling position: she draws back to lick slowly around the head, one hand stroking the shaft from base to tip, eyes lifted to his face; he exhales and steadies her shoulder. Camera: side medium close-up, same floor position; no cut. ${_stateNote}`,
       `She hollows her cheeks and speeds up, one hand cupping his balls while the other grips the base; he exhales and his fingers tighten gently in her hair. Camera: same side close-up, both bodies and the ${_floor} visible. ${_stateNote}`,
       `She draws back to the head, circles it with her tongue, then takes him deep again in one slow motion; his hips stay still and her knees remain planted. Camera: same angle, continuous action. ${_stateNote}`,
       `He tilts her chin up slightly, and she keeps him deep while looking up at him, a soft gag and breath before she eases back to the shaft. Camera: side medium close-up, no position change. ${_stateNote}`,
     ];
+    const _extraOpening = [
+      `Same opening position, no new entry: he keeps their bodies joined and slows to a steady rhythm, one hand covering hers while her breathing settles; no pull-out, no position change. Camera: same framing as Picture 1, continuous motion. ${_stateNote}`,
+      `Same opening position: she leans forward to kiss him while their hips stay connected, one hand resting on his neck; the pace turns gentle and unhurried. Camera: same side angle, no cut. ${_stateNote}`,
+    ];
     const _extraPen = [
-      `Same position, same rhythm: he presses one hand to her lower back and pulls her hips back to meet his strokes; she grips the ${_surfaceName}, arching deeper while their breathing quickens. Camera: same rear-side angle, both bodies and feet visible; no new position. ${_stateNote}`,
-      `He slows to long, deep strokes without pulling out, then picks up the pace again; her hips follow his rhythm and her hands stay braced on the ${_surfaceName}. Camera: same angle, continuous motion. ${_stateNote}`,
-      `She pushes back against him, matching each thrust; he holds her hip with one hand and her waist with the other, their bodies staying in the same position. Camera: same rear-side medium shot, no cut. ${_stateNote}`,
-      `He leans over her back for a moment, one hand braced on the ${_surfaceName} beside hers, kissing her shoulder while keeping the same rhythm; she turns her face toward him. Camera: same position and lighting. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: he keeps their bodies joined and slows to a steady rhythm, one hand at her waist while she braces against his shoulders; no pull-out, no position change. Camera: same angle, continuous motion. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: she leans in and kisses him, one hand on his jaw, their hips still moving together in a slow rhythm without breaking contact. Camera: closer side angle on both faces and upper bodies; no cut. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: he slides one hand up her ribs to cup her breast, thumb brushing her nipple while he keeps the same depth; she arches into his palm, breathing faster. Camera: side medium close-up, his hand and her upper body visible; continuous motion. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: she rests her forehead against his, eyes half closed, rolling her hips in time with his slower strokes; their breaths mingle and her fingers curl against his shoulders. Camera: same framing, no position change. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: he draws her closer with an arm around her back, their chests pressing together while the rhythm lengthens; she holds on and follows his movement. Camera: three-quarter side view, both bodies and the ${_surfaceName} visible; no cut. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: her hips lift and settle in a steady rhythm while he guides her waist with both hands, matching her pace instead of rushing; she tips her head back with a soft breath. Camera: side medium shot, continuous action, same support. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: he kisses along her neck and keeps their bodies joined, one hand cradling the back of her head; she closes her eyes and breathes through each slow movement. Camera: closer side close-up on shoulders, faces and chest; no cut. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: they hold the same angle for a few unhurried strokes, then she shifts her hips slightly closer and he adjusts with her, neither pulling away; their eye contact stays locked. Camera: same side angle, continuous motion. ${_stateNote}`,
     ];
     const _extraBuildup = _finishMode === 'oral' ? [
       `Same kneeling oral position: she takes him deep into her throat again, holds for a beat, then pulls back to catch her breath, lips parted and eyes water slightly; his hand stays gentle in her hair. Camera: side medium close-up, same floor position; no cut. ${_stateNote}`,
       `She works the head with her tongue while stroking the shaft with one hand, then takes him deep again; his hips tense, breathing heavier. Camera: same side close-up, continuous motion. ${_stateNote}`,
       `He guides her head in a steady rhythm, not forcing; she follows with her mouth and looks up at him, one hand braced on his thigh. Camera: same close-up, same kneeling position. ${_stateNote}`,
     ] : [
-      `Same ${_poseLabel[_poseB]} position: his thrusts turn deeper and less hurried, her body tightening around him; she clings to his shoulders and gasps between breaths. Camera: same side medium close-up; no new position. ${_stateNote}`,
-      `He braces one hand beside her head and rolls his hips deeper, watching her face; she arches and pulls him closer, her thighs trembling. Camera: same side close-up, motion continuous. ${_stateNote}`,
-      `Their rhythm shortens toward release, the ${_surfaceName} creaking softly beneath them; he keeps one hand on her hip and stays fully inside. Camera: same angle, same position. ${_stateNote}`,
+      `Same ${_poseLabel[_poseA]} position: his rhythm gathers pace, her body tightening around him; she clings to his shoulders and gasps between breaths. Camera: same side medium close-up; no new position. ${_stateNote}`,
+      `He shifts his weight and rolls his hips deeper, ${_braceHead}, watching her face; she arches and pulls him closer, her thighs trembling. Camera: same side close-up, motion continuous. ${_stateNote}`,
+      `Their rhythm shortens toward release, ${_isBathtub ? 'water lapping softly around them' : _isElevator ? 'the elevator hums quietly around them' : `the ${_surfaceName} taking their weight`}; he keeps one hand on her hip and stays fully inside. Camera: same angle, same position. ${_stateNote}`,
     ];
 
     const _extras: Record<string, string[]> = {
@@ -1716,60 +2033,266 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       fellatio: _extraFellatio,
       penetration: _extraPen,
       buildup: _extraBuildup,
+      opening: _extraOpening,
     };
 
     const _finishStep1 = _finishMode === 'oral' ? _oralTransition : _creamBuildup1;
     const _finishStep2 = _finishMode === 'oral' ? _oralDeep : _creamBuildup2;
     const _finishFinal = _finishMode === 'oral' ? _oralFinish : _creampieFinish;
-    const _base: Array<{ text: string; extraPhase?: string }> = imageHasPenetration
-      ? [
-          { text: _penOpening },
-          { text: _samePen },
-          { text: _cunni1Pen },
-          { text: _cunni2, extraPhase: 'cunni' },
-          { text: _fellatio1 },
-          { text: _fellatio2, extraPhase: 'fellatio' },
-          { text: _adultPos[_poseA].enter },
-          { text: _adultPos[_poseA].rhythm, extraPhase: 'penetration' },
-          { text: _adultPos[_poseB].enter },
-          { text: _finishStep1 },
-          { text: _finishStep2, extraPhase: 'buildup' },
-          { text: _finishFinal },
-        ]
-      : [
-          { text: _opening },
-          { text: _foreplay1 },
-          { text: _foreplay2, extraPhase: 'foreplay' },
-          { text: _cunni1 },
-          { text: _cunni2, extraPhase: 'cunni' },
-          { text: _fellatio1 },
-          { text: _fellatio2, extraPhase: 'fellatio' },
-          { text: _adultPos[_poseA].enter },
-          { text: _adultPos[_poseA].rhythm, extraPhase: 'penetration' },
-          { text: _adultPos[_poseB].enter },
-          { text: _finishStep1, extraPhase: 'buildup' },
-          { text: _finishFinal },
-        ];
+    // ── 首帧本身就是性行为（口交/深喉等）时，直接按 Picture 1 写同状态的续接分镜，不走穿衣→脱衣→前戏模板 ──
+    const _boundHands = /\b(?:wrists?|hands?)\b[^.]{0,90}\b(?:bound|tied|restrained|behind\s+(?:her|his)\s+back)\b|\b(?:bound|tied|restrained)\b[^.]{0,60}\bwrists?\b|\bwrists?\s+bound\b/i.test(lower);
+    const _blindfold = /\b(?:blindfold(?:ed)?|blindfold\s+sealing|(?:black\s+silk\s+)?blindfold\s+(?:over|on|covering)\s+(?:her\s+)?eyes)\b/i.test(lower);
+    const _backVanity = /\bback\b[^.]{0,90}\bvanity\b|\bvanity\b[^.]{0,90}\bback\b/i.test(lower);
+    const _facialCumVisible = /\b(?:semen|cum|ejaculate)\b[^.]{0,100}\b(?:lips?|lip|face|cheek|mouth|tongue|chin|hair)\b/i.test(lower);
+    const _facialLine = _facialCumVisible ? 'The semen already visible on her lips and hair stays visible.' : '';
+    const _boundNote = _boundHands ? 'Her wrists remain bound behind her back; she does not use her hands.' : '';
+    const _blindNote = _blindfold ? 'The wide black silk blindfold stays in place over her eyes.' : '';
+    const _constraintLine = [_boundNote, _blindNote].filter(Boolean).join(' ');
+    const _explicitOralFinishCue = /(?:口爆|颜射|吞精|cum in (?:her )?mouth|oral finish|finishes? in (?:her )?mouth)/i.test(lower);
+    const _oralBranchFinish: 'oral' | 'creampie' = _femaleOralFirstFrame && !_explicitOralFinishCue ? 'creampie' : _finishMode;
 
-    const _phaseKeys = Array.from(new Set(_base.map((b) => b.extraPhase).filter((x): x is string => !!x)));
-    const _extraCounts: Record<string, number> = {};
-    const _extrasLeft = Math.max(0, n - _base.length);
-    for (let i = 0; i < _extrasLeft; i++) {
-      const k = _phaseKeys[i % _phaseKeys.length];
-      _extraCounts[k] = (_extraCounts[k] || 0) + 1;
+    if (_femaleOralFirstFrame) {
+      const _hasVanity = /\bvanity\b/i.test(lower);
+      const _bendSupport = _hasVanity ? 'vanity' : _surfaceName;
+      const _bendSupportPhrase = _hasVanity ? 'the vanity' : `the ${_bendSupport}`;
+      const _bendEdge = _hasVanity ? 'vanity edge' : `edge of the ${_bendSupport}`;
+      const _shaftAtCheek = /\b(?:cock|penis|shaft|dick)\b[^.]{0,80}\b(?:against|at|near|on)\b[^.]{0,35}\bcheek\b/i.test(lower);
+      const _handOnJaw = /\bhand\b[^.]{0,70}\b(?:on|holding|locked\s+on|gripping)\b[^.]{0,25}\b(?:jaw|chin)\b/i.test(lower);
+      const _jawLine = _handOnJaw ? 'He keeps one hand on her jaw.' : 'He steadies her head gently.';
+      const _seatedLine = _backVanity
+        ? `She remains seated on the ${_floor} with her back against ${_bendSupportPhrase}.`
+        : `She remains seated on the ${_floor} in the same opening posture.`;
+      const _oralSeatCam = `Camera: side medium framing matching Picture 1, both bodies clearly separated, her back against ${_bendSupportPhrase} and his feet planted on either side of her on the ${_floor}; one continuous setup, no cut.`;
+
+      const _femaleOralOpening = `${_clothedSrc} The image is the exact opening frame: same seated pose on the ${_floor}, same ${_boundHands ? 'bound wrists behind her back' : 'posture'}, same ${_blindfold ? 'blindfold' : 'head position'}, same partially clothed state and same ${_loc}. ${_constraintLine} ${_seatedLine} She turns her face toward the shaft ${_shaftAtCheek ? 'resting against her cheek' : 'in front of her face'}, parts her lips around the head, and takes him into her mouth in one continuous motion. ${_facialLine} ${_jawLine} He lets her set the pace. ${_oralSeatCam} ${_stateNote}`;
+      const _femaleOralDeep = `Same seated position on the ${_floor} with her back against ${_bendSupportPhrase}, same continuous oral action: she takes him deeper into her mouth, lips sealed around the shaft, tongue pressing along the underside, saliva shining at the corners of her lips; ${_boundHands ? 'her bound wrists stay behind her back and do not move' : 'one hand rests on his thigh'}; ${_blindfold ? 'the blindfold stays over her eyes' : 'her eyes lift to his face'}. ${_jawLine} Camera: side medium close-up on her mouth, his hand on her jaw and her seated body, his standing legs and ${_bendSupportPhrase} visible; no cut and no pose change. ${_stateNote}`;
+      const _femaleOralThroat = `Closer side angle on her mouth and his hand on her jaw: she takes him until her nose nears his lower abdomen, throat relaxing around him, a soft gag and a breath through her nose; she eases back only to the head, licks once around it, then takes him deep again in one slow motion. ${_boundNote} ${_blindNote} ${_facialLine} Camera: same close side framing, her mouth, chin and his hand in view; continuous motion, no position change, no cut. ${_stateNote}`;
+      const _femaleOralRhythm = `Side medium framing again, same seated position against ${_bendSupportPhrase}: he loosens his hold on her jaw for a beat, and she rests the head of his shaft against her lips, licks around it slowly, then takes him back into her mouth and sets a steady rhythm; he returns his hand to her jaw and steadies her. ${_constraintLine} ${_facialLine} Camera: side view of her seated upper body, his standing stance, ${_bendSupportPhrase} behind her and both sets of feet supported on the ${_floor}; continuous motion, no reset. ${_stateNote}`;
+      const _femaleOralBeats = [_femaleOralOpening, _femaleOralDeep, _femaleOralThroat, _femaleOralRhythm];
+
+      const _bendBoundLine = _boundHands
+        ? `her upper chest and one shoulder rest against the ${_bendEdge}, with her bound wrists still behind her back`
+        : `both her palms rest flat on ${_bendSupportPhrase}`;
+      const _oralToBendEnter = `He withdraws from her mouth and lifts her to her feet by her upper arm; ${_boundHands ? 'her wrists stay bound behind her back' : 'her hands stay free'}, ${_blindfold ? 'the blindfold stays in place' : 'she turns her face toward him'}. He turns her to face ${_bendSupportPhrase}, guides her forward until ${_bendBoundLine}, hips at the ${_bendEdge}, legs straight down and feet planted shoulder-width on the ${_floor}; he stands directly behind her with both feet planted on the ${_floor}, hands on her hips, and enters her from behind in one continuous motion. Camera: three-quarter side view, both bodies visible, her feet on the ${_floor} and hips aligned at the ${_bendEdge} for clear support and contact; no overlapping torsos or extra limbs. ${_stateNote}`;
+      const _oralToBendRhythm = `Same bent-over position at ${_bendSupportPhrase}: he holds her hips with both hands and moves in a steady rhythm from behind, his feet planted on the ${_floor}; ${_boundHands ? 'her bound wrists remain behind her back and she does not brace with her hands' : 'her hands stay flat on ' + _bendSupportPhrase}, her upper body supported on ${_bendSupportPhrase} and her hips meeting his. ${_blindNote} Camera: three-quarter side view, both bodies and their supporting surfaces visible, torso and hips connected in one line; no cut and no position change. ${_stateNote}`;
+
+      const _bendExtras = [
+        `Keeping the same bent-over position at ${_bendSupportPhrase}, he leans over her back: one hand slides from her hip up to her breast while the other steadies her waist, his hips keeping the same rhythm. ${_boundHands ? 'Her bound wrists stay behind her back; she does not brace with her hands.' : ''} She turns her cheek against ${_bendSupportPhrase}, lips parting as she breathes. ${_blindNote} Camera: three-quarter side medium close-up, both bodies supported at the ${_bendEdge}; no cut. ${_stateNote}`,
+        `His pace slows without breaking contact: he draws her hips back to meet him in measured strokes, then slides one hand from her hip to her jaw and turns her face slightly toward him; her back arches and she breathes harder. Camera: closer side close-up on her face, his hand and their joined hips at the ${_bendEdge}, ${_blindfold ? 'the blindfold still in place' : 'their eyes meeting'}; same position, no cut. ${_stateNote}`,
+        `Still bent over ${_bendSupportPhrase}, he plants one hand on the surface beside her shoulder and keeps the other on her hip, adjusting the angle of his hips without pulling out; her weight rests on ${_bendSupportPhrase} and both feet stay planted on the ${_floor}. ${_boundHands ? 'Her wrists remain bound behind her back.' : ''} ${_blindNote} Camera: side medium shot, bottoms of both bodies and the ${_bendEdge} visible, no overlapping limbs; continuous motion. ${_stateNote}`,
+        `She rests her cheek against ${_bendSupportPhrase} and breathes faster as his pace turns slow and measured; his hand strokes along her exposed back, keeping her steady. ${_blindNote} ${_boundHands ? 'Her bound wrists remain behind her back.' : ''} Camera: three-quarter side medium view, both bodies connected and supported; no cut. ${_stateNote}`,
+        `He presses his chest close behind her shoulders, ${_boundHands ? 'one hand resting on her bound wrists without untying the ribbon' : 'one hand resting on hers on the surface'} and the other holding her hip; his rhythm shortens, she pushes back to meet him. Camera: side medium close-up, their joined hips and the ${_bendEdge} visible; no new position. ${_stateNote}`,
+        `Close on their joined hips and the ${_bendEdge}: his feet are planted on the ${_floor} behind hers, his hips aligned with hers, her upper body supported on ${_bendSupportPhrase}; ${_boundHands ? 'her bound wrists stay behind her back' : 'her hands grip the edge'} and ${_blindfold ? 'her blindfold stays on' : 'her face is turned to the side'}. Camera: tight side view of their hips, ${_boundHands ? 'her bound wrists behind her back' : 'her hands'} and the supporting edge, only those body parts in frame; continuous motion. ${_stateNote}`,
+        `He rests one hand over the black silk ribbon at her bound wrists without untying it, ${_boundHands ? '' : ''}while his other hand holds her hip and his rhythm turns slower and firmer; she shivers and breathes out through parted lips. Camera: side medium shot, her bound wrists, his hand and their joined bodies visible; no cut. ${_stateNote}`,
+        `She turns her face to the side against ${_bendSupportPhrase}, lips parting as he quickens slightly; he keeps her hips steady against the ${_bendEdge} and watches her. ${_blindNote} Camera: side close-up on her face, his hand on her jaw and her shoulder; same bent-over position, no cut. ${_stateNote}`,
+        `He pauses for one beat with their bodies still joined, then resumes in a slow rolling rhythm; her fingers curl behind her back ${_boundHands ? 'against her bound wrists' : ''} and her shoulders sink a little onto ${_bendSupportPhrase}. Camera: three-quarter side view, both bodies supported, continuous motion; no reset. ${_stateNote}`,
+        `His pace builds again: he leans one forearm on ${_bendSupportPhrase} beside her shoulder without crushing or covering her torso, his other hand on her waist; she pushes back in time with him. ${_boundHands ? 'Her bound wrists remain behind her back.' : ''} Camera: side medium shot, torso and hips connected in one line, no overlapping bodies; no cut. ${_stateNote}`,
+        `She shifts her feet slightly wider on the ${_floor} for balance, hips staying at the ${_bendEdge}; he follows the shift without pulling out, hands firm on her hips, and keeps a steady rhythm. Camera: three-quarter side view, both pairs of feet on the ${_floor} and supporting surface visible; continuous motion. ${_stateNote}`,
+        `He returns to measured strokes, one hand on her waist and the other resting on her shoulder; she lays her forehead against ${_bendSupportPhrase} and breathes through parted lips. ${_blindNote} ${_boundHands ? 'The ribbon at her bound wrists stays in place.' : ''} Camera: side medium close-up, her upper body and his torso clearly separated, no cut. ${_stateNote}`,
+      ];
+
+      const _creampieBuildup = `Keeping the same bent-over position at ${_bendSupportPhrase}: his strokes shorten into firmer, quicker thrusts, their breaths quickening; ${_boundHands ? 'her bound wrists stay behind her back' : 'her hands stay on ' + _bendSupportPhrase} and her hips meet his. ${_blindNote} Camera: three-quarter side medium close-up, both bodies and the ${_bendEdge} visible, continuous motion; no new position. ${_stateNote}`;
+      const _creampieFinish = `Same bent-over position at ${_bendSupportPhrase}: he stays buried to the base inside her, drives in once more and ejaculates deep inside her in a clear internal creampie; his hips press flush against hers as the release lands, she trembles and arches, and visible white semen seeps and trickles where they are joined. ${_boundHands ? 'Her bound wrists stay behind her back.' : ''} ${_blindfold ? 'Her blindfold stays in place.' : ''} Camera: three-quarter side view, both bodies and the supporting ${_floor} and ${_bendEdge} visible, continuous motion into the final moment; no cut and no position change. ${_stateNote}`;
+      const _returnToOral = `He withdraws slowly and guides her by the shoulder down onto the ${_floor} in front of ${_bendSupportPhrase}; ${_boundHands ? 'her bound wrists stay behind her back' : 'she braces one hand on the floor'}, ${_blindfold ? 'her blindfold stays in place' : 'she keeps her eyes on him'}. He stands over her with feet planted on the ${_floor}, and she takes his shaft into her mouth again in one continuous motion. Camera: side medium shot, both bodies, her seated position and his feet on the ${_floor} clearly visible; no overlapping limbs, one continuous setup. ${_stateNote}`;
+      const _oralFinishFinal = `Same seated oral position: his hips tense and he reaches his climax, ejaculating directly into her mouth with a clear oral finish; she keeps her lips sealed around him, swallows, then pulls back with visible white semen filling her mouth and coating her tongue and lower lip; ${_constraintLine} ${_facialLine} Camera: side close-up on her mouth, his hand on her jaw and her seated posture against ${_bendSupportPhrase}; continuous motion through the finish, no cut. ${_stateNote}`;
+      const _oralFinishBeats = _oralBranchFinish === 'oral'
+        ? [_returnToOral, _oralFinishFinal]
+        : [_creampieBuildup, _creampieFinish];
+
+      const _oralCount = n <= 6 ? 2 : (n <= 12 ? 3 : 4);
+      const _seqOralFirst: string[] = _femaleOralBeats.slice(0, _oralCount);
+      _seqOralFirst.push(_oralToBendEnter, _oralToBendRhythm);
+      const _oralRemaining = Math.max(0, n - _seqOralFirst.length - _oralFinishBeats.length);
+      for (let k = 0; k < _oralRemaining; k++) _seqOralFirst.push(_bendExtras[k % _bendExtras.length]);
+      _seqOralFirst.push(..._oralFinishBeats);
+      let _finalOralFirst = _seqOralFirst.slice(0, n);
+      const _oralFinishLast = _oralFinishBeats[_oralFinishBeats.length - 1];
+      if (n > 0 && _finalOralFirst[n - 1] !== _oralFinishLast) {
+        _finalOralFirst = _finalOralFirst.slice(0, n - 1).concat(_oralFinishLast);
+      }
+      return _finalOralFirst;
     }
-    const _seq: string[] = [];
-    for (const b of _base) {
-      _seq.push(b.text);
-      if (b.extraPhase) {
-        const variants = _extras[b.extraPhase] || [];
-        const cnt = _extraCounts[b.extraPhase] || 0;
-        for (let k = 0; k < cnt; k++) {
-          if (variants.length) _seq.push(variants[k % variants.length]);
-        }
+
+    if (_maleOralFirstFrame) {
+      const _maleOralOpening = `${_clothedSrc} The image is the exact opening frame: same pose, same ${_loc}, same lighting, same clothing state and exposed areas. He keeps his position between her thighs and continues licking slowly from her entrance up to her clit, tongue flat and deliberate, one hand steadying her hip. She stays in the exact first-frame pose and reacts with a sharp breath. ${_stateNote} Camera: low side medium close-up, his head between her thighs, her raised leg and hand visible, both bodies clearly separated; one continuous setup, no cut.`;
+      const _maleOralDeep = `Same position and same continuous action: he circles her clit with the tip of his tongue, then slides two fingers inside her and curls them while his mouth stays on her; her hips roll against his mouth and her hand grips the surface beside her. Camera: closer side angle, his shoulders between her thighs and her hand clearly positioned; no position change and no cut. ${_stateNote}`;
+      const _maleOralRhythm = `He looks up at her while his tongue moves in slow, flat strokes, then closes his lips around her clit and suckles gently; her hand tightens and she breathes his name. Camera: low side medium close-up, same two bodies, his head between her thighs, her hand and raised leg visible; no position change. ${_stateNote}`;
+      const _maleOralCount = n <= 6 ? 2 : 3;
+      const _seqMaleOral: string[] = [_maleOralOpening, _maleOralDeep, _maleOralRhythm].slice(0, _maleOralCount);
+      _seqMaleOral.push(_adultPos[_poseA].enter, _adultPos[_poseA].rhythm);
+      const _maleOralFinish = [_finishStep1, _finishStep2, _finishFinal];
+      const _maleRemaining = Math.max(0, n - _seqMaleOral.length - _maleOralFinish.length);
+      for (let k = 0; k < _maleRemaining; k++) _seqMaleOral.push(_extraPen[k % _extraPen.length]);
+      _seqMaleOral.push(..._maleOralFinish);
+      let _finalMaleOral = _seqMaleOral.slice(0, n);
+      if (n > 0 && _finalMaleOral[n - 1] !== _finishFinal) {
+        _finalMaleOral = _finalMaleOral.slice(0, n - 1).concat(_finishFinal);
+      }
+      return _finalMaleOral;
+    }
+
+    // ── 首帧半裸 / 部分穿着：先从图片提示词里提取剩余衣物，生成自然的脱衣动作，避免全程停在半裸状态且没有脱衣描述。
+    const _clauseList = src.split(/[.;\n]+/).map((c) => c.trim()).filter(Boolean);
+    const _hasWomanClue = (c: string) => /\b(?:she|her|hers|woman|girl)\b/i.test(c);
+    const _hasManClue = (c: string) => /\b(?:he|his|him|man|male)\b/i.test(c);
+    const _womanCloth = (re: RegExp) => _clauseList.some((c) => _hasWomanClue(c) && re.test(c));
+    const _manClause = (re: RegExp) => _clauseList.find((c) => _hasManClue(c) && re.test(c) && !(_hasWomanClue(c) && !/\b(?:he\s+(?:wears|wore)|his\s+[a-z ]{0,24}(?:shirt|trousers|pants|jeans|jacket|coat|blazer|shorts|trunks|boxers))\b/i.test(c)));
+    const _womanRemove: string[] = [];
+    const _hasWSlip = _womanCloth(/\b(?:slip|chemise|nightgown|negligee|nightdress|gown)\b/i);
+    const _hasWDress = !_hasWSlip && _womanCloth(/\bdress\b(?!\s*(?:shirt|pants|trousers|shoes|boots))/i);
+    if (_hasWSlip) _womanRemove.push('he pulls the bunched slip up over her chest and shoulders and lifts it off over her head');
+    else if (_hasWDress) _womanRemove.push('he pulls the bunched dress up over her hips and lifts it off over her head');
+    else if (_womanCloth(/\b(?:bustier|corset|bra|blouse|shirt|top|camisole|lingerie)\b/i)) _womanRemove.push('he unclasps her top and slides it off her shoulders');
+    const _wPanties = _womanCloth(/\b(?:panties?|thong|briefs?|underwear)\b/i);
+    if (_wPanties) {
+      const _atAnkle = /\b(?:at|around|near)\s+(?:her\s+)?(?:left\s+|right\s+)?(?:ankle|foot|knee)\b/i.test(src);
+      _womanRemove.push(_atAnkle ? 'he slips the panties from her ankle and drops them aside' : 'he hooks the panties at her hips and slides them down her legs and off');
+    }
+    const _wLowerClause = _clauseList.find((c) => _hasWomanClue(c) && /\b(?:pencil skirt|skirt|shorts|jeans|leggings|trousers|pants)\b/i.test(c) && !/\bhis\b/i.test(c));
+    const _wLowerName = _wLowerClause?.match(/\b(pencil skirt|skirt|shorts|jeans|leggings|trousers|pants)\b/i)?.[1];
+    if (_wLowerName) _womanRemove.push(`he unbuttons and slides her ${_wLowerName} down her legs and off`);
+    const _hasStockings = _womanCloth(/\b(?:stockings?|thigh-highs?)\b/i);
+    const _hasGarter = _womanCloth(/\b(?:garter\s+belt|garters?)\b/i);
+    if (_hasStockings) _womanRemove.push('he peels the stockings down her legs and off');
+    if (_hasGarter) _womanRemove.push('he unclasps her garter belt and lets it drop aside');
+    if (_partiallyNudeFirstFrame && _womanRemove.length === 0) _womanRemove.push('he slides the remaining displaced garment off her body and lets it drop aside');
+
+    const _manRemove: string[] = [];
+    const _mUpperClause = _manClause(/\b(?:dress shirt|shirt|blouse|jacket|blazer|coat|vest|waistcoat)\b/i);
+    if (_mUpperClause) {
+      const _mUp = _mUpperClause.match(/\b(?:dress shirt|shirt|jacket|blazer|coat|vest|waistcoat)\b/i)?.[0] || 'shirt';
+      _manRemove.push(`he shrugs the open ${_mUp} off his shoulders and lets it fall aside`);
+    }
+    const _mLowerClause = _manClause(/\b(?:trousers|pants|jeans|shorts|trunks|boxers|briefs)\b/i);
+    if (_mLowerClause) {
+      const _mLow = _mLowerClause.match(/\b(?:trousers|pants|jeans|shorts|trunks|boxers|briefs)\b/i)?.[0] || 'trousers';
+      _manRemove.push(`he pushes his ${_mLow} down from his thighs and steps out of them`);
+    }
+    if (_exposedFirstFrame && hasMan && !_bothNudeFirstFrame && !_firstFrame.maleFullyNude && _manRemove.length === 0) _manRemove.push('he pulls off his remaining upper garment and pushes his lower garment down and off his legs');
+
+    const _womanNeedsUndress = _exposedFirstFrame && _partiallyNudeFirstFrame;
+    const _manNeedsUndress = _exposedFirstFrame && hasMan && !_bothNudeFirstFrame && !_firstFrame.maleFullyNude && _manRemove.length > 0;
+    const _womanAction = _womanRemove.join(', then ');
+    const _manAction = _manRemove.join(', then ');
+    const _undressWomanShot = _womanNeedsUndress
+      ? `Same ${_loc}, same two bodies continuing in the opening position; no reset. ${imageHasPenetration ? 'He slows to a stop while staying close' : 'He steadies her waist'} as he strips away her remaining clothing: ${_womanAction}. She is now fully nude, and the removed garment stays aside for every later shot.${_manNeedsUndress ? ' He is still wearing his remaining clothes exactly as in Picture 1 for now.' : ''} ${_wideCam}`
+      : '';
+    const _undressManShot = _manNeedsUndress
+      ? `Same ${_loc}, same two bodies, no reset. ${imageHasPenetration ? 'He draws back only enough to strip while keeping close to her' : 'He straightens beside her'} as he removes his remaining clothing: ${_manAction}. He is now fully nude as well; both are fully nude and no clothing remains on either body from this shot onward. He settles back into the opening position and resumes the intimate contact. ${_wideCam}`
+      : '';
+    const _undressParts: string[] = [];
+    if (_womanNeedsUndress) _undressParts.push(`he strips away her remaining clothes: ${_womanAction}`);
+    if (_manNeedsUndress) _undressParts.push(`she pushes his remaining clothes off: ${_manAction}`);
+    const _undressCombinedShot = _undressParts.length
+      ? `Same ${_loc}, same two bodies continuing in the opening position; no reset. ${_undressParts.join('; then ')}. Both are now fully nude; no clothing remains on either body from this shot onward. ${_wideCam}`
+      : '';
+    const _undressShots: string[] = [];
+    if (_womanNeedsUndress || _manNeedsUndress) {
+      if (n >= 18 && _womanNeedsUndress && _manNeedsUndress) {
+        _undressShots.push(_undressWomanShot, _undressManShot);
+      } else if (_undressCombinedShot) {
+        _undressShots.push(_undressCombinedShot);
       }
     }
-    return _seq.slice(0, n);
+    const _bothNudeAfterUndress = _undressShots.length > 0
+      && (_bothNudeFirstFrame || ((_womanNeedsUndress || _fullyNudeFirstFrame) && (_manNeedsUndress || _firstFrame.maleFullyNude)));
+
+    // ── 统一多阶段编排：
+    // 首帧(半裸/穿着) → 脱衣 → 男口女+指交潮吹 → 多个不同体位插入 → 短暂女口男/深喉间隔（或直接继续）→ 收尾。
+    // 口交只保留少量关键镜，插入使用多个不同体位交替，避免全片反复同一姿势、口交连续堆镜头。
+    const _prefix = imageHasPenetration
+      ? (_undressShots.length ? [_penOpening, ..._undressShots] : [_penOpening, _samePen])
+      : _exposedFirstFrame
+        ? (_undressShots.length ? [_opening, ..._undressShots] : [_opening, _nudeIntimacy])
+        : [_opening, _foreplay1, _foreplay2];
+    const _bothNudeFrom = _undressShots.length
+      ? _prefix.length - 1
+      : (_bothNudeFirstFrame ? 0 : -1);
+    const _stateForTimeline = (text: string, index: number): string => {
+      if (_bothNudeAfterUndress && index >= _bothNudeFrom) {
+        return text.split(_firstStateNote).join('Both are fully nude; no clothing remains on either body; never add clothing or reset to dressed.');
+      }
+      return text;
+    };
+
+    const _oralStart = imageHasPenetration ? _toCunni : _cunni1;
+    const _fingerSquirt = `Same position: he slides two fingers inside her and drives them fast while keeping his mouth on her clit; her thighs clamp around his head, her back arches, and she squirts a clear stream over his fingers and chin with a sharp cry. Camera: low side medium close-up, her arching body, his hand and the spray visible; continuous motion through the release, no cut. ${_stateNote}`;
+    const _foreplayShots = n >= 12
+      ? [_oralStart, _cunniDeep, _fingerSquirt]
+      : [_oralStart, _fingerSquirt];
+
+    const _oralTail = n >= 24
+      ? [_toFellatio, _fellatioDeep, _fellatioThroat, _oralBuildup, _oralFinish]
+      : n >= 16
+        ? [_toFellatio, _fellatioDeep, _oralFinish]
+        : [_toFellatio, _oralFinish];
+    const _creampieBuildupAt = (p: string) => `Same ${_poseLabelFor(p)} position: his strokes shorten into firmer, quicker thrusts, their breaths quickening as her hips meet his; no position change. Camera: three-quarter side medium close-up, both bodies and the supporting ${_surfaceName} visible; continuous motion. ${_stateNote}`;
+    const _creampieFinishAt = (p: string) => `Same ${_poseLabelFor(p)} position: he stays buried to the base inside her, drives in once more and ejaculates deep inside her in a clear internal creampie; his hips press flush against hers as the release lands, she trembles through her orgasm, and visible white semen seeps and trickles from where they are joined. Camera: side medium close-up, both bodies and the supporting ${_supportFor(p)} visible; continuous motion into the final moment, no cut and no position change. ${_stateNote}`;
+    function _poseLabelFor(p: string): string {
+      return _poseLabel[p] || p.replace(/_/g, ' ');
+    }
+    const _supportFor = (p: string): string => ['standing', 'bentStanding', 'lifted'].includes(p) ? `${_wall.replace(/^the\s+/i, '')} and ${_floor.replace(/^the\s+/i, '')}` : _supportPhrase;
+    const _poseExtraAt = (p: string, idx: number): string => {
+      const label = _poseLabelFor(p);
+      const support = _supportFor(p);
+      const variants = [
+        `Same ${label} position: he keeps their bodies joined and quickens to short, firm strokes; her hips meet his as her breath breaks with each thrust and their eyes stay locked. Camera: three-quarter side medium close-up, both bodies and the supporting ${support} visible; continuous motion, no new position. ${_stateNote}`,
+        `Same ${label} position: he rolls his hips deeper in slow measured strokes, one hand steadying her waist while her breathing deepens and she presses back to meet him. Camera: side medium close-up, both bodies connected and supported by the ${support}; no cut. ${_stateNote}`,
+        `Same ${label} position: he holds a deep rhythm, one hand on her hip while the other braces beside them; she meets each thrust as her body tightens. Camera: three-quarter rear view, both bodies and the supporting ${support} visible; continuous motion. ${_stateNote}`,
+      ];
+      return variants[idx % variants.length];
+    };
+
+    const _posePoolOrdered = ['doggy', 'cowgirl', 'prone', 'reverse_cowgirl', 'standing', 'bentStanding', 'lifted', 'missionary', 'piledriver']
+      .filter((p) => !!_adultPos[p] && _poseAllowed(p));
+    const _openingPoseKey = imageHasPenetration && _startPose && _posePoolOrdered.includes(_startPose) ? _startPose : '';
+    const _poseQueue = _posePoolOrdered.filter((p) => p !== _openingPoseKey);
+    if (_poseQueue.length === 0 && _posePoolOrdered.length) _poseQueue.push(..._posePoolOrdered);
+
+    const _oralTailLen = _finishMode === 'oral' ? _oralTail.length : (n >= 16 ? 2 : 1);
+    const _prefixAndForeplay = [..._prefix, ..._foreplayShots];
+    const _avail = Math.max(0, n - _prefixAndForeplay.length - _oralTailLen);
+    const _maxPoses = n >= 28 ? 7 : n >= 18 ? 5 : 3;
+    const _poseBlocks = _avail >= 2
+      ? Math.min(_maxPoses, Math.floor(_avail / 2), Math.max(1, _poseQueue.length))
+      : 0;
+    const _blockPoses: string[] = [];
+    for (let b = 0; b < _poseBlocks; b++) _blockPoses.push(_poseQueue[b % _poseQueue.length]);
+    let _extraBody = Math.max(0, _avail - _poseBlocks * 2);
+    let _extraIdx = 0;
+    const _penBody: string[] = [];
+    for (let b = 0; b < _poseBlocks; b++) {
+      const p = _blockPoses[b];
+      _penBody.push(_adultPos[p].enter, _adultPos[p].rhythm);
+      if (_extraBody > 0) {
+        _penBody.push(_poseExtraAt(p, _extraIdx++));
+        _extraBody--;
+      }
+    }
+    let _extraRound = 0;
+    while (_extraBody > 0 && _blockPoses.length > 0) {
+      const p = _blockPoses[_extraRound % _blockPoses.length];
+      _penBody.push(_poseExtraAt(p, _extraIdx++));
+      _extraRound++;
+      _extraBody--;
+    }
+    // 保证收尾镜头一定存在：即使前面镜头超出预算，也只压缩插入段落，不裁掉最后的口爆/内射镜头。
+    while (_penBody.length > _avail) _penBody.pop();
+    const _fallbackPoseForFinish = _blockPoses.length ? _blockPoses[_blockPoses.length - 1] : (_openingPoseKey || _poseA || _posePoolOrdered[0]);
+    while (_penBody.length < _avail) _penBody.push(_poseExtraAt(_fallbackPoseForFinish, _extraIdx++));
+    const _finishShots: string[] = _finishMode === 'oral'
+      ? _oralTail
+      : (n >= 16 ? [_creampieBuildupAt(_fallbackPoseForFinish), _creampieFinishAt(_fallbackPoseForFinish)] : [_creampieFinishAt(_fallbackPoseForFinish)]);
+    const _finishTail = _finishShots.slice(-Math.min(_finishShots.length, n));
+    const _baseShots = [..._prefixAndForeplay, ..._penBody];
+    let _seq = [..._baseShots, ..._finishTail];
+    if (_seq.length > n) {
+      const _keepFinish = Math.min(n, _finishTail.length);
+      _seq = [..._baseShots.slice(0, Math.max(0, n - _keepFinish)), ..._finishTail.slice(-_keepFinish)];
+    }
+    if (_finishTail.length && _seq.length === n) _seq[n - 1] = _finishTail[_finishTail.length - 1];
+    const _finalSeq = _seq.slice(0, n).map((shot, idx) => _stateForTimeline(shot, idx));
+    return _finalSeq;
   }
 
   for (let i = 0; i < n; i++) {
@@ -1795,18 +2318,24 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   script = unifySingleMale(sanitizeAgeTerms(script)).replace(/\bAn man\b/g, 'A man');
   // 场景检测同时看“剧本 + 用户主题”，避免 LLM 漏写小黑屋/室内导致场景只停在巷子。
   // 主题优先：主题本身给出 ≥2 个地点时，场景链只用主题，避免剧本里的 street/road 抢走“最终地点”。
-  const _themeLocs = collapseLocations(extractScriptLocations(themeHint));
-  const sceneText = _themeLocs.length >= 2 ? themeHint : `${script}\n${themeHint}`;
   const _imageRaw = isImageLikePrompt(script) ? script : (isImageLikePrompt(themeHint) ? themeHint : '');
   const _imageSrc = _imageRaw ? clampOneAction(_imageRaw) : '';
+  const _imageFirstFrame = _imageSrc ? detectImagePromptFirstFrameState(_imageSrc) : null;
+  const _themeLocs = collapseLocations(extractScriptLocations(themeHint));
+  // 图片直出视频时，场景锚点必须优先取图片提示词本身（首帧就是生成图），主题只在图片没写地点时补充。
+  const _imageSceneLocs = _imageRaw ? extractScriptLocations(_imageRaw) : [];
+  const sceneText = _imageRaw && _imageSceneLocs.length > 0
+    ? _imageRaw
+    : (_themeLocs.length >= 2 ? themeHint : `${script}\n${themeHint}`);
   const _imageLike0 = !!_imageSrc;
-  const _imageSolo = !!_imageSrc && (isExplicitSoloImagePrompt(_imageSrc) || isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc));
-  if (_imageSolo) hasMan = false;
-  if (_imageSrc && !hasMan && !isExplicitSoloImagePrompt(_imageSrc) && !isExplicitSoloImagePrompt(themeHint) && !isMasturbationImagePrompt(_imageSrc)) {
-    hasMan = true;
-  }
+  const _imageTwoWomenCue = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(_imageSrc);
+  const _imageHasManCue = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(_imageSrc);
+  const _explicitSoloCue = isExplicitSoloImagePrompt(_imageSrc) || isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc);
+  const _imageSolo = !!_imageSrc && !_imageTwoWomenCue && (_explicitSoloCue || !_imageHasManCue);
+  // 单图视频以图片文本的真实人物为准：单女画面一律 solo，不因性感服装补男性；两女或明确男性才走双人。
+  if (_imageSrc) hasMan = _imageTwoWomenCue ? false : !_imageSolo;
   const shots = _imageSrc
-    ? expandImagePromptToShots(_imageSrc, shotCount, hasMan, isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc), r18)
+    ? expandImagePromptToShots(_imageSrc, shotCount, hasMan, _imageSolo, r18, themeHint)
     : normalizeH3Script(script, { hasMan, coercive: false, theme: script, shotCount });
   // 只要有一点点主题内容就能靠 coercive/consensual 框架补齐到 12/20/30 镜，不能因为剧本偏短就整卡失败。
   if (shots.length < 2) return '';
@@ -1842,29 +2371,39 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const sceneAnchor = hasMan
     ? `${deriveSceneAnchor(sceneText)} ${_multiMan ? 'Subject 2 is the only man who moves; every other man stays frozen and motionless in the background, fully clothed, never touching her.' : 'Only one man exists in the entire video: Subject 2. Never duplicate him; never add a second male body, reflection, or shadow figure.'}`
     : deriveSceneAnchor(sceneText);
-  const wardrobeRule = 'Clothing comes from the current theme description. If the theme does not specify an item, use the clothing visible in Picture 1. Do not invent colors or garments.';
+  const wardrobeRule = _imageSrc && _imageFirstFrame
+    ? (_imageFirstFrame.state === 'clothed'
+      ? 'First-frame clothing comes ONLY from Picture 1: the opening frame is clothed; keep those exact garments until the written undress beat removes them. Do not invent colors or garments.'
+      : _imageFirstFrame.state === 'nude'
+        ? 'First-frame nudity comes ONLY from Picture 1: the opening frame is already fully nude; keep that exact nudity and exposed body from Shot 1 to the end, never add clothing or restart an undressing arc.'
+        : _imageFirstFrame.state === 'partial'
+          ? 'First-frame state comes ONLY from Picture 1: the opening frame is already partially clothed / partially nude; preserve the exact visible garments and exposed areas shown at the start; when a later shot explicitly removes a garment, keep it removed for every following shot; never reset to dressed or add clothing that is not shown.'
+          : 'First-frame clothing state must match Picture 1 exactly; if Picture 1 shows skin, keep that exposure; do not invent garments.')
+    : 'Clothing comes from the current theme description. If the theme does not specify an item, use the clothing visible in Picture 1. Do not invent colors or garments.';
   // 从当前主题/剧本提取一次服装锚点（不是硬编码锁），只写在 Subject/summary，防止 H3 中途换色。
   const wardrobeAnchorItems = extractWardrobe(`${script}\n${themeHint}`);
   const wardrobeAnchor = wardrobeAnchorItems ? `Wardrobe from the current theme: ${wardrobeAnchorItems}; keep these colors and pieces consistent until they are removed.` : '';
-  const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction with their hips and limbs on separate, physically plausible planes; for medium and wide shots show both bodies and their supporting surfaces clearly, and for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position; no overlapping torsos or extra limbs.';
+  const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction; torso, shoulders, hips and limbs stay connected and naturally aligned on the same body, with clear weight-bearing support (floor, wall, chair, bed, deck or other surface present in the scene) and clear physically plausible contact points; only during penetration are the two hips aligned and joined at the clear contact point; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet. For medium and wide shots show both bodies and their supporting surfaces clearly; for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position.';
   let framedShots = _imageLike0 ? shots : (detected === 'coercive' && hasMan ? ensureCoerciveArc(shots, sceneText, shotCount) : shots);
   // 裸体状态持久化：从“全部脱光”那一镜开始，后续每镜都显式标注两人全裸，
   // 防止 H3 在分段边界把衣服“穿回去”。
-  let nudeFrom = -1;
+  let nudeFrom = (_imageSrc && _imageFirstFrame && _imageFirstFrame.state === 'nude' && (!hasMan || _imageFirstFrame.bothNude)) ? 0 : -1;
   const SEX_VERB = /(?:fucks?|thrusts?|drives?|enters?|pounds?|penetrat\w*|strokes?|hips|takes her|pins her|bends her|knees?|mouth|gags?|sucks?|licks?|spanks?|slaps?|fingers?|rubs?|throat|oral|rides?|lap|creampie|finishes?|pulls? out|slams?|join)/i;
+  const _nudeTail = hasMan ? 'Both are fully nude; no clothing on either body.' : _imageTwoWomenCue ? 'Both women are fully nude; no clothing remains on either body.' : 'She is fully nude; no clothing remains on her body.';
+  const _nudeDetect = /(?:strips? the last garment|completely nude|no clothing remains|fully nude too|is now fully nude|she is fully nude|already fully nude)/i;
   framedShots = framedShots.map((s, i) => {
-    if (nudeFrom < 0 && /(?:strips? the last garment|completely nude|no clothing remains|fully nude too)/i.test(s)) nudeFrom = i;
+    if (nudeFrom < 0 && _nudeDetect.test(s)) nudeFrom = i;
     if (nudeFrom >= 0 && i > nudeFrom) {
       // 脱衣镜本身不补性行为（它只是脱光转场）。
-      if (/(?:strips? the last garment|completely nude|no clothing remains)/i.test(s)) {
-        return `${s} Both are fully nude; no clothing on either body.`;
+      if (_nudeDetect.test(s)) {
+        return `${s} ${_nudeTail}`;
       }
-      // 脱光之后的每一镜必须真的有性行为画面；只有台词/中性占位时补一句，避免静止空镜。
-      const bodyNoD = s.replace(/<d>[\s\S]*?<\/d>/g, '').replace(/Both are fully nude;? no clothing on either body\.?/gi, '').trim();
-      const fixed = bodyNoD.length < 15 || !SEX_VERB.test(bodyNoD)
+      // 脱光之后的每一镜必须有动作；只有台词/中性占位时补一句，避免静止空镜。
+      const bodyNoD = s.replace(/<d>[\s\S]*?<\/d>/g, '').replace(/Both are fully nude;? no clothing on either body\.?/gi, '').replace(/She is fully nude;? no clothing remains on her body\.?/gi, '').trim();
+      const fixed = hasMan && (bodyNoD.length < 15 || !SEX_VERB.test(bodyNoD))
         ? `${H3_SEX_FILLERS[i % H3_SEX_FILLERS.length]} ${s}`
         : s;
-      return `${fixed} Both are fully nude; no clothing on either body.`;
+      return `${fixed} ${_nudeTail}`;
     }
     return s;
   });
@@ -1929,10 +2468,31 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     return `[Shot ${i + 1}] ${stamp} ${shot}`;
   }).join('\n');
 
+  const _imageTextForWardrobe = `${_imageSrc || ''}\n${themeHint || ''}`;
+  const _maleLowerGarment = (() => {
+    if (!_imageFirstFrame || _imageFirstFrame.maleFullyNude || _imageFirstFrame.bothNude) return '';
+    const m = _imageTextForWardrobe.match(/\b(?:swim\s+trunks|trunks|shorts|boxers|briefs|trousers|pants|jeans)\b/i);
+    if (!m) return '';
+    const activeSex = /(?:thrust\w*|penetrat\w*|inside\s+(?:her|his)|enters?\s+her|cock\s+(?:is\s+)?inside|buried\s+(?:in|inside)\s+her|creampie|finish(?:es)?\s+inside)/i.test(_imageTextForWardrobe);
+    return activeSex ? ` His ${m[0]} stay pulled down only as far as needed for the act, in the exact position visible in the opening frame; do not pull them back up.` : '';
+  })();
+  const _photoManState = _imageSrc && _imageFirstFrame
+    ? (_imageFirstFrame.maleFullyNude || _imageFirstFrame.bothNude
+      ? 'The opening frame shows him already fully nude; keep that exact nude state from Shot 1 onward, never add clothing or reset him to dressed.'
+      : _imageFirstFrame.maleExposed
+        ? 'Preserve his exact clothing/nudity state shown in Picture 1; keep any exposed chest or bare skin and do not add garments that are not visible in the opening frame.'
+      : _imageFirstFrame.maleClothed
+        ? (_maleLowerGarment
+          ? `The opening frame shows him wearing the garments visible in Picture 1, with his lower garment pulled down as needed for penetration.${_maleLowerGarment} Keep his upper-body clothing state unchanged unless a later shot removes it.`
+          : 'The opening frame shows him clothed in the exact garments visible in Picture 1; keep those garments on and do not change them unless a later shot explicitly removes them.')
+      : _imageFirstFrame.state === 'clothed'
+        ? 'The opening frame shows him clothed; keep the exact clothing visible in Picture 1 until the detailed_description reaches the undress beat, then he removes his trousers and boxers and is fully nude from that shot onward.'
+        : 'Preserve the male clothing state visible in Picture 1; do not invent garments.')
+    : 'wearing the clothing from Picture 2, or the clothing described by the current theme, no bicycle. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.';
   const subject2 = hasMan
     ? (malePicture
-      ? '<Subject 2> is @Man <Picture 2> — the exact adult man shown in Picture 2, wearing the clothing from Picture 2, or the clothing described by the current theme, no bicycle. Preserve his face, hair, body proportions and identity from Picture 2; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.'
-      : '<Subject 2> is @Man — the adult man in the scene, wearing a dark shirt and dark trousers, no bicycle. Do NOT default to any race or skin tone. Preserve his identity if a male reference is present; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.')
+      ? `<Subject 2> is @Man <Picture 2> — the exact adult man shown in Picture 2. ${_photoManState} Preserve his face, hair, body proportions and identity from Picture 2; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`
+      : `<Subject 2> is @Man — the adult man in the scene; ${_photoManState} No bicycle. Do NOT default to any race or skin tone. Preserve his identity if a male reference is present; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`)
     : '';
 
   const speakerMap = hasMan
@@ -1968,13 +2528,13 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
 ${subject2}
 
 summary:
-[reference generation] ${summaryFirst} ${frameworkHint} ${hasMan ? 'Story arc: contained tension, first contact, escalating risk, three distinct and non-repeating positions, climax, aftermath; each position change is motivated by a line of dialogue or a physical shift, never a random reset.' : ''} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
+[reference generation] ${summaryFirst} ${frameworkHint} ${hasMan ? 'Story arc: contained tension, undressing, escalating intimacy, brief oral and fingering, multiple varied penetration positions with brief oral accents, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.' : ''} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
 
 retention_analysis:
 <Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing state is controlled only by the detailed_description.
-<Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is not used as a static first frame.
+<Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is the opening frame reference for Shot 1 only, then the scene continues in the same location with the written continuity.
 ${malePicture ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}
-Scene and action: fully_preserved from the current theme; only the written shot progression changes.
+Scene and action: fully_preserved from Picture 1 and the written scene; only the written shot progression changes.
 
 detailed_description:
 ${body}

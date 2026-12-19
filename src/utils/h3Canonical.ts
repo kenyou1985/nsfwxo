@@ -49,7 +49,7 @@ function sceneLine(ctx: H3CanonicalCtx): string {
     return `Scene: the theme's location progression is ${locs.join(' → ')}; the walk and the following happen only in the earlier locations, and all binding and sexual acts happen only at the final location (${finalLoc}); follow only these locations in order, and do not add any location not listed.`;
   }
   if (locs.length === 1) {
-    return `Scene: the ${locs[0]} described by the current theme; keep that same place from Shot 1 to the end.`;
+    return `Scene: the ${locs[0]} shown in Picture 1; keep that same place from Shot 1 to the end.`;
   }
   return '';
 }
@@ -182,7 +182,7 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
     t = t.replace(/Scene:[\s\S]*?\.(?=\s*(?:Only one man|Clothing, undressing|Never reset|\n|$))/gi, `${scene.replace(/\.$/, '')}.`);
     // 没有句号的 Scene 行：只到行尾，不跨行。
     t = t.replace(/Scene:[^\n.]*(?=\n|$)/gi, `${scene.replace(/\.$/, '')}`);
-    if (!/Scene:\s*the theme's location progression/i.test(t)) issues.push('scene-missing');
+    if (!/Scene:\s*the\b/i.test(t)) issues.push('scene-missing');
   }
 
   // 2) 分镜区：统一清理 + 地点归并 + 旁白尾巴
@@ -208,7 +208,7 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
     if (stripIdx >= 0) {
       cleaned = cleaned.map((s2, k) => {
         if (k <= stripIdx) return s2;
-        const fixed = s2.replace(DRESS_RE, 'fully nude').replace(/Fully clothed\.?/gi, 'Both are fully nude; no clothing on either body.');
+        const fixed = s2.replace(DRESS_RE, 'fully nude').replace(/(^|[.!?]\s+)Fully clothed\.?/g, '$1Both are fully nude; no clothing on either body.');
         if (!STRONG_SEX_RE.test(fixed) && /\b(?:phone|stalking|follow\w*|alley|filming)\b/i.test(fixed)) {
           issues.push('post-nude-regression-dropped');
           return '';
@@ -246,7 +246,7 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
     // 重编分镜号 + 6 秒时间戳
     const body = cleaned.map((s2, i) => {
       const rest = s2.replace(/^\[Shot\s+\d+\]\s*/, '').replace(/^\d{2}:\d{2}\.\d{3}\s*/, '')
-        .replace(/[,，]?\s*(?:natural skin texture|anatomically correct|50mm lens|shallow depth of field|cinematic lighting|photorealistic|8K|ultra-detailed)[\s\S]*$/i, '')
+        .replace(/[,，]?\s*(?:natural skin texture|anatomically correct proportions|50mm lens|shallow depth of field|cinematic lighting|photorealistic|8K|ultra-detailed)[\s\S]*$/i, '')
         .replace(/\.,/g, '.');
       const sec = i * 6;
       const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}.000`;

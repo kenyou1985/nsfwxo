@@ -236,7 +236,7 @@ function translateCn(text: string, map: Record<string, string>): string {
 
 // 地点的“中心名词”：只用于把 brick alley / alley bend / alley mouth 归成 alley，
 // 不属于主题→场景映射，任何主题都走同一套。
-const PLACE_HEAD_NOUNS = ['alley','street','road','lane','lot','yard','site','worksite','scaffold','scaffolding','bay','platform','room','bed','bedroom','kitchen','bathroom','shower','sauna','spa','office','classroom','library','corridor','hallway','stairwell','elevator','escalator','subway','train','bus','car','plane','mall','store','shop','market','boutique','hotel','motel','inn','hostel','apartment','house','cabin','tent','park','garden','greenhouse','courtyard','woods','forest','beach','desert','field','meadow','cliff','pool','rooftop','terrace','balcony','playground','garage','parking','warehouse','factory','building','dock','pier','bridge','tunnel','cave','cell','cage','basement','attic','hall','lobby','gym','locker','studio','dungeon','stage','backstage','bar','club','restaurant','cafe','hospital','clinic','lab','laboratory','morgue','temple','church','shrine','vault','laundry','pantry','storage'];
+const PLACE_HEAD_NOUNS = ['alley','street','road','lane','lot','yard','site','worksite','scaffold','scaffolding','bay','platform','room','bed','bedroom','kitchen','bathroom','shower','sauna','bathtub','tub','jacuzzi','spa','office','classroom','library','corridor','hallway','stairwell','elevator','escalator','subway','train','bus','car','plane','mall','store','shop','market','boutique','hotel','motel','inn','hostel','apartment','house','cabin','tent','park','garden','greenhouse','courtyard','woods','forest','beach','desert','field','meadow','cliff','pool','rooftop','terrace','balcony','playground','garage','parking','warehouse','factory','building','dock','pier','bridge','tunnel','cave','cell','cage','basement','attic','hall','lobby','gym','locker','studio','dungeon','stage','backstage','bar','club','restaurant','cafe','hospital','clinic','lab','laboratory','morgue','temple','church','shrine','vault','laundry','pantry','storage'];
 const SITE_COMPOUND_RE = /\b(?:construction|building|work|demolition)\s+(?:site|yard)\b/i;
 const SUBPART_WORDS = ['bay','platform','upright','tower','crossbar','cross','bar','bars','pole','poles','pipe','rail','level','midlevel','landing','corner','bend','mouth','edge','end','side','top','bottom','middle','foreground','background','passage','path','walkway','height','chest','gate','fence','yard','site','lot','vertical','horizontal','mid','lower','upper'];
 function placeHeadNoun(loc: string): string {
@@ -308,7 +308,10 @@ function _sortByDoc(items: string[], raw: string): string[] {
 
 export function extractScriptLocations(text: string): string[] {
   // 全局：风格词组不是地点（depth of field / field of view）
-  const raw = String(text || '').replace(/\bdepth of field\b/gi, '').replace(/\bfield of view\b/gi, '');
+  const raw = String(text || '')
+    .replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles')
+    .replace(/\bdepth of field\b/gi, '')
+    .replace(/\bfield of view\b/gi, '');
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (loc: string) => {

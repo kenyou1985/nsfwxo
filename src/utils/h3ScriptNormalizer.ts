@@ -34,7 +34,7 @@ export function stripOrphanSpeech(text: string): string {
           const t = p.trim();
           if (!t) return false;
           // 有说话/嗓音关键词 → 旁白
-          if (/\b(?:voice|whisper\w*|mutter\w*|murmur\w*|under (?:his|her) breath|says?|answers?|commands?|orders?|snaps?|snarls?|hisses?|tone|cries out|moans?|gasps?|begs?|warns?|pleads?|whimpers?|sobs?|tells?|yells?|shouts?|cries?|calls?|strips her dignity)\b/i.test(t)) return false;
+          if (/\b(?:voice|whisper\w*|mutter\w*|murmur\w*|under (?:his|her) breath|says?|answers?|commands?|orders?|snaps?|snarls?|hisses?|tone|cries out|tells?|yells?|shouts?|cries?|calls?|strips her dignity)\b/i.test(t)) return false;
           // 纯声音说明句（No dialogue. / Only heel clicks...）
           if (/^(?:no\s+(?:dialogue|speech)\b|only\s+(?:the\s+)?(?:sound|heel|shutter|fabric|breath))/i.test(t)) return false;
           // 导演注释/元话语（as the theme requires / the theme's ... beat / no chase yet）→ 不是画面
@@ -365,11 +365,22 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
   let shots = [...byNum.entries()].sort((a, b) => a[0] - b[0]).slice(0, opts.shotCount || 12).map(([, v]) => v);
 
   const anchor = 'Fully clothed.';
-  const maleNude = /(?:\b(?:man|he)\b[^.\n]{0,100}\b(?:fully\s+|still\s+)?nude\b|\bboth\s+(?:are\s+|now\s+|still\s+)?(?:fully\s+)?nude\b|\bhe\s+(?:is\s+|now\s+)?shirtless\b|\b(?:his\s+)?(?:torso|chest)\s+(?:is\s+)?bare\b|\brevealing\s+(?:a\s+)?(?:massive\s+)?(?:tattooed\s+)?chest\b|\bhis\s+(?:\w+\s+){0,4}(?:cock|penis)\s+(?:springs|is|comes)\s+free\b|\bhis\s+\w+\s+(?:cock|penis)\s+(?:out|free)\b|(?:\bhe\s+)?(?:then\s+)?(?:yanks?|pulls?|rips?|strips?|shoves?)\s+(?:his|the)\s+(?:own\s+)?(?:hoodie|t-shirt|shirt|tee|top|clothes)[^.;]*|\bhe\s+(?:remains?|stays?)\s+in\s+(?:jeans|pants|trousers)\s+only\b|\bhe\s+(?:shoves|kicks|pushes|strips)\s+(?:his|the)\s+(?:jeans|pants|trousers|boxers|clothes)[^.;]*|\bclothing stays off forever\b)/gi;
-  // coercive 框架前 4 镜男性穿衣；Shot 5 是男性脱裤/全裸的动作点，不能清洗掉。
-  const maleCleanUntil = coercive ? 4 : shots.findIndex((s0) => maleNude.test(s0));
-  const maleLimit = maleCleanUntil > 0 ? maleCleanUntil : (coercive ? 4 : 0);
+  const maleNudePattern = /(?:\b(?:man|he)\b[^.\n]{0,100}\b(?:fully\s+|still\s+)?nude\b|\bboth\s+(?:are\s+|now\s+|still\s+)?(?:fully\s+)?nude\b|\bhe\s+(?:is\s+|now\s+)?shirtless\b|\b(?:his\s+)?(?:torso|chest)\s+(?:is\s+)?bare\b|\brevealing\s+(?:a\s+)?(?:massive\s+)?(?:tattooed\s+)?chest\b|\bhis\s+(?:\w+\s+){0,4}(?:cock|penis)\s+(?:springs|is|comes)\s+free\b|\bhis\s+\w+\s+(?:cock|penis)\s+(?:out|free)\b|(?:\bhe\s+)?(?:then\s+)?(?:yanks?|pulls?|rips?|strips?|shoves?)\s+(?:his|the)\s+(?:own\s+)?(?:hoodie|t-shirt|shirt|tee|top|clothes)[^.;]*|\bhe\s+(?:remains?|stays?)\s+in\s+(?:jeans|pants|trousers)\s+only\b|\bhe\s+(?:shoves|kicks|pushes|strips)\s+(?:his|the)\s+(?:jeans|pants|trousers|boxers|clothes)[^.;]*|\bclothing stays off forever\b)/i;
+  const maleNude = new RegExp(maleNudePattern.source, 'gi');
+  const existingNudity = /(?:\b(?:nude|naked|unclothed|topless|shirtless|partially\s+nude|fully\s+nude)\b|\bno clothing\s+(?:remains|on)\b|\b(?:bare|exposed)\s+(?:breasts?|chest|skin)\b|\bbreasts?\s+(?:are\s+)?(?:bare|exposed)\b|\balready\s+(?:fully\s+)?nude\b)/i;
+  // 首镜已经是裸体/半裸的图片分镜（如浴缸首帧），不能补 “Fully clothed.”；
+  // 循环里也跳过已经出现裸体状态的镜头，避免与画面/动作互相矛盾。
+  // coercive 框架始终强制前 4 镜男性穿衣；其他场景若首镜已裸，则跳过全部补穿衣。
+  // 图片直出的 H3 已由首帧状态字段控制服装/裸体连续性，不能再按“后面出现 nude”倒推前文补 Fully clothed。
+  const isReferencePrompt = /\[reference generation\]|<Picture\s*1>/i.test(raw);
+  const openingAlreadyNude = isReferencePrompt || (!coercive && existingNudity.test(shots[0] || ''));
+  const firstNudityIdx = coercive ? -1 : shots.findIndex((s0) => existingNudity.test(s0));
+  const maleCleanUntil = coercive ? 4 : shots.findIndex((s0) => maleNudePattern.test(s0));
+  const maleLimit = openingAlreadyNude || firstNudityIdx === 0
+    ? 0
+    : (maleCleanUntil > 0 ? maleCleanUntil : (coercive ? 4 : 0));
   for (let i = 0; i < Math.min(maleLimit, shots.length); i++) {
+    if (!coercive && (existingNudity.test(shots[i]) || (firstNudityIdx >= 0 && i >= firstNudityIdx))) continue;
     shots[i] = shots[i].replace(maleNude, 'he keeps his dark shirt and trousers on');
     if (!/fully clothed|no male nudity|trousers remain on|keeps his dark shirt/i.test(shots[i])) {
       shots[i] = `${shots[i]} ${anchor}`.trim();

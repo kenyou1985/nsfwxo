@@ -13,10 +13,10 @@ import { collapseLocations, translateChineseTerms, enforceH3Speakers } from './h
 import { stripOrphanSpeech } from './h3ScriptNormalizer';
 
 const SEX_FILL = [
-  'He fucks her hard in the same position, hips snapping.',
-  'He drives into her from behind, one hand in her hair.',
-  'He pins her to the pole and thrusts deep, breathing at her ear.',
-  'He holds her hips and pounds into her, the steel creaking under them.',
+  'He keeps their bodies joined and moves with her in the same position.',
+  'She follows his rhythm, hands braced against him, without changing position.',
+  'He steadies her hips and stays close as the motion continues.',
+  'Their bodies remain connected while the rhythm deepens and breathing quickens.',
 ];
 
 const PROTECT_RE = /(<d>[\s\S]*?<\/d>|河北彩花|马库斯)/g;
@@ -138,14 +138,14 @@ export function selfCheckH3Prompt(raw: string): SelfCheckResult {
         const dlg = (body.match(/<d>([\s\S]*?)<\/d>/) || [])[1] || '';
         const sexCtx = /夹紧|转过来|腿抬好|自己动|含深点|张嘴|别躲|接好|又要去了|受不了|好深|轻点|不要停/.test(dlg);
         const sexFillers = [
-          'He drives into her from behind, hips snapping, one hand in her hair.',
-          'He holds her hips and fucks her harder, the steel creaking under them.',
-          'He pins her to the pole and thrusts deep, breathing at her ear.',
+          'He keeps their bodies close and moves with her in the same position.',
+          'She follows his rhythm, hands braced against his shoulders.',
+          'He steadies her waist and keeps the same pace without pulling away.',
         ];
         const neutralFillers = [
-          'He keeps her in place at the same spot, body close, still holding her.',
-          'He holds her still, one hand on her hip, the other braced on the steel.',
-          'He keeps her pinned where she is, breathing close to her ear.',
+          'He keeps her close at the same spot, body close, still holding her.',
+          'He holds her steady, one hand on her hip, the other braced beside her.',
+          'He keeps her close where she is, breathing near her ear.',
         ];
         const arr = sexCtx ? sexFillers : neutralFillers;
         body = `${arr[shots.length % arr.length]} ${body}`.trim();

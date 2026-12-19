@@ -33,7 +33,10 @@ try:
 except ImportError:
     websocket = None
 
-BASE = '/Users/kenyou/Desktop/Ai/nsfwxo/backend/rh_h3_web'
+_RH_HERE = os.path.dirname(os.path.abspath(__file__))
+_RH_LOCAL_WEB = os.path.abspath(os.path.join(_RH_HERE, '..', '..', '..', 'rh_h3_web'))
+# Railway/容器内由 Dockerfile 注入 RH_H3_DIR=/app/rh_h3_web；本地开发回落到 backend/rh_h3_web。
+BASE = os.environ.get('RH_H3_DIR') or (_RH_LOCAL_WEB if os.path.isdir(_RH_LOCAL_WEB) else _RH_HERE)
 VIDEOS_DIR = os.path.join(BASE, 'videos')            # 产物目录固定 web/videos 下（年月日+8位随机子目录）
 IMAGES_DIR = os.path.join(BASE, 'image')             # 图片产物目录固定 web/image 下（年月日+8位随机子目录）
 REFS_DIR = os.path.join(BASE, 'refs')

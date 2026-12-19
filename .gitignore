@@ -18,7 +18,10 @@ backend/rh_h3_web/image/
 backend/rh_h3_web/refs/
 backend/rh_h3_web/videos/
 backend/rh_h3_web/audio/
-backend/rh_h3_web/wf_json_local/
+backend/rh_h3_web/wf_json_local/*
+# 线上 Chain/旧工作流提交需要的模板 JSON 必须随仓库部署（其余本机保存的 JSON 仍忽略）
+!backend/rh_h3_web/wf_json_local/2117221178451431425.json
+!backend/rh_h3_web/wf_json_local/2110330160000516098.json
 backend/rh_h3_web/rh_state.json
 backend/app/services/daotai_runtime/rh_state.json
 backend/app/services/daotai_runtime/image/
