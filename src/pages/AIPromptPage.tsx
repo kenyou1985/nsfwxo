@@ -1306,11 +1306,18 @@ function computePerSegShots(prompt: string, segments: number, routes: number, fa
 
 function deriveSceneAnchor(text: string): string {
   const t = String(text || '');
-  // 地点完全来自“剧本 Location 字段 + 主题正文”，不维护主题→场景硬编码表。
-  const _allLocs = collapseLocations(extractScriptLocations(t)).map((l) => l.replace(/\s+(?:in|with|on|at|beside|near)\s+[a-z].*$/i, '').trim()).filter(Boolean);
+  // 地点来自“Location 字段 + 主题/首句正文”，不维护主题→场景硬编码表。
+  const _cleanLocs = (s: string) => collapseLocations(extractScriptLocations(s))
+    .map((l) => l.replace(/\s+(?:in|with|on|at|beside|near)\s+[a-z].*$/i, '').trim())
+    .filter(Boolean);
+  const _imageLike = isImageLikePrompt(t);
+  // 图像提示词的首句通常就是 Picture 1 的开场地点；先看首句，避免后文偶发的冲突地点词抢走锚点。
+  const _firstClause = t.split(/[.!?]/)[0] || t;
+  const _firstLocs = _cleanLocs(_firstClause);
+  const _allLocs = _imageLike && _firstLocs.length ? _firstLocs : _cleanLocs(t);
   const _compound = /\bdining room\b/i.test(t) ? 'dining room' : (/\bliving room\b/i.test(t) ? 'living room' : '');
   const _pickLocs = _compound ? [_compound] : _allLocs;
-  const locs = isImageLikePrompt(t) ? _pickLocs.slice(0, 1) : _pickLocs;
+  const locs = _imageLike ? _pickLocs.slice(0, 1) : _pickLocs;
   if (locs.length > 1) {
     const finalLoc = locs[locs.length - 1].replace(/^the\s+/i, '');
     return `Scene: the theme's location progression is ${locs.join(' → ')}; the walk and the following happen only in the earlier locations, and all binding and sexual acts happen only at the final location (${finalLoc}); follow only these locations in order, and do not add any location not listed.`;
@@ -1530,16 +1537,50 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     .replace(/\bwhite\s+subway\s+tiles?\b/gi, (m) => /^W/.test(m) ? 'Small white ceramic wall tiles' : 'small white ceramic wall tiles')
     .replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles');
   if (src && !/[.!?]$/.test(src)) src += '.';
-  const lower = src.toLowerCase();
+  let lower = src.toLowerCase();
   const hasManInText = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(lower);
   const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(lower);
   // 单人女性图片：只要画面没有男性线索，就一律走女生自慰脚本，不再因为性感服装而凭空补一个男人。
   const solo = !twoWomen && (forceSolo || !hasManInText);
   const maleMode = !twoWomen && !solo && hasManInText;
-  // 车辆内景里的 “cabin” 不是电梯：先识别车辆/车库，再判断电梯，避免把车内场景误写成 elevator。
-  const _isCar = /\b(?:car|sedan|coupe|suv|hatchback|vehicle|automobile|convertible|backseat|back seat|rear seat|front seat|passenger seat|windshield|dashboard|steering wheel)\b|车震|汽车|轿车|车内|后座|后排/i.test(lower);
-  const _isGarage = /\b(?:garage|underground garage|parking garage|parking lot|concrete pillars?|stall lines?)\b|车库|地下车库|停车库|停车位/i.test(lower);
-  const _isElevator = !_isCar && !_isGarage && (/\b(?:elevator|lift)\b|电梯/i.test(lower) || (/\bcabin\b/i.test(lower) && /\b(?:elevator|floor buttons?|handrail|folding doors?|lift doors?)\b/i.test(lower)));
+  // 主场景解析：优先看主题标签和首句场景线索，否则取正文里最早出现的场景线索；
+  // 不被后文偶发的冲突词（例如电梯描述中出现一句 cramped car）覆盖，也不依赖主题→场景白名单。
+  const _themeSceneLead = String(themeHint || '').slice(0, 220).toLowerCase();
+  const _elevCueRe = /\b(?:elevator|lift)\b|电梯/i;
+  const _carCueRe = /\b(?:car|sedan|coupe|suv|hatchback|vehicle|automobile|convertible|backseat|back seat|rear seat|front seat|passenger seat|windshield|dashboard|steering wheel)\b|车震|汽车|轿车|车内|后座|后排/i;
+  const _garageCueRe = /\b(?:garage|underground garage|parking garage|parking lot|concrete pillars?|stall lines?)\b|车库|地下车库|停车库|停车位/i;
+  const _sceneLead = `${_themeSceneLead} ${(src.split(/[.!?]/)[0] || src).toLowerCase()}`;
+  const _mElev = _sceneLead.search(_elevCueRe);
+  const _mCar = _sceneLead.search(_carCueRe);
+  const _mGarage = _sceneLead.search(_garageCueRe);
+  let _sceneKind = '';
+  const _sceneCandidates: Array<[number, string]> = [];
+  if (_mElev >= 0) _sceneCandidates.push([_mElev, 'elevator']);
+  if (_mCar >= 0) _sceneCandidates.push([_mCar, 'car']);
+  if (_mGarage >= 0) _sceneCandidates.push([_mGarage, 'garage']);
+  if (!_sceneCandidates.length && /\bcabin\b/i.test(lower) && /\b(?:floor numbers?|emergency phone|stainless panels|mirrored wall)\b/i.test(lower)) {
+    _sceneCandidates.push([lower.search(/\bcabin\b/i), 'elevator']);
+  }
+  if (_sceneCandidates.length) {
+    _sceneCandidates.sort((a, b) => a[0] - b[0]);
+    _sceneKind = _sceneCandidates[0][1];
+    if (_sceneKind === 'garage' && _mCar >= 0) _sceneKind = 'car';
+  }
+  const _isElevator = _sceneKind === 'elevator';
+  const _isCar = _sceneKind === 'car';
+  const _isGarage = _sceneKind === 'garage';
+  // 主场景已明确为电梯时，清掉正文里偶发/串写的车辆词，避免 H3 首帧句子把模型带回车内。
+  if (_isElevator) {
+    src = src
+      .replace(/\bcramped\s+car\b/gi, 'cramped elevator')
+      .replace(/\bcar\s+interior\b/gi, 'elevator interior')
+      .replace(/\bcar\s+seat\b/gi, 'elevator wall')
+      .replace(/\b(?:rear|back|front)\s+seat\b/gi, 'elevator wall')
+      .replace(/\bcar\s+floor\b/gi, 'elevator floor')
+      .replace(/\bcar\s+door\b/gi, 'elevator door')
+      .replace(/\b(?:inside|in|into|within)\s+(?:the\s+|a\s+|an\s+)?(?:parked\s+|cramped\s+)?(?:car|sedan|vehicle|automobile)\b/gi, 'inside the elevator');
+    lower = src.toLowerCase();
+  }
   const _sceneLower = lower.replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles');
   const _isBathtub = /\b(?:bathtub|bathtubs|jacuzzi|hot tub|tub)\b|浴缸/i.test(_sceneLower);
   const _carSeatName = /\bfront seat\b/i.test(lower) ? 'front seat' : /\brear seat\b|\bback ?seat\b/i.test(lower) ? 'rear seat' : 'car seat';
@@ -1571,6 +1612,17 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
             : 'The first frame is already fully nude as in Picture 1; preserve that exact nudity in every shot, never add clothing.')
       : 'Start with the exact Picture 1 partial clothing state (only the visible garments and exposed areas shown); keep each remaining garment until a shot explicitly removes it, then keep the new state and never dress again; never add clothing or reset to dressed.')
     : 'Start with the exact Picture 1 clothing state; keep each garment until a shot explicitly removes it, then keep the new state; never add clothing or reset to dressed.';
+  const _stateShort = _exposedFirstFrame
+    ? (_fullyNudeFirstFrame
+      ? (_bothNudeFirstFrame
+        ? 'Keep both fully nude as in Picture 1.'
+        : solo
+          ? 'Keep her fully nude as in Picture 1.'
+          : hasMan
+            ? 'Keep her fully nude and his exact Picture 1 clothing state; never add clothing.'
+            : 'Keep the first-frame nudity as in Picture 1.')
+      : 'Keep the exact partial clothing and exposed areas from Picture 1; never add clothing.')
+    : 'Keep Picture 1 clothing until explicitly removed; never add clothing.';
   // 全局：地点取图片文本里第一个合法地点名词；电梯单独识别，避免落入 bed 默认。
   const _loc = (_isCar ? 'car interior'
     : _isGarage ? 'garage'
@@ -1594,6 +1646,9 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _isSubway = /\b(?:subway|train|metro|carriage)\b|地铁|车厢|列车/i.test(_sceneLower) || /\b(?:subway|train|metro|carriage)\b|地铁|车厢/i.test(_loc);
   const _isSlidingGlassDoor = /\b(?:sliding glass doors?|glass doors?|glass pane|train door|door pane)\b|玻璃门/i.test(lower);
   const _isTrainScene = /\b(?:train|commuter|carriage)\b|列车|车厢/i.test(_sceneLower);
+  const _isOutdoor = /\b(?:meadow|field|forest|woods|woodland|beach|shore|seaside|park|street|alley|road|rooftop|terrace|balcony|garden|outdoor|outdoors|grass|lawn|clearing|hill|desert|riverbank|river|lake|sand|straw)\b|草地|田野|野外|森林|海滩|公园|街道|巷|天台|露台|花园|户外/i.test(lower);
+  const _hasExplicitWall = /\b(?:wall|walls|door|glass|window|mirror|pillar|column|railing|banister|handrail|vanity|counter|desk|table|sink|shower|locker|doorframe|bathtub rim)\b|墙|门|玻璃|窗|镜|柱|栏杆|洗手台|台面|桌/i.test(lower);
+  const _hasWallSupport = _isElevator || _isCar || (_isSubway && _isSlidingGlassDoor) || _isBathtub || _hasExplicitWall || !_isOutdoor;
   const _isKitchen = /\b(?:kitchen|counter)\b|厨房|料理台/i.test(lower);
   const _isStudio = /\b(?:photo studio|photography studio|cyclorama|seamless backdrop)\b|摄影棚|无缝背景/i.test(lower);
   const _isDraftingTable = /\b(?:drafting table|drawing table|work table|worktable)\b|画板桌|制图桌|工作台/i.test(lower);
@@ -1635,7 +1690,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     : _isBed ? 'bed edge'
     : '';
   const _hasSeat = !!_seat;
-  const _wall = _isElevator ? 'elevator wall' : _isCar ? 'car door' : _isSubway ? (_isSlidingGlassDoor ? 'sliding glass door' : 'steel pole') : _isBathtub ? 'bathtub edge' : _isPool ? 'poolside wall' : 'wall';
+  const _wall = _isElevator ? 'elevator wall' : _isCar ? 'car door' : _isSubway ? (_isSlidingGlassDoor ? 'sliding glass door' : 'steel pole') : _isBathtub ? 'bathtub edge' : _isPool ? 'poolside wall' : (_hasWallSupport ? 'wall' : _surface);
   const _floor = _isElevator ? 'elevator floor' : _isCar ? 'car floor' : _isSubway ? (_isTrainScene ? 'train floor' : 'subway car floor') : _isBathtub ? 'bathtub floor' : _isPool ? 'pool deck' : _isOffice ? 'office floor' : (_isBed && (_loc === 'bed' || _loc === 'wide bed')) ? 'floor' : `${_loc} floor`;
 
   const n = Math.max(6, shotCount);
@@ -1646,8 +1701,8 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
 
   if (twoWomen) {
     const _twSeat = _seat || _floor;
-    const _twSeatEdge = _seat ? `${_seat} edge` : _wall;
-    const _twBack = _seat ? (_seat === 'bed edge' ? 'bed' : _seat) : _wall;
+    const _twSeatEdge = _seat ? `${_seat} edge` : (_hasWallSupport ? _wall : _surface);
+    const _twBack = _seat ? (_seat === 'bed edge' ? 'bed' : _seat) : (_hasWallSupport ? _wall : _surface);
     const _twSurface = _surface.replace(/^the\s+/i, '');
     const _twFloorSurface = /floor/i.test(_twSurface);
     const _twOver = _twFloorSurface ? `onto the ${_twSurface}` : `over the edge of the ${_twSurface}`;
@@ -1847,10 +1902,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     const _undress = _bottomName === 'dress'
       ? `he pulls her ${_topName === 'dress' ? 'dress' : _topName} up over her hips and lifts it off over her head`
       : `he pushes the open ${_topName} off her shoulders and lets it fall, then hooks his fingers into the waistband of ${_bottomLabel} and slides it down her legs while she steps out of it`;
-    const _nudeNote = '';
-    const _stateNote = (imageSexStarted || _exposedFirstFrame)
-      ? _firstStateNote
-      : _nudeNote;
+    const _stateNote = _stateShort;
     let _hash = 0;
     for (let ci = 0; ci < lower.length; ci++) _hash = ((_hash * 31) + lower.charCodeAt(ci)) >>> 0;
     const _finishHint = `${lower}\n${String(themeHint || '').toLowerCase()}`;
@@ -1860,31 +1912,32 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
         ? 'creampie'
         : (_hash % 2 === 0 ? 'oral' : 'creampie');
 
-    const _standingPool = ['standing', 'bentStanding', 'lifted'];
+    const _standingPool = ['standing', 'bentStanding', 'lifted', 'sideStanding', 'wallWrap', 'wallSquat'];
     const _poseAllowed = (p: string): boolean => {
+      if (_standingPool.includes(p) && !_hasWallSupport) return false;
       if (_isElevator) return _standingPool.includes(p);
-      if (_isCar) return ['missionary', 'cowgirl', 'reverse_cowgirl', 'doggy', 'prone'].includes(p);
+      if (_isCar) return ['missionary', 'cowgirl', 'reverse_cowgirl', 'doggy', 'prone', 'spooning', 'seatedEdge'].includes(p);
       if (_isBathtub) return p === 'cowgirl' || p === 'reverse_cowgirl';
       if (_isPool && !_isLoungeChair) return ['missionary', 'doggy', 'prone'].includes(p);
       if (_isLoungeChair && p === 'spooning') return false;
-      if (p === 'spooning') return _canLie && !_isCar && !_isLoungeChair && !_isTerrace;
-      if (p === 'seatedEdge') return !_isFloorSurface && !_isCar && !_isBathtub && !_isPool && !_isElevator && !_isLoungeChair && !_isTerrace;
+      if (p === 'spooning') return _canLie && !_isLoungeChair && !_isTerrace;
+      if (p === 'seatedEdge') return !_isFloorSurface && !_isBathtub && !_isPool && !_isElevator && !_isLoungeChair && !_isTerrace;
       if (p === 'piledriver') return _canLie && (_isBed || _isSofa);
-      if ((p === 'cowgirl' || p === 'reverse_cowgirl') && !_hasSeat) return false;
+      if ((p === 'cowgirl' || p === 'reverse_cowgirl') && !_hasSeat && !_canLie) return false;
       if (p === 'doggy' || p === 'missionary' || p === 'prone') return _canLie;
       return true;
     };
     const _defaultPool = _isElevator
       ? _standingPool
       : _isCar
-        ? ['missionary', 'cowgirl', 'doggy', 'reverse_cowgirl', 'prone'].filter(_poseAllowed)
+        ? ['missionary', 'cowgirl', 'doggy', 'reverse_cowgirl', 'prone', 'spooning', 'seatedEdge'].filter(_poseAllowed)
       : _isBathtub
         ? ['cowgirl', 'reverse_cowgirl'].filter(_poseAllowed)
         : _isLoungeChair
           ? ['cowgirl', 'missionary', 'doggy', 'reverse_cowgirl', 'prone'].filter(_poseAllowed)
           : _isPool
             ? ['missionary', 'doggy', 'prone'].filter(_poseAllowed)
-            : ['missionary', 'cowgirl', 'doggy', 'spooning', 'reverse_cowgirl', 'seatedEdge', 'lifted', 'standing', 'bentStanding', 'prone', 'piledriver'].filter(_poseAllowed);
+            : ['missionary', 'cowgirl', 'doggy', 'spooning', 'reverse_cowgirl', 'seatedEdge', 'lifted', 'standing', 'bentStanding', 'sideStanding', 'wallWrap', 'wallSquat', 'prone', 'piledriver'].filter(_poseAllowed);
     const _poseOrder: Record<string, string[]> = _isLoungeChair
       ? {
         cowgirl: ['missionary', 'reverse_cowgirl', 'doggy'],
@@ -1921,7 +1974,8 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     const _poseB = _alt.find((p) => p !== _poseA && _poseAllowed(p)) || _poseA;
     const _poseLabel: Record<string, string> = {
       doggy: 'from behind', missionary: 'missionary', cowgirl: 'cowgirl',
-      reverse_cowgirl: 'reverse cowgirl', standing: 'standing', bentStanding: 'standing from behind against the wall', lifted: 'standing with one leg lifted', prone: 'prone from behind',
+      reverse_cowgirl: 'reverse cowgirl', standing: 'standing', bentStanding: 'standing from behind against the wall', lifted: 'standing with one leg lifted',
+      sideStanding: 'side-on standing against the wall', wallWrap: 'lifted against the wall with legs wrapped around him', wallSquat: 'squatting back against the wall', prone: 'prone from behind',
       spooning: 'side-by-side spooning', seatedEdge: 'seated at the edge with her legs open', piledriver: 'piledriver',
     };
     const _kneelSupport = _isFloorSurface ? _surfaceName : _floor;
@@ -1953,6 +2007,18 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       lifted: {
         enter: `He faces her against the ${_wall} and lifts one of her legs to his hip; she braces back against the ${_wall} with arms around his shoulders and one foot on the ${_floor}, and he enters her standing in one steady motion. ${_stateNote} ${_wideCam}`,
         rhythm: `He supports her raised thigh and thrusts steadily while her back stays against the ${_wall}, one foot on the ${_floor}, her arms around his shoulders. ${_stateNote} ${_wideCam}`,
+      },
+      sideStanding: {
+        enter: `She stands side-on beside the ${_wall}, one forearm braced on it and one foot planted on the ${_floor}; he stands close against her side, lifts her near leg back to his hip, and enters her from the side in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He holds her raised thigh and drives into her from the side while her forearm stays braced on the ${_wall}, her standing foot planted on the ${_floor}, and her free hand grips his arm. ${_stateNote} ${_wideCam}`,
+      },
+      wallWrap: {
+        enter: `He lifts her fully against the ${_wall}, her back braced on it, both legs wrapped around his waist and her arms linked around his shoulders; he supports her hips in both hands and enters her in one steady upward motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He holds her weight against the ${_wall} with both hands under her hips and thrusts upward while both her legs stay wrapped around his waist and her arms stay around his shoulders. ${_stateNote} ${_wideCam}`,
+      },
+      wallSquat: {
+        enter: `Her back slides down the ${_wall} until she squats with her heels planted on the ${_floor} and knees apart; he kneels on one knee in front of her on the ${_floor}, braces one hand on the ${_wall}, and enters her in one steady motion. ${_stateNote} ${_wideCam}`,
+        rhythm: `He braces one hand on the ${_wall} and thrusts steadily while she stays squatted with her back against the ${_wall}, heels planted on the ${_floor}, knees apart, and her hands gripping his shoulders. ${_stateNote} ${_wideCam}`,
       },
       prone: {
         enter: `She lies face-down on the ${_surfaceName}, head turned to one side, hips slightly raised; he kneels on the ${_kneelSupport} behind her and enters her from behind in one steady motion. ${_stateNote} ${_wideCam}`,
@@ -2088,6 +2154,53 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       return [buildup, finish];
     };
 
+    const _supportForPoseKey = (poseKey: string): string => (
+      ['standing', 'bentStanding', 'lifted', 'sideStanding', 'wallWrap', 'wallSquat'].includes(poseKey)
+        ? `${_wall.replace(/^the\s+/i, '')} and ${_floor.replace(/^the\s+/i, '')}`
+        : _supportPhrase
+    );
+    const _poseExtraFor = (poseKey: string, idx: number): string => {
+      const label = _poseLabel[poseKey] || poseKey.replace(/_/g, ' ');
+      const support = _supportForPoseKey(poseKey);
+      const frontFacing = ['missionary', 'cowgirl', 'lifted', 'standing', 'sideStanding', 'seatedEdge'].includes(poseKey);
+      const extraCam = frontFacing ? 'three-quarter front-side view' : 'three-quarter rear view';
+      const variants = [
+        `Same ${label} position: he keeps their bodies joined and quickens to short, firm strokes; her hips meet his as her breath breaks with each thrust and their eyes stay locked. Camera: ${extraCam}, both bodies and the supporting ${support} visible; continuous motion, no new position. ${_stateNote}`,
+        `Same ${label} position: he rolls his hips deeper in slow measured strokes, one hand steadying her waist while her breathing deepens and she presses back to meet him. Camera: side medium close-up, both bodies connected and supported by the ${support}; no cut. ${_stateNote}`,
+        `Same ${label} position: he holds a deep rhythm, one hand on her hip while the other braces beside them; she meets each thrust as her body tightens. Camera: ${extraCam}, both bodies and the supporting ${support} visible; continuous motion. ${_stateNote}`,
+      ];
+      return variants[idx % variants.length];
+    };
+    const _buildPoseBlocks = (poseKeys: string[], budget: number, resumeFirstPose = ''): { shots: string[]; lastPose: string } => {
+      const keys = Array.from(new Set(poseKeys.filter((p) => !!_adultPos[p] && _poseAllowed(p))));
+      if (budget <= 0 || keys.length === 0) {
+        return { shots: [], lastPose: resumeFirstPose || keys[0] || 'missionary' };
+      }
+      const usableBudget = Math.max(1, Math.floor(budget));
+      const blockCount = Math.min(keys.length, Math.max(1, usableBudget >= 8 ? Math.floor(usableBudget / 4) : 1));
+      const chosen = keys.slice(0, blockCount);
+      const base = Math.floor(usableBudget / chosen.length);
+      const rem = usableBudget % chosen.length;
+      const shots: string[] = [];
+      let extraIdx = 0;
+      chosen.forEach((p, bi) => {
+        const len = base + (bi < rem ? 1 : 0);
+        if (len <= 0) return;
+        const assumeJoined = !!(bi === 0 && resumeFirstPose && p === resumeFirstPose);
+        shots.push(assumeJoined ? _adultPos[p].rhythm : _adultPos[p].enter);
+        let used = 1;
+        if (!assumeJoined && len >= 2) {
+          shots.push(_adultPos[p].rhythm);
+          used = 2;
+        }
+        while (used < len) {
+          shots.push(_poseExtraFor(p, extraIdx++));
+          used++;
+        }
+      });
+      return { shots: shots.slice(0, usableBudget), lastPose: chosen[chosen.length - 1] };
+    };
+
     const _finishStep1 = _finishMode === 'oral' ? _oralTransition : _creamBuildup1;
     const _finishStep2 = _finishMode === 'oral' ? _oralDeep : _creamBuildup2;
     const _finishFinal = _finishMode === 'oral' ? _oralFinish : _creampieFinish;
@@ -2140,41 +2253,11 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       const _fOpenBeats = n >= 16
         ? [_femaleOralOpening, _femaleOralDeep, _fOralBlowClose, _fOralThroatClose, _femaleOralThroat]
         : [_femaleOralOpening, _fOralBlowClose, _fOralThroatClose];
-      const _fFirstPose = _fPoseQueue[0];
-      const _fSeqBase: string[] = [
-        ..._fOpenBeats,
-        `He eases his shaft from her lips and rises. ${_adultPos[_fFirstPose].enter}`,
-        _adultPos[_fFirstPose].rhythm,
-        _toCunni,
-        _cunniDeep,
-        ...(n >= 20 ? [_fingerIn, _squirt] : n >= 16 ? [_cunniFaster] : []),
-      ];
       const _fFinishLen = _oralBranchFinish === 'oral' ? 2 : (n >= 16 ? 2 : 1);
-      let _fRemain = n - _fSeqBase.length - _fFinishLen;
-      const _fLaterQueue = _fPoseQueue.filter((p) => p !== _fFirstPose);
-      if (_fLaterQueue.length === 0) _fLaterQueue.push(..._fPoseQueue);
-      let _fLastPose = _fFirstPose;
-      let _fQueueIdx = 0;
-      while (_fRemain >= 2) {
-        const p = _fLaterQueue[Math.floor(_fQueueIdx / 2) % _fLaterQueue.length];
-        _fSeqBase.push(_adultPos[p].enter, _adultPos[p].rhythm);
-        _fLastPose = p;
-        _fRemain -= 2;
-        _fQueueIdx += 2;
-      }
-      if (_fRemain === 1) {
-        const p = _fLaterQueue[Math.floor(_fQueueIdx / 2) % _fLaterQueue.length];
-        _fSeqBase.push(_adultPos[p].enter);
-        _fLastPose = p;
-        _fRemain = 0;
-      }
-      const _fLabel = _poseLabel[_fLastPose] || _fLastPose.replace(/_/g, ' ');
-      const _fSupport = ['standing', 'bentStanding', 'lifted'].includes(_fLastPose) ? `${_wall.replace(/^the\s+/i, '')} and ${_floor.replace(/^the\s+/i, '')}` : _supportPhrase;
-      while (_fRemain > 0) {
-        _fSeqBase.push(`Same ${_fLabel} position: he keeps their bodies joined and quickens to short, firm strokes while her breathing breaks; camera holds the same side angle with both bodies and the supporting ${_fSupport} visible. ${_stateNote}`);
-        _fRemain--;
-      }
-      const _fAll = [..._fSeqBase, ..._finishTailFor(_fLastPose, _oralBranchFinish, n >= 16)].slice(0, n);
+      const _fPoseBudget = Math.max(0, n - _fOpenBeats.length - _fFinishLen);
+      const _fBlocks = _buildPoseBlocks(_fPoseQueue, _fPoseBudget);
+      const _fLastPose = _fBlocks.lastPose;
+      const _fAll = [..._fOpenBeats, ..._fBlocks.shots, ..._finishTailFor(_fLastPose, _oralBranchFinish, n >= 16)].slice(0, n);
       const _fState = _fullyNudeFirstFrame
         ? 'Keep the exact Picture 1 nudity state; never add clothing.'
         : _partiallyNudeFirstFrame
@@ -2195,46 +2278,15 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       const _maleOralBlowClose = `Close-up side view of her mouth on his shaft: her lips are sealed around the head and slide down his length as she takes him into her mouth, tongue pressing along the underside, one hand wrapped around the base while his hand rests gently on her hair; she keeps her eyes lifted to his face. Camera: tight side close-up on her lips, tongue, hand and his shaft; continuous blowjob rhythm, no position change and no cut. ${_stateNote}`;
       const _maleOralDeepthroatClose = `Closer side close-up of her mouth and throat: she pushes down until her nose meets his lower abdomen and takes his whole shaft deep into her throat, her lips stretched around the base, throat moving as she swallows around him; he gathers her hair and steadies the back of her head for a beat, then she eases back only to the head in one slow motion. Camera: tight side close-up on her mouth, chin, throat and his hand in her hair, same kneeling position; continuous motion, no cut. ${_stateNote}`;
       const _mPoseQueue = Array.from(new Set([
-        ..._defaultPool, 'missionary', 'cowgirl', 'doggy', 'reverse_cowgirl', 'lifted', 'standing', 'bentStanding', 'prone', 'piledriver',
+        ..._defaultPool, 'missionary', 'cowgirl', 'doggy', 'reverse_cowgirl', 'lifted', 'standing', 'bentStanding', 'sideStanding', 'wallWrap', 'wallSquat', 'prone', 'piledriver',
       ])).filter((p) => !!_adultPos[p] && _poseAllowed(p));
       if (_mPoseQueue.length === 0) _mPoseQueue.push(_fallbackPool[0]);
-      const _mFirstPose = _mPoseQueue[0];
       const _mOpenBeats = n >= 16 ? [_maleOralOpening, _maleOralDeep, _maleOralRhythm] : [_maleOralOpening, _maleOralDeep];
-      const _mSeq: string[] = [
-        ..._mOpenBeats,
-        `He lifts his mouth from her and rises between her thighs. ${_adultPos[_mFirstPose].enter}`,
-        _adultPos[_mFirstPose].rhythm,
-        _toFellatio,
-        _maleOralBlowClose,
-        _maleOralDeepthroatClose,
-        ...(n >= 16 ? [_fellatioFast] : []),
-      ];
       const _mFinishLen = _finishMode === 'oral' ? 2 : (n >= 16 ? 2 : 1);
-      let _mRemain = n - _mSeq.length - _mFinishLen;
-      const _mLaterQueue = _mPoseQueue.filter((p) => p !== _mFirstPose);
-      if (_mLaterQueue.length === 0) _mLaterQueue.push(..._mPoseQueue);
-      let _mLastPose = _mFirstPose;
-      let _mQ = 0;
-      while (_mRemain >= 2) {
-        const p = _mLaterQueue[Math.floor(_mQ / 2) % _mLaterQueue.length];
-        _mSeq.push(_adultPos[p].enter, _adultPos[p].rhythm);
-        _mLastPose = p;
-        _mRemain -= 2;
-        _mQ += 2;
-      }
-      if (_mRemain === 1) {
-        const p = _mLaterQueue[Math.floor(_mQ / 2) % _mLaterQueue.length];
-        _mSeq.push(_adultPos[p].enter);
-        _mLastPose = p;
-        _mRemain = 0;
-      }
-      const _mLabel = _poseLabel[_mLastPose] || _mLastPose.replace(/_/g, ' ');
-      const _mSupport = ['standing', 'bentStanding', 'lifted'].includes(_mLastPose) ? `${_wall.replace(/^the\s+/i, '')} and ${_floor.replace(/^the\s+/i, '')}` : _supportPhrase;
-      while (_mRemain > 0) {
-        _mSeq.push(`Same ${_mLabel} position: he keeps their bodies joined and thrusts in a steady rhythm while her breathing deepens; camera holds the side view with both bodies and the supporting ${_mSupport} visible. ${_stateNote}`);
-        _mRemain--;
-      }
-      const _mAll = [..._mSeq, ..._finishTailFor(_mLastPose, _finishMode, n >= 16)].slice(0, n);
+      const _mPoseBudget = Math.max(0, n - _mOpenBeats.length - _mFinishLen);
+      const _mBlocks = _buildPoseBlocks(_mPoseQueue, _mPoseBudget);
+      const _mLastPose = _mBlocks.lastPose;
+      const _mAll = [..._mOpenBeats, ..._mBlocks.shots, ..._finishTailFor(_mLastPose, _finishMode, n >= 16)].slice(0, n);
       const _mState = _fullyNudeFirstFrame
         ? 'Keep the exact Picture 1 nudity state; never add clothing.'
         : _partiallyNudeFirstFrame
@@ -2264,42 +2316,10 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       const _oralBlowExtra2 = `Same kneeling position: she hollows her cheeks and bobs faster on his shaft, saliva shining on her chin, one hand cupping his balls while the other grips his thigh; he breathes out and watches her from above. ${_firstStateNote} Camera: side close-up, her mouth and his shaft in frame; no cut.`;
       const _returnToOral2 = `He withdraws slowly and guides her down onto the ${_kneelSupport} in front of him; she plants her knees on the ${_kneelSupport}, takes his shaft between her lips and looks up at him. ${_firstStateNote} Camera: side medium close-up, her kneeling position and his feet on the ${_floor} visible; one continuous reposition, no cut.`;
       const _fingeringOpenBeats = n >= 20 ? [_fingeringOpen, _fingeringContinue, _fingeringExtra] : [_fingeringOpen, _fingeringContinue];
-      const _fingeringCunniBeats = n >= 20 ? [_cunniBehindTo, _cunniBehindDeep, _cunniBehindExtra] : [_cunniBehindTo, _cunniBehindDeep];
-      const _fingeringFellatioBeats = n >= 20 ? [_oralBlowStart, _oralBlowClose2, _oralThroatClose2, _oralBlowExtra2] : [_oralBlowStart, _oralBlowClose2, _oralThroatClose2];
-      const _finishLen = _finishMode === 'oral' ? 2 : 1;
-      let _fengRemain = n - _fingeringOpenBeats.length - _fingeringCunniBeats.length - _fingeringFellatioBeats.length - _finishLen;
-      let _fengUsed = 0;
-      const _fengFirstPose = _fingeringPoseQueue[0];
-      const _fengFirstPoseBeats: string[] = [];
-      if (_fengRemain >= 2) {
-        _fengFirstPoseBeats.push(_adultPos[_fengFirstPose].enter, _adultPos[_fengFirstPose].rhythm);
-        _fengUsed += 2;
-      } else if (_fengRemain >= 1) {
-        _fengFirstPoseBeats.push(_adultPos[_fengFirstPose].enter);
-        _fengUsed += 1;
-      }
-      let _fengLastPose = _fengFirstPose;
-      const _fengLaterPoseBeats: string[] = [];
-      for (let bi = 1; bi < _fingeringPoseQueue.length && _fengUsed < _fengRemain; bi++) {
-        const fp = _fingeringPoseQueue[bi];
-        if (_fengUsed + 2 <= _fengRemain) {
-          _fengLaterPoseBeats.push(_adultPos[fp].enter, _adultPos[fp].rhythm);
-          _fengUsed += 2;
-        } else {
-          _fengLaterPoseBeats.push(_adultPos[fp].enter);
-          _fengUsed += 1;
-        }
-        _fengLastPose = fp;
-      }
-      let _fengExtraIdx = 0;
-      while (_fengUsed < _fengRemain) {
-        _fengLaterPoseBeats.push(`Same ${_fengPoseFor(_fengLastPose)} position: he keeps their bodies joined and thrusts deeper in a steady rhythm, one hand holding her hip while her breath breaks and she meets each stroke. ${_firstStateNote} Camera: three-quarter side medium close-up, both bodies and the supporting ${_fengSupport(_fengLastPose)} visible; continuous motion, no position change.`);
-        _fengUsed += 1;
-        _fengExtraIdx += 1;
-      }
-      const _fengFinishBeats: string[] = _finishMode === 'oral'
-        ? [_returnToOral2, _oralFinish]
-        : [`Same ${_fengPoseFor(_fengLastPose)} position: he stays buried to the base inside her, drives in once more and ejaculates deep inside her in a clear internal creampie; his hips press flush against hers as the release lands, she trembles through her orgasm, and visible white semen seeps and trickles from where they are joined. Camera: side medium close-up, both bodies and the supporting ${_fengSupport(_fengLastPose)} visible; continuous motion into the final moment, no cut and no position change. ${_firstStateNote}`];
+      const _fengFinishLen = _finishMode === 'oral' ? 2 : (n >= 16 ? 2 : 1);
+      const _fengPoseBudget = Math.max(0, n - _fingeringOpenBeats.length - _fengFinishLen);
+      const _fengBlocks = _buildPoseBlocks(_fingeringPoseQueue, _fengPoseBudget);
+      const _fengLastPose = _fengBlocks.lastPose;
       const _fengState = _fullyNudeFirstFrame
         ? 'Keep the exact Picture 1 nudity state; never add clothing.'
         : _partiallyNudeFirstFrame
@@ -2307,11 +2327,8 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
           : 'Keep the exact Picture 1 clothing state; do not reset or invent garments.';
       return [
         ..._fingeringOpenBeats,
-        ..._fengFirstPoseBeats,
-        ..._fingeringCunniBeats,
-        ..._fingeringFellatioBeats,
-        ..._fengLaterPoseBeats,
-        ..._fengFinishBeats,
+        ..._fengBlocks.shots,
+        ..._finishTailFor(_fengLastPose, _finishMode, n >= 16),
       ].slice(0, n).map((shot) => shot.split(_firstStateNote).join(_fengState));
     }
 
@@ -2425,60 +2442,30 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     const _poseQueue = _posePoolOrdered.filter((p) => p !== _openingPoseKey);
     if (_poseQueue.length === 0 && _posePoolOrdered.length) _poseQueue.push(..._posePoolOrdered);
 
-    const _cunniCore = n >= 20
+    const _cunniCore = n >= 16
       ? [_toCunni, _cunniDeep, _cunniSuck]
-      : n >= 16
-        ? [_toCunni, _cunniDeep, _cunniSuck]
-        : [_toCunni, _cunniDeep];
-    const _fellatioCore = n >= 20
-      ? [_toFellatio, _fellatioBlowClose, _fellatioDeepthroatClose]
-      : n >= 16
-        ? [_toFellatio, _fellatioBlowClose, _fellatioDeepthroatClose, _fellatioFast]
-        : [_toFellatio, _fellatioBlowClose, _fellatioDeepthroatClose];
-
+      : [_toCunni, _cunniDeep];
+    const _finishLenBase = _finishMode === 'oral' ? 2 : (n >= 16 ? 2 : 1);
     let _timelinePrefix = [..._prefix];
     if (n <= 12 && _timelinePrefix.length > 2) {
       _timelinePrefix = [_timelinePrefix[0], _timelinePrefix[_timelinePrefix.length - 1]];
     }
-    const _firstPoseKey = _poseQueue[0] || _fallbackPool[0] || 'missionary';
-    const _seqParts: string[] = [..._timelinePrefix];
-    if (!imageHasPenetration) {
-      _seqParts.push(_adultPos[_firstPoseKey].enter, _adultPos[_firstPoseKey].rhythm);
-    }
-    _seqParts.push(..._cunniCore, ..._fellatioCore);
-
-    const _finishLenBase = _finishMode === 'oral' ? 2 : (n >= 16 ? 2 : 1);
-    let _genericRemain = n - _seqParts.length - _finishLenBase;
-    const _laterQueue = _poseQueue.filter((p) => p !== _firstPoseKey && p !== _openingPoseKey);
-    if (_laterQueue.length === 0) _laterQueue.push(..._posePoolOrdered.filter((p) => p !== _openingPoseKey));
-    if (_laterQueue.length === 0) _laterQueue.push(_firstPoseKey);
-    let _genericLastPose = imageHasPenetration ? (_openingPoseKey || _poseQueue[0] || _firstPoseKey) : _firstPoseKey;
-    let _gQ = 0;
-    while (_genericRemain >= 2) {
-      const p = _laterQueue[Math.floor(_gQ / 2) % _laterQueue.length];
-      _seqParts.push(_adultPos[p].enter, _adultPos[p].rhythm);
-      _genericLastPose = p;
-      _genericRemain -= 2;
-      _gQ += 2;
-    }
-    if (_genericRemain === 1) {
-      const p = _laterQueue[Math.floor(_gQ / 2) % _laterQueue.length];
-      _seqParts.push(_adultPos[p].enter);
-      _genericLastPose = p;
-      _genericRemain = 0;
-    }
-    let _genericExtra = 0;
-    while (_genericRemain > 0) {
-      _seqParts.push(_poseExtraAt(_genericLastPose, _genericExtra++));
-      _genericRemain--;
-    }
+    const _prePenParts: string[] = [..._timelinePrefix];
+    if (!imageHasPenetration) _prePenParts.push(..._cunniCore);
+    const _penBudget = Math.max(0, n - _prePenParts.length - _finishLenBase);
+    const _penKeysBase = imageHasPenetration
+      ? Array.from(new Set([_openingPoseKey, ..._poseQueue].filter(Boolean))) as string[]
+      : Array.from(new Set([_poseQueue[0] || _openingPoseKey || _fallbackPool[0], ..._poseQueue, ..._posePoolOrdered].filter(Boolean))) as string[];
+    const _penBlocks = _buildPoseBlocks(_penKeysBase, _penBudget, imageHasPenetration ? (_openingPoseKey || '') : '');
+    const _genericLastPose = _penBlocks.lastPose;
     const _finishTail = _finishTailFor(_genericLastPose, _finishMode, n >= 16);
-    let _seq = [..._seqParts, ..._finishTail].slice(0, n);
+    let _seq = [..._prePenParts, ..._penBlocks.shots, ..._finishTail].slice(0, n);
     if (_seq.length < n) {
-      while (_seq.length < n - _finishTail.length) _seq.splice(_seq.length - _finishTail.length, 0, _poseExtraAt(_genericLastPose, _genericExtra++));
+      const _fillCount = n - _seq.length;
+      const _fillShots = Array.from({ length: _fillCount }, (_, fi) => _poseExtraFor(_genericLastPose, fi));
+      _seq = [..._prePenParts, ..._penBlocks.shots, ..._fillShots, ..._finishTail].slice(0, n);
     }
-    if (n > 0) _seq[n - 1] = _finishTail[_finishTail.length - 1];
-    _seq = _seq.slice(0, n);
+    if (n > 0 && _finishTail.length) _seq[n - 1] = _finishTail[_finishTail.length - 1];
     const _finalSeq = _seq.map((shot, idx) => _stateForTimeline(shot, idx));
     return _finalSeq;
   }
@@ -2556,9 +2543,11 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   if (headShots.length >= 4 && headPlaceholder >= Math.ceil(headShots.length * 0.6)) return '';
   const detected = detectFramework(script, hasMan);
   const _multiMan = /(?:bukkake|multiple men|other (?:frozen )?men|two men|group of men|other men)/i.test(script);
+  // 图片直出时，场景锚点同步参考“已归一化后的首帧镜头文本”，避免原始提示词里的个别冲突词抢走场景。
+  const _sceneAnchorText = _imageLike0 && shots[0] ? `${themeHint || ''}\n${shots[0]}` : sceneText;
   const sceneAnchor = hasMan
-    ? `${deriveSceneAnchor(sceneText)} ${_multiMan ? 'Subject 2 is the only man who moves; every other man stays frozen and motionless in the background, fully clothed, never touching her.' : 'Only one man exists in the entire video: Subject 2. Never duplicate him; never add a second male body, reflection, or shadow figure.'}`
-    : deriveSceneAnchor(sceneText);
+    ? `${deriveSceneAnchor(_sceneAnchorText)} ${_multiMan ? 'Subject 2 is the only man who moves; every other man stays frozen and motionless in the background, fully clothed, never touching her.' : 'Only one man exists in the entire video: Subject 2. Never duplicate him; never add a second male body, reflection, or shadow figure.'}`
+    : deriveSceneAnchor(_sceneAnchorText);
   const wardrobeRule = _imageSrc && _imageFirstFrame
     ? (_imageFirstFrame.state === 'clothed'
       ? 'First-frame clothing comes ONLY from Picture 1: the opening frame is clothed; keep those exact garments until the written undress beat removes them. Do not invent colors or garments.'
@@ -2720,9 +2709,9 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const _storyArc = hasMan
     ? (_imageLike0
       ? (_imgStartsInSex
-        ? 'Story arc: continue the first-frame act without undressing or resetting clothing; progress through male-to-female oral, female-to-male blowjob and deep-throat close-ups, varied penetration positions, then an explicit oral or internal finish; every position change follows a physical shift, never a random reset or repeated insertion.'
-        : 'Story arc: brief undress and foreplay, first penetration, male-to-female oral in the middle, female-to-male blowjob and deep-throat close-ups, varied penetration positions, then an explicit oral or internal finish; every change follows a physical shift, never a random reset or repeated insertion.')
-      : 'Story arc: contained tension, undressing, escalating intimacy, male-to-female oral, female-to-male blowjob and deep-throat close-ups, multiple varied penetration positions, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.')
+        ? 'Story arc: follow the detailed_description shot order without repeating entries or resetting; keep each position/action as one continuous block for several shots before a motivated physical transition; oral acts belong only to their written block at the start or end; finish exactly as written.'
+        : 'Story arc: follow the detailed_description shot order; undress and brief foreplay, at most one continuous oral block if written, then each penetration position as one continuous block; never alternate back and forth between oral and penetration or repeat the same entry; finish exactly as written.')
+      : 'Story arc: contained tension, undressing, escalating intimacy, one continuous oral/foreplay block if written, then multiple varied penetration positions held for several shots each, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.')
     : '';
   const prompt = `subject_definitions:
 <Subject 1> is @Woman <Picture 1> — the exact adult woman shown in Picture 1. Picture 1 defines face, hair, hairstyle, skin tone, body proportions and breast size/shape ONLY. ${wardrobeRule} ${wardrobeAnchor} ${shotRule} ${sceneAnchor} Clothing, undressing and nudity follow the detailed_description exactly; never reset clothing at a segment boundary.
@@ -2840,6 +2829,8 @@ function buildThemeOverview(args: {
     '办公室', '会议室', '教室', '地铁车厢', '车厢', '公交车', '电梯', '楼梯间', '走廊', '天台', '阳台', '巷子', '街道',
     '酒店房间', '酒店套房', '酒吧', '夜店', '健身房', '泳池', '更衣室', '审讯室', '仓库', '病房', '医院', '树林', '沙滩',
     '海边', '花园', '车内', '轿车后座', '镜子前', '窗前', '床边', '沙发', '办公桌', '榻榻米', '和室', '摄影棚',
+    '换妻俱乐部', '俱乐部', '会所', '包间', '房间', '套房', '客房', '值班室', '检查室', '手术准备室', '手术室', '急诊室',
+    '诊疗室', '护士站', '诊所', '休息室', '接待室', '洗手间', '更衣间',
   ].sort((a, b) => b.length - a.length);
   const sceneOnly = (raw: string): string => {
     const s = String(raw || '').replace(/^\s*Panel\s*\d+\s*[:：]\s*/i, '').trim();
@@ -2852,7 +2843,7 @@ function buildThemeOverview(args: {
   const outfitSource = [outlineArc, ...outlineScenes, ...panels.map((p) => p.scene_description || '')].join(' ');
   // 只抽「颜色/材质 + 品类」的衣物短语：「对镜整理裙摆、气氛暧昧」这类动作和情绪一律丢弃。
   // 男性衣物（休闲装/家居服/西装/背心…）必须同样能命中，否则大纲只锚定女性衣服。
-  const GARMENT = /(休闲装|休闲服|家居服|居家服|便装|睡裤|家居裤|运动裤|工装裤|牛仔裤|短裤|长裤|裤子|裤|睡裙|睡衣|连衣裙|长裙|短裙|包臀裙|裙(?!摆)|衬衫|衬衣|外套|西装|旗袍|制服|T恤|t恤|卫衣|毛衣|夹克|背心|马甲|丝袜|长袜|网袜|袜|高跟鞋|靴子|拖鞋|皮鞋|鞋|礼帽|帽子|手套|领带|腰带|皮带|内衣|胸罩|吊带|长袍|和服|浴衣|泳衣|比基尼|围裙|婚纱|大衣|风衣|皮衣|披风|斗篷|套装|职业装|睡袍|浴袍|校服|护士服|眼镜)/;
+  const GARMENT = /(休闲装|休闲服|家居服|居家服|便装|睡裤|家居裤|运动裤|工装裤|牛仔裤|短裤|长裤|裤子|裤|睡裙|睡衣|连衣裙|长裙|短裙|包臀裙|裙(?!摆)|衬衫|衬衣|外套|西装|白大褂|大褂|病号服|医疗装|医疗服|手术服|医生袍|旗袍|制服|T恤|t恤|卫衣|毛衣|夹克|背心|马甲|丝袜|长袜|网袜|袜|高跟鞋|靴子|拖鞋|皮鞋|鞋|礼帽|护士帽|帽子|手套|领带|腰带|皮带|内衣|胸罩|吊带|长袍|和服|浴衣|泳衣|比基尼|围裙|婚纱|大衣|风衣|皮衣|披风|斗篷|套装|职业装|睡袍|浴袍|校服|护士服|眼镜)/;
   // 颜色必须带明度修饰一起匹配：「深灰色」不能被截成「灰色」，否则男女同色系衣服会被写成同一个颜色。
   const COLOR_MOD = '(?:深|浅|暗|亮|明|淡)?';
   const COLOR_BASE = '(?:黑色|白色|红色|米色|灰色|蓝色|绿色|粉色|紫色|黄色|橙色|棕色|金色|银色|酒红|浅色|深色|肉色|裸色|卡其色?|半透明|透明)';
@@ -2894,15 +2885,27 @@ function buildThemeOverview(args: {
           const hit = DEFAULT_GARMENT_COLOR.find(([re]) => re.test(m[0]));
           item = (hit ? hit[1] : '黑色') + item;
         }
-        // 标注衣服属于谁：取衣服前 24 字 + 后 12 字里最近出现的人物性别词。
-        // 先看当前片段；片段被「、」切开后失去上下文时，回退到整段原始文本。
-        const around = seg.slice(Math.max(0, gi - 24), gi + m[0].length + 12);
-        const detectWho = (txt: string) => {
-          const malePos = Math.max(txt.lastIndexOf('男'), txt.lastIndexOf('他'), txt.lastIndexOf('丈夫'), txt.lastIndexOf('同事'), txt.lastIndexOf('夫'));
-          const femalePos = Math.max(txt.lastIndexOf('女'), txt.lastIndexOf('她'), txt.lastIndexOf('妻子'), txt.lastIndexOf('妻'));
-          return malePos >= 0 && malePos >= femalePos ? '男' : femalePos >= 0 ? '女' : '';
+        // 标注衣服属于谁：按人物词距离衣服最近的性别判定；支持「医生/护士」等职业词。
+        const aroundStart = Math.max(0, gi - 32);
+        const around = seg.slice(aroundStart, gi + m[0].length + 18);
+        const detectWho = (txt: string, pos: number) => {
+          const re = /(女医生|女护士|女性|女人|女主|女方|护士|妻子|女友|新娘|空姐|女仆|女士|夫人|太太|她|女)|(男医生|男护士|男性|男人|男主|男方|医生|大夫|丈夫|男友|新郎|先生|上司|老板|教练|侍者|司机|保安|兄弟|父亲|儿子|(?<!其)他)/g;
+          let who = '';
+          let best = Number.POSITIVE_INFINITY;
+          let mm: RegExpExecArray | null;
+          while ((mm = re.exec(txt))) {
+            const center = (mm.index ?? 0) + (mm[0]?.length || 0) / 2;
+            const d = Math.abs(center - pos);
+            if (d < best) {
+              best = d;
+              who = mm[1] ? '女' : '男';
+            }
+          }
+          return who;
         };
-        const who = detectWho(around) || detectWho(raw);
+        const segBase = raw.indexOf(seg);
+        const who = detectWho(around, gi - aroundStart)
+          || detectWho(raw, (segBase >= 0 ? segBase : 0) + gi);
         items.push(who ? `${who}性${item}` : item);
         lastEnd = gi + m[0].length;
       }
@@ -2910,14 +2913,20 @@ function buildThemeOverview(args: {
     return items;
   };
   // 去重：同一品类只保留第一次出现的完整描述（它才是全篇的锚点）。
-  const outfitSeen = new Set<string>();
-  const outfitHits: string[] = [];
+  // key 不带性别，避免「女性：白色护士服」和误判的「其他：白色护士服」重复出现。
+  const outfitSeen = new Map<string, { who: string; body: string }>();
   for (const raw of outfitSource.match(/(?:身穿|身着|穿着|换上|一身|套着)[^。；\n]{1,80}/g) || []) {
     for (const item of cleanOutfit(raw)) {
-      const key = normalizeGarmentKey(item);
-      if (!key || outfitSeen.has(key)) continue;
-      outfitSeen.add(key);
-      outfitHits.push(item);
+      const who = item.startsWith('女性') ? 'f' : item.startsWith('男性') ? 'm' : '';
+      const body = item.replace(/^[男女]性/, '');
+      const key = normalizeGarmentKey(body);
+      if (!key) continue;
+      const existing = outfitSeen.get(key);
+      if (existing) {
+        if (!existing.who && who) { existing.who = who; existing.body = body; }
+        continue;
+      }
+      outfitSeen.set(key, { who, body });
     }
   }
   const positionTokens = ['后入', '女上', '骑乘', '传教士', '侧入', '站立', '口交', '69', '跪姿', '背后', '仰卧', '趴卧', '坐姿', 'Doggy', 'cowgirl', 'missionary', 'from behind'];
@@ -2931,15 +2940,39 @@ function buildThemeOverview(args: {
     story: (outlineArc || panels[0]?.scene_description || '—').slice(0, 220),
     scenes: scenes || '—',
     outfits: (() => {
-      // 人物衣服必须区分男女：按「人物：衣服」分组输出。
-      // 例：女性：白色护士装  男性：深灰色便装
+      // 优先使用后端写入大纲的权威服装声明（人物服装：女性：...；男性：...）。
+      const declMatch = outlineArc.match(/人物服装\s*[:：]\s*([^\n]+)/);
+      if (declMatch) {
+        const line = declMatch[1];
+        const labels = Array.from(line.matchAll(/(女性|女方|女主|男性|男方|男主|其他)\s*[:：]/g));
+        const parts: string[] = [];
+        let hasMale = false;
+        for (let i = 0; i < labels.length; i++) {
+          const label = labels[i][1];
+          const segStart = (labels[i].index ?? 0) + labels[i][0].length;
+          const segEnd = i + 1 < labels.length ? (labels[i + 1].index ?? line.length) : line.length;
+          const text = line.slice(segStart, segEnd).replace(/^[、，,；;\s]+|[、，,；;\s]+$/g, '').trim();
+          if (!text) continue;
+          const who = label.startsWith('女') ? '女性' : label.startsWith('男') ? '男性' : '其他';
+          if (who === '男性') hasMale = true;
+          parts.push(`${who}：${text}`);
+        }
+        if (parts.length) {
+          if (!hasMale) {
+            const maleItems = Array.from(outfitSeen.values()).filter((x) => x.who === 'm').map((x) => x.body);
+            if (maleItems.length) parts.push(`男性：${maleItems.join('、')}`);
+          }
+          return parts.join('  ');
+        }
+      }
+      // 兜底：从大纲/分镜文本中抽取服装，按「人物：衣服」分组。
       const female: string[] = [];
       const male: string[] = [];
       const other: string[] = [];
-      for (const item of outfitHits) {
-        if (item.startsWith('女性')) female.push(item.slice(2));
-        else if (item.startsWith('男性')) male.push(item.slice(2));
-        else other.push(item);
+      for (const { who, body } of outfitSeen.values()) {
+        if (who === 'f') female.push(body);
+        else if (who === 'm') male.push(body);
+        else other.push(body);
       }
       const groups: string[] = [];
       if (female.length) groups.push(`女性：${female.join('、')}`);
@@ -5428,6 +5461,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // 超时重试策略：首次 90s 超时后，retry 时跳过慢模型直接用 fast 模型 + 延长到 150s
   // 并行处理：每次最多 3 个并发，加快生成速度
   const CONCURRENT_H3 = 3;
+  // 随机抽卡固定 20 分镜 / 2 分钟，不受其他页面的本地镜头数偏好影响。
+  const RANDOM_H3_SHOTS = 20;
 
   const handleBatchGenerateH3 = useCallback(async () => {
     if (results.length === 0) { onError('请先生成图片提示词'); return; }
@@ -5456,8 +5491,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       // 3. 除了超时外的瞬态错误（500/网络断开）也触发一次兜底重试（fast 模型 + 更长超时）。
       const processOne = async (i: number, result: PromptResult): Promise<void> => {
         try {
-          // 固定英文 11 镜 H3 模板，锚定当前图片，不再走 LLM（避免审核拒绝与中文旧模板）
-          completed[i] = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), getH3ShotCount(), result.prompt, r18Mode));
+          // 固定英文 20 镜 / 120 秒 H3 模板，锚定当前图片，不再走 LLM（避免审核拒绝与中文旧模板）
+          completed[i] = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
           return;
         } finally {
           // 无论成功/失败/空结果，都立即从 processing 集合中移除该索引，
@@ -5492,7 +5527,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     }
   }, [results, theme, r18Mode, onError, onSuccess]);
 
-  // 随机抽卡完成后自动生成 H3（60 秒 / 9 shot）
+  // 随机抽卡完成后自动生成 H3（120 秒 / 20 shot）
   useEffect(() => {
     if (!autoH3Ref.current) return;
     if (loading) return;
@@ -5514,8 +5549,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const perTaskLabel = result.theme_label || THEMES.find(t => t.key === theme)?.label || theme || (r18Mode ? 'R18' : '默认主题');
     
     try {
-      // 固定英文 11 镜 H3 模板，锚定当前图片
-      const localH3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), getH3ShotCount(), result.prompt, r18Mode));
+      // 固定英文 20 镜 / 120 秒 H3 模板，锚定当前图片
+      const localH3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
       if (!localH3) { onError('当前剧本不足 8 镜，请重新生成主题剧本'); return undefined; }
       setH3Prompts(prev => ({ ...prev, [idx]: localH3 }));
       onSuccess(`第 ${idx + 1} 个 H3 视频提示词已生成`);
@@ -5545,8 +5580,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     let submittedTaskId: string | undefined;
     if (!rhKey) { onError('请先配置 RunningHub API Key'); setVideoStates(prev => ({ ...prev, [idx]: { loading: false, error: '未配置 API Key' } })); return; }
     try {
-      // 始终按当前图片重建英文 11 镜 H3，避免复用旧缓存里的中文模板
-      const h3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), getH3ShotCount(), result.prompt, r18Mode));
+      // 始终按当前图片重建英文 20 镜 / 120 秒 H3，避免复用旧缓存里的中文模板
+      const h3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
       if (!h3) { onError('当前剧本不足 8 镜，请重新生成主题剧本'); return; }
       setH3Prompts(prev => ({ ...prev, [idx]: h3 }));
 
@@ -5559,7 +5594,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         duration: 15,
         resolution: videoClarity,
         aspect_ratio: '9:16',
-        shots_per_seg: computePerSegShots(h3, videoSegments, videoRoutes, getH3ShotCount() || 12),
+        shots_per_seg: computePerSegShots(h3, videoSegments, videoRoutes, RANDOM_H3_SHOTS),
         target_segs: videoSegments,
         loop_routes: videoRoutes,
         instance: 'plus',
@@ -9602,7 +9637,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     }
   }, [activePanels, activeThemeInfo, activeThemeTab, themeOutlineStates, selectedThemes, taskManager, setGenStates, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, currentHistoryId, imageModel, img2imgAspectRatio, themeOverview.outfits, plot]);
 
-  const hasContent = storyStep === 'panels' && panels.length > 0;
+  const hasContent = storyStep === 'panels' && (activePanels.length > 0 || !!activeOutlineArc);
 
   return (
     <div className="space-y-4">
@@ -10336,15 +10371,15 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         )}
 
         {/* Step 3: Outline + panels */}
-        {storyStep === 'panels' && panels.length > 0 && (
+        {storyStep === 'panels' && (activePanels.length > 0 || !!activeOutlineArc || panels.length > 0) && (
           <>
-            {outlineArc && (
+            {activeOutlineArc && (
               <div className={`mb-3 p-3 rounded-xl border ${r18Mode ? 'bg-red-50/40 border-red-200' : 'bg-primary/5 border-primary/20'}`}>
                 <div className="flex items-center gap-2 mb-2">
                   <Clapperboard size={14} className={r18Mode ? 'text-red-500' : 'text-primary'} />
                   <span className={`text-xs font-semibold ${r18Mode ? 'text-red-600' : 'text-primary'}`}>剧情大纲</span>
                 </div>
-                <p className="text-sm font-medium text-text-primary mb-2">{outlineArc}</p>
+                <p className="text-sm font-medium text-text-primary mb-2">{activeOutlineArc}</p>
                 <details className={`mb-2 rounded-lg border ${r18Mode ? 'border-red-200 bg-white/70' : 'border-primary/20 bg-white/70'}`}>
                   <summary className={`cursor-pointer select-none px-3 py-2 text-xs font-semibold ${r18Mode ? 'text-red-600' : 'text-primary'}`}>
                     主题概览 <span className="font-normal text-text-tertiary">（点击展开，默认折叠）</span>
@@ -10360,9 +10395,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                     {themeOverview.conflicts && <div><span className="font-medium text-text-primary">戏剧冲突：</span>{themeOverview.conflicts}</div>}
                   </div>
                 </details>
-                {outlineScenes.length > 0 && (
+                {activeOutlineScenes.length > 0 && (
                   <div className="space-y-1.5">
-                    {outlineScenes.map((scene, i) => (
+                    {activeOutlineScenes.map((scene, i) => (
                       <div key={i} className="flex items-start gap-2">
                         <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold flex-shrink-0 mt-0.5 ${r18Mode ? 'bg-red-500 text-white' : 'bg-primary text-white'}`}>{i + 1}</span>
                         <p className="text-xs text-text-secondary leading-relaxed">{scene}</p>

@@ -2967,6 +2967,7 @@ def _chain_clean_shot(text):
     b = re.sub(r'Continuing from the previous shot,?\s*', '', b, flags=re.I)
     b = re.sub(r'At\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b, flags=re.I)
     b = re.sub(r'(?<=[，,、（(])\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b)
+    b = re.sub(r'(?m)^\s*(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])\s*\d{1,2}[:.]\d{2}(?:\.\d+)?\s*', r'\1 ', b)
     b = re.sub(r'(?m)^\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b)
     b = b.replace('</d>', '</d>\n')
     out = []
@@ -3008,6 +3009,34 @@ _CHAIN_SEX_RE = re.compile(
 _CHAIN_INTERCOURSE_RE = re.compile(
     r'\b(?:insert\w*|penetrat\w*|thrust(?:ing)?|fuck\w*|intercourse|'
     r'cowgirl|missionary|doggy|ejaculat\w*)\b', re.I)
+_CHAIN_ORAL_RE = re.compile(
+    r'\b(?:oral(?:\s+sex)?|blowjob|fellatio|deepthroat|deep[\s-]throat|cunnilingus|'
+    r'lick(?:s|ing|ed)?\b[^.\n]{0,90}\b(?:pussy|clit(?:oris)?|cock|penis|shaft|balls?)|'
+    r'suck(?:s|ing|ed)?\b[^.\n]{0,80}\b(?:clit(?:oris)?|cock|penis|shaft|balls?|nipple)|'
+    r'(?:take|takes|taking)\b[^.\n]{0,90}\b(?:into|between)\s+(?:her|his)\s+(?:mouth|lips)|'
+    r'lips?\b[^.\n]{0,60}\b(?:sealed|wrapped|around|slide|down)\b[^.\n]{0,60}\b(?:shaft|cock|penis|head)|'
+    r'mouth\b[^.\n]{0,50}\b(?:on|around)\s+(?:his|her)\s+(?:shaft|cock|penis|pussy|clit)|'
+    r'tongue\b[^.\n]{0,70}\b(?:clit(?:oris)?|pussy|shaft|cock|penis)|'
+    r'(?:oral|mouth)\s+(?:finish|ejaculat\w*)|ejaculat\w*\b[^.\n]{0,60}\binto\s+(?:her|his)\s+mouth)\b', re.I)
+_CHAIN_PENETRATION_RE = re.compile(
+    r'\b(?:penetrat\w*|insert\w*|thrust(?:ing|s)?|fuck\w*|intercourse|'
+    r'enters?\s+(?:her|him)|drives?\s+into\s+(?:her|him)|rocks?\s+into\s+(?:her|him)|pounds?\s+into\s+(?:her|him)|'
+    r'takes?\s+(?:her|him)\s+from\s+behind|lower\w*\b[^.\n]{0,50}\b(?:onto|on)\s+his\s+(?:shaft|lap)|'
+    r'rides?\s+(?:him|his)|riding\s+him|straddles?\b[^.\n]{0,50}\b(?:his\s+)?(?:lap|shaft|hips)|'
+    r'cowgirl|reverse[\s-]?cowgirl|missionary|doggy(?:style)?|spooning|prone|piledriver|seated[\s-]?edge|wall[\s-]?squat|'
+    r'hips?\s+(?:joined|meets?|meeting|flush|pressing?|rocking)|joined\s+(?:at|where|hips)|'
+    r'buried\b[^.\n]{0,60}\binside|inside\s+(?:her|him)|creampie|ejaculat\w*\s+(?:deep\s+)?inside|deep\s+inside\s+her)\b', re.I)
+def _chain_action_for_text(text):
+    t = text or ''
+    if _CHAIN_PENETRATION_RE.search(t):
+        return 'penetration'
+    if _CHAIN_ORAL_RE.search(t):
+        return 'oral'
+    if _CHAIN_SEX_RE.search(t) or _CHAIN_INTIMATE_RE.search(t):
+        return 'foreplay'
+    if _CHAIN_PARTIAL_RE.search(t) or _CHAIN_FULL_NUDE_RE.search(t):
+        return 'undress'
+    return 'none'
 _CHAIN_INTIMATE_RE = re.compile(
     r'\b(?:kiss\w*|embracing|hugs? (?:the )?waist|touches? (?:the )?(?:buttocks|breasts)|'
     r'kneads? (?:their|her|his)?\s*(?:buttocks|breasts)|foreplay)\b', re.I)
@@ -3031,16 +3060,13 @@ def _chain_scene_dominant(blocks):
 
 
 def _chain_align_scene(head, blocks):
-    """消除主题场景与 shot 场景互斥（如 magic show scene 但所有 shot 都写 office）。"""
-    dominant = _chain_scene_dominant(blocks)
-    if not dominant or not head:
+    """保留头部显式声明的场景，不再用场景词白名单统计改写用户主题/图片提示词场景。"""
+    if not head:
         return head
-    out = head
-    for term in sorted(_CHAIN_SCENE_TERMS, key=len, reverse=True):
-        if term == dominant:
-            continue
-        out = re.sub(r'(?i)(?<![a-z])' + re.escape(term) + r'(?![a-z])', dominant, out)
-    return out
+    # 头部已由主题/图片提示词（首句）归一化出 Scene 声明，直接信任，避免偶发冲突词反向覆盖。
+    if re.search(r'(?im)^\s*Scene\s*:', head):
+        return head
+    return head
 
 
 def _chain_state_before(prev_blocks, head):
@@ -3048,10 +3074,14 @@ def _chain_state_before(prev_blocks, head):
     不能只看 'fully nude' 字样：脱衣、口交、插入等动作本身就意味着裸体。"""
     she, he = 'dressed', 'dressed'
     sexual, intercourse = False, False
+    last_action = 'none'
     for b in (prev_blocks or []):
         t = (b or '').lower()
         is_sex = bool(_CHAIN_SEX_RE.search(t))
-        is_ic = bool(_CHAIN_INTERCOURSE_RE.search(t))
+        is_ic = bool(_CHAIN_PENETRATION_RE.search(t)) or bool(_CHAIN_INTERCOURSE_RE.search(t))
+        shot_action = _chain_action_for_text(b)
+        if shot_action in ('penetration', 'oral', 'foreplay'):
+            last_action = shot_action
         is_partial = bool(_CHAIN_PARTIAL_RE.search(t))
         is_intimate = bool(_CHAIN_INTIMATE_RE.search(t))
         if is_sex or (is_partial and is_intimate):
@@ -3084,7 +3114,12 @@ def _chain_state_before(prev_blocks, head):
             s = 'Subject 1 is %s; Subject 2 is %s' % (she, he)
         else:
             s = 'Subject 1 is %s' % she
-        s += '; sexual penetration is already in progress' if intercourse else '; sexual activity is already underway'
+        if last_action == 'penetration' or (last_action == 'none' and intercourse):
+            s += '; sexual penetration is already in progress'
+        elif last_action == 'oral':
+            s += '; an oral act is already in progress; no penetration is happening at this moment'
+        else:
+            s += '; sexual activity is already underway'
     elif any_partial:
         # 脱衣/前戏已经开始时，不能因为上一镜没写 "fully nude" 就断言 still dressed。
         s = ('undressing and foreplay have already begun; do not restore full clothing or reset to the '
@@ -3177,7 +3212,10 @@ def _chain_state_for_shot(plan, shot_no, text, prior=None):
     st = dict(prior or {})
     st.setdefault('she', 'dressed')
     st.setdefault('he', 'dressed')
-    sex = bool(_CHAIN_SEX_RE.search(text or ''))
+    action = _chain_action_for_text(text)
+    if action == 'none':
+        action = (prior or {}).get('action', 'none')
+    sex = bool(_CHAIN_SEX_RE.search(text or '')) or action in ('penetration', 'oral')
     if sex:
         st['she'] = 'nude'
         st['he'] = 'nude'
@@ -3187,6 +3225,8 @@ def _chain_state_for_shot(plan, shot_no, text, prior=None):
         if st['she'] != 'nude':
             st['she'] = 'partial'
     st['sex'] = sex
+    st['action'] = action
+    st['penetration'] = action == 'penetration'
     return st
 
 
@@ -3208,23 +3248,31 @@ def _chain_rewrite_clothing_for_state(text, state):
     return out
 
 
-def _chain_state_prefix(state):
+def _chain_state_prefix(state, include_clothing=True, include_action=True):
     bits = []
-    if state.get('he') == 'nude':
-        bits.append('the adult man is completely nude with no jacket, shirt, pants, or underwear; do not dress him')
-    if state.get('she') == 'nude':
-        bits.append('the adult woman is completely nude; do not put her clothes back on')
-    elif state.get('she') == 'partial':
-        bits.append('the adult woman has already undressed to partial nudity; do not reset her to the opening outfit')
-    if state.get('sex'):
-        bits.append('sexual penetration is already in progress; keep the same pose and continue the motion')
+    if include_clothing:
+        if state.get('he') == 'nude':
+            bits.append('the adult man is completely nude with no jacket, shirt, pants, or underwear; do not dress him')
+        if state.get('she') == 'nude':
+            bits.append('the adult woman is completely nude; do not put her clothes back on')
+        elif state.get('she') == 'partial':
+            bits.append('the adult woman has already undressed to partial nudity; do not reset her to the opening outfit')
+    if include_action:
+        action = state.get('action') or ''
+        if action == 'penetration':
+            bits.append("sexual penetration is occurring exactly as described in this shot; follow the described position and motion; do not add oral or reset the pose")
+        elif action == 'oral':
+            bits.append("the current act is oral; keep the same mouth and body position; do not add penetration in this shot")
+        elif action == 'foreplay' or state.get('sex'):
+            bits.append("sexual activity is underway; follow the described action and do not reset the pose")
     return '[Wardrobe/Action] ' + '; '.join(bits) + '.' if bits else ''
 
 
 def _chain_shot_rig_line(state):
     if state.get('sex'):
-        return ('[Rig] Exactly two adults: the man behind the woman; the woman is bent or pressed forward on the bench. '
-                'Each person has exactly one head, two arms and two legs; no extra limbs, third body, fusion, or morphing.')
+        return ('[Rig] Exactly two adults positioned as described in this shot; each person has exactly one head, '
+                'two arms and two legs, hips and limbs stay naturally aligned at the contact point, and weight is '
+                'supported by the surfaces present in the scene; no extra limbs, third body, fusion, or morphing.')
     return ('[Rig] Keep exactly the same two adults and their established poses; one pair of arms and legs per person; '
             'no extra limbs, duplicate bodies, fused bodies, or clothing changes.')
 
@@ -3242,7 +3290,7 @@ def _chain_render_segment(env, seg_blocks):
     _lead_text = _chain_align_scene(env.get('lead') or '', _all)
     _head_lines = _chain_lines_from_text(_head_text)
     _plan = _chain_wardrobe_plan(env.get('head') or '')
-    _prior_state = {'she': 'dressed', 'he': 'dressed'}
+    _prior_state = {'she': 'dressed', 'he': 'dressed', 'action': 'none'}
     if _start0 > 0:
         for _b in _all[:_start0]:
             _prior_state = _chain_state_for_shot(_plan, _chain_shot_number(_b), _b, _prior_state)
@@ -3252,9 +3300,17 @@ def _chain_render_segment(env, seg_blocks):
         _first_text = seg_blocks[0] if seg_blocks else ''
         _first_state = _chain_state_for_shot(_plan, _first_no, _first_text, _prior_state)
         if _first_state.get('he') == 'nude' and _first_state.get('she') == 'nude':
-            _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
-                             + ('sexual penetration is already in progress; continue the same motion'
-                                if _prior_state.get('sex') else 'sexual penetration begins in this segment'))
+            _first_action = _chain_action_for_text(_first_text)
+            if _first_action == 'oral':
+                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                                 'an oral act is continuing from the previous segment; keep the same mouth and body position; '
+                                 'do not add penetration in this shot')
+            elif _first_action == 'penetration':
+                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                                 'sexual penetration continues in this segment; follow the described position and motion')
+            else:
+                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                                 'follow the described action without resetting the pose')
         elif _first_state.get('he') == 'nude':
             _continuation = ('the adult man is already completely nude with no clothing; the woman is partially undressed; '
                              'continue the foreplay at the same undress level')
@@ -3301,16 +3357,22 @@ def _chain_render_segment(env, seg_blocks):
     lines += _lead_lines
     # 逐镜状态：全局排期中的‘第N镜起男性裸体’、当前镜插入/动作都必须覆盖正文里的旧服装描述。
     _prev_text = _all[_start0 - 1] if _start0 > 0 else ''
-    for b in seg_blocks:
+    _prev_st = dict(_prior_state)
+    for _bi, b in enumerate(seg_blocks):
         _no = _chain_shot_number(b) or _first_no
         _st = _chain_state_for_shot(_plan, _no, b, _prior_state)
         _bb = _chain_rewrite_clothing_for_state(b, _st)
-        _bb += '\n' + _chain_shot_rig_line(_st)
-        _pref = _chain_state_prefix(_st)
+        _first_in_seg = (_bi == 0)
+        _clothes_changed = (_st.get('she') != _prev_st.get('she') or _st.get('he') != _prev_st.get('he'))
+        _action_changed = (_st.get('action') != _prev_st.get('action'))
+        if _first_in_seg or _action_changed:
+            _bb += '\n' + _chain_shot_rig_line(_st)
+        _pref = _chain_state_prefix(_st, include_clothing=(_first_in_seg or _clothes_changed), include_action=(_first_in_seg or _action_changed))
         if _pref:
             _bb = _pref + '\n' + _bb
         lines += _chain_lines_from_text(_chain_clean_shot(_bb))
         _prior_state = _st
+        _prev_st = _st
         _prev_text = b
     lines += _chain_lines_from_text(env.get('tail') or '')
     if _start0 > 0:

@@ -383,12 +383,23 @@ export function extractScriptLocations(text: string): string[] {
   // 3) 英文地点介词短语：in/at/on/inside the X
   const re = /\b(?:in|at|on|inside|through|into)\s+the\s+([a-z][a-z\s-]{2,30})/gi;
   let mm: RegExpExecArray | null;
-  while ((mm = re.exec(raw))) push(mm[1]);
-  if (out.length) return _sortByDoc(out, raw);
-  // 4) 正文里的英文主地点名词（无介词，如 alley / scaffolding）：按出现顺序补全。
-  const words = raw.toLowerCase().replace(/-/g, ' ').split(/[^a-z]+/).filter(Boolean);
+  let _firstStructuredIdx = Infinity;
+  while ((mm = re.exec(raw))) {
+    if (_firstStructuredIdx === Infinity) _firstStructuredIdx = mm.index;
+    push(mm[1]);
+  }
+  // 4) 正文里的英文主地点名词（无介词 / 冠词短语，如 elevator / alley / scaffolding）：
+  //    不能在这里提前 return，否则像 "in a stalled night elevator ... in the cramped car"
+  //    这样的文本会被后文的 in the 短语独占，错把后文场景放到前面。
+  //    若已有 in the 短语命中，只补充比它更早出现的裸地点名词，避免后文噪音词被扩成地点链。
+  const _wordSource = raw.toLowerCase().replace(/-/g, ' ');
+  const words = _wordSource.split(/[^a-z]+/).filter(Boolean);
   for (const w of words) {
     if (!PLACE_HEAD_NOUNS.includes(w) || SUBPART_WORDS.includes(w)) continue;
+    if (_firstStructuredIdx !== Infinity) {
+      const wi = _wordSource.indexOf(w);
+      if (wi < 0 || wi > _firstStructuredIdx) continue;
+    }
     push(w === 'scaffolding' ? 'scaffolding' : w);
   }
   return _sortByDoc(out, raw);

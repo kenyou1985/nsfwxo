@@ -159,6 +159,13 @@ def en_garment_nouns() -> Tuple[str, ...]:
     return tuple(sorted(_EN_GARMENT_REGISTRY, key=len, reverse=True))
 
 
+def find_zh_garment_mentions(text: str) -> List[Tuple[str, int, int]]:
+    """Return ``(noun, start, end)`` for every registered Chinese garment mention."""
+    if not text:
+        return []
+    return [(m.group("noun"), m.start(), m.end()) for m in _ZH_NOUN_RE.finditer(text)]
+
+
 # ── 兜底全称 ────────────────────────────────────────────────────────────────
 DEFAULT_OUTFIT_PHRASE: Dict[str, str] = {
     "浴袍": "白色宽松浴袍",
@@ -771,50 +778,159 @@ def enforce_outfit_lock_en(text: str, lock: OutfitLock) -> Tuple[str, List[str]]
 # ─────────────────────────────────────────────────────────────────────────────
 # 4) 跨主题串味服装剔除
 # ─────────────────────────────────────────────────────────────────────────────
+_BOUNDARY_CHARS = "，,、；;。.!！?？:：\n"
+_PERSON_WORDS_ZH = (
+    "女性", "男性", "女人", "男人", "女主", "男主", "女方", "男方",
+    "妻子", "丈夫", "女友", "男友", "新娘", "新郎", "太太", "夫人",
+    "护士", "医生", "老师", "学生", "教练", "上司", "老板", "母亲",
+    "父亲", "姐姐", "哥哥", "妹妹", "弟弟", "闺蜜", "朋友", "客人",
+    "主人", "王子", "公主", "空姐", "女仆",
+    "她", "他", "它", "我们", "他们", "她们",
+)
+
+def _strip_disallowed_zh(text: str, allowed: Set[str]) -> Tuple[str, List[str]]:
+    """Remove disallowed Chinese garment phrases even inside mixed clauses.
+
+    Example: ``戴白色护士帽、身着白色修身护士服的护士`` with allowed
+    ``护士服`` keeps the nurse-uniform clause but removes the unwanted cap.
+    """
+    mentions = [
+        (m.group("noun"), m.start(), m.end(), _noun_allowed(m.group("noun"), allowed))
+        for m in _ZH_NOUN_RE.finditer(text)
+    ]
+    disallowed = [x for x in mentions if not x[3]]
+    if not disallowed:
+        return text, []
+    result = text
+    removed: List[str] = []
+    # right-to-left keeps earlier match offsets valid
+    for noun, start, end, _ok in reversed(disallowed):
+        if start >= len(result):
+            continue
+        left_limit = max(0, start - 24)
+        for an, ast, aend, aok in mentions:
+            if aok and aend <= start and aend > left_limit:
+                left_limit = max(left_limit, aend)
+        i = start
+        e = end
+        if e < len(result) and result[e] == "的":
+            e += 1
+        while i > left_limit:
+            ch = result[i - 1]
+            if ch in _BOUNDARY_CHARS:
+                break
+            seg_left = result[max(left_limit, i - 6):i]
+            if any(seg_left.endswith(w) for w in _PERSON_WORDS_ZH):
+                break
+            i -= 1
+        # Do not swallow a leading conjunction that joins this garment to a
+        # previous allowed garment; trimming it separately keeps grammar clean.
+        removed.append(result[i:e].strip(" 、,，；;"))
+        result = result[:i] + result[e:]
+
+    # Cleanup artifacts left after phrase removal
+    result = re.sub(r"([，,、；;])\s*(?:[，,、；;]+)", r"\1", result)
+    result = re.sub(r"^\s*[，,、；;。]+\s*", "", result)
+    result = re.sub(r"\s+", " ", result)
+    result = result.replace("、。", "。").replace("，。", "。")
+    return result, removed
+
+
+def _allowed_en_set(allowed: Set[str]) -> Set[str]:
+    """English garment nouns corresponding to the allowed Chinese wardrobe."""
+    mapping = _zh_garment_to_en_map()
+    out: Set[str] = set()
+    for a in allowed:
+        if not a:
+            continue
+        low = a.lower()
+        out.add(low)
+        for zh, en in mapping.items():
+            if zh and en and (zh == a or zh in a or a in zh):
+                out.add(en.lower())
+    return out
+
+
+def _noun_allowed_en(noun: str, allowed_en: Set[str]) -> bool:
+    n = (noun or "").lower().strip()
+    if not n:
+        return True
+    if n in allowed_en:
+        return True
+    for a in allowed_en:
+        if a and (n in a or a in n):
+            return True
+    return False
+
+
+def _strip_disallowed_en(text: str, allowed_en: Set[str]) -> Tuple[str, List[str]]:
+    """Remove disallowed English garment phrases (e.g. ``white nurse cap``)."""
+    if not text or not _EN_NOUN_RE.search(text):
+        return text, []
+    matches = [
+        (m.group("noun"), m.start(), m.end(), _noun_allowed_en(m.group("noun"), allowed_en))
+        for m in _EN_NOUN_RE.finditer(text)
+    ]
+    disallowed = [x for x in matches if not x[3]]
+    if not disallowed:
+        return text, []
+    result = text
+    removed: List[str] = []
+    for noun, start, end, _ok in reversed(disallowed):
+        if start >= len(result):
+            continue
+        # Match up to 3 preceding English words + optional article / wearing verb.
+        prefix = result[max(0, start - 60):start]
+        m = re.search(
+            r"(?:(?:wearing|dressed\s+in|draped\s+in|clad\s+in|in|with)\s+)?"
+            r"(?:(?:a|an|the)\s+)?(?:[A-Za-z-]+\s+){0,3}$",
+            prefix,
+            re.IGNORECASE,
+        )
+        pstart = start - (len(prefix) - m.start()) if m else start
+        # Never swallow a preceding allowed garment noun.
+        for an, ast, aend, aok in matches:
+            if aok and aend <= start and aend > pstart:
+                pstart = max(pstart, aend)
+        e = end
+        # absorb trailing comma/conjunction when the removed item is in a list
+        tail = result[e:e + 8]
+        mt = re.match(r"\s*(?:,\s*|\band\s+|\bor\s+)", tail, re.IGNORECASE)
+        if mt and not _noun_allowed_en(noun, allowed_en):
+            e += mt.end()
+        phrase = result[pstart:e].strip(" ,;")
+        removed.append(phrase or noun)
+        result = result[:pstart] + result[e:]
+    result = re.sub(r"\s+([,.;:!?])", r"\1", result)
+    result = re.sub(r"([,;])\s*(?:[,;]+)", r"\1", result)
+    result = re.sub(r"^\s*(?:,|;|and\s+|or\s+)\s*", "", result, flags=re.IGNORECASE)
+    result = re.sub(r"\s{2,}", " ", result)
+    result = re.sub(r"\s+([,.;:!?])", r"\1", result)
+    return result, removed
+
+
 def _off_theme_clauses(
     text: str,
     allowed: Set[str],
 ) -> Tuple[str, List[str]]:
+    """Remove garments that are NOT declared in the outline wardrobe manifest.
+
+    Supports mixed Chinese/English paragraphs and mixed clauses containing both
+    allowed and disallowed garments (previous implementation dropped only whole
+    clauses whose every garment was disallowed, so “戴护士帽 + 身穿护士服”
+    always slipped through).
     """
-    剔除只包含「本主题不允许的服装」的整句。
-
-    例：浴袍主题里出现的 "黑色丝质吊带裙在灯光下泛着光泽" 会被整句删除。
-    """
-    if not allowed or not text or not _HAS_CJK.search(text):
+    if not allowed or not text:
         return text, []
-    # 先记下整句的结尾标点 —— 它可能随最后一句一起被删掉
-    m_end = re.search(r"[。.!！?？]+$", text)
-    tail_punct = m_end.group(0) if m_end else ""
-    parts = re.split(r"(，|,|；|;)", text)
-    if len(parts) < 3:
-        return text, []
-    seps = parts[1::2]
-    clauses = parts[0::2]
-
-    removed: List[str] = []
-    kept_clauses: List[str] = []
-    kept_seps: List[str] = []
-    for i, clause in enumerate(clauses):
-        nouns = [m.group("noun") for m in _ZH_NOUN_RE.finditer(clause)]
-        if nouns and not any(_noun_allowed(n, allowed) for n in nouns):
-            removed.append(clause.strip())
-            continue
-        kept_clauses.append(clause)
-        kept_seps.append(seps[i] if i < len(seps) else "，")
-
-    if not removed:
-        return text, []
-
-    # 结尾标点已在函数开头从原文取过（tail_punct），这里不要覆盖它。
-
-    result = ""
-    for i, c in enumerate(kept_clauses):
-        result += c
-        if i < len(kept_seps):
-            result += kept_seps[i]
-    result = result.strip("，,；; ").rstrip("。.!！?？")
-    return (result + tail_punct).strip(), removed
-
+    removed_all: List[str] = []
+    if _HAS_CJK.search(text):
+        text, removed = _strip_disallowed_zh(text, allowed)
+        removed_all.extend(removed)
+    if _EN_NOUN_RE.search(text):
+        allowed_en = _allowed_en_set(allowed)
+        text, removed = _strip_disallowed_en(text, allowed_en)
+        removed_all.extend(removed)
+    return text, removed_all
 
 def _noun_allowed(noun: str, allowed: Set[str]) -> bool:
     """

@@ -243,13 +243,17 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
       });
     }
 
-    // 重编分镜号 + 6 秒时间戳
+    // 重编分镜号 + 按总时长等距时间戳（20镜/120s=6s，12镜/60s=5s，30镜/180s=6s）
+    const totalDur = cleaned.length >= 30 ? 180 : cleaned.length >= 20 ? 120 : 60;
+    const shotStep = totalDur / Math.max(1, cleaned.length);
     const body = cleaned.map((s2, i) => {
       const rest = s2.replace(/^\[Shot\s+\d+\]\s*/, '').replace(/^\d{2}:\d{2}\.\d{3}\s*/, '')
         .replace(/[,，]?\s*(?:natural skin texture|anatomically correct proportions|50mm lens|shallow depth of field|cinematic lighting|photorealistic|8K|ultra-detailed)[\s\S]*$/i, '')
         .replace(/\.,/g, '.');
-      const sec = i * 6;
-      const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}.000`;
+      const sec = i * shotStep;
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = (sec % 60).toFixed(3).padStart(6, '0');
+      const stamp = `${mm}:${ss}`;
       return `[Shot ${i + 1}] ${stamp} ${rest.replace(/^[a-z]/, (c) => c.toUpperCase())}`;
     }).join('\n');
     t = t.slice(0, ddStart) + `detailed_description:\n${body}\n\n` + t.slice(ddEnd);

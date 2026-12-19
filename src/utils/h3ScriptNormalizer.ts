@@ -410,14 +410,10 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
       ? s0 : `${visualFallback[Math.min(i, visualFallback.length - 1)]} ${s0}`.trim();
   });
 
-  // 统一衔接语义：每镜从上一镜的结束姿态继续，不重启、不重复上一动作。
-  // 归一器会被生成/提交/显示多次调用，必须幂等，不能叠加三遍 Continuity。
-  const continuity = "Same pose; continue. ";
-  const continuityRe = /^(?:Same pose; continue\.?\s*)+/i;
-  shots = shots.map((s0, i) => {
-    const body = String(s0 || '').replace(continuityRe, '').trim();
-    return i === 0 ? body : `${continuity} ${body}`;
-  });
+  // 归一器会被生成/提交/显示多次调用，必须幂等；不要给所有镜头强加 Same pose，
+  // 否则口交→插入→新体位等主动作切换会被前缀压回上一镜姿势。
+  const continuityRe = /^(?:(?:Same pose; continue\.?)|(?:Continue seamlessly from the previous shot\.?))\s*/i;
+  shots = shots.map((s0) => String(s0 || '').replace(continuityRe, '').trim());
 
   shots = shots.filter(Boolean);
   while (shots.length < 12) shots.push('Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.');

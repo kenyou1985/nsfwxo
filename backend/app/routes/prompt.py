@@ -4143,7 +4143,7 @@ def _enforce_theme_coherence(
         # The LLM is trusted to write good narrative — the arc_panels + pose_list
         # provide the structure (specific positions, pacing).
         new_scene = _correct_location_in_text(new_scene, canonical_loc_zh)
-        new_image = new_image  # DO NOT modify image_prompt — preserve LLM's full output
+        new_image = _sanitize_image_prompt_en(new_image)
         return (new_scene, new_image)
 
     # ── q3+ PRE-PASS DRIFT SCRUB ─────────────────────────────────────────────
@@ -5040,6 +5040,59 @@ import re as _re
 _ANCHOR_RE = _re.compile(r"\[ANCHOR:\s*([^\]]+)\]", _re.IGNORECASE)
 
 
+def _sanitize_image_prompt_en(text: str) -> str:
+    """Repair common LLM grammar/self-reference artifacts in English image prompts.
+
+    Keeps the rendered prompt compact for image models: removes negative clauses
+    such as "never a lounge room" that do not reliably suppress locations, fixes
+    accidental self-reference ("the woman lies on the East Asian woman's back"),
+    and corrects article agreement. It never invents garments or new actions.
+    """
+    if not text:
+        return text
+    out = str(text)
+    out = _re.sub(
+        r"\ba\s+(East\s+Asian|Asian|adult|older|elderly|American|African|Indian|European)\b",
+        lambda m: f"an {m.group(1)}",
+        out,
+        flags=_re.IGNORECASE,
+    )
+    for noun, possessive in (("woman", "her"), ("man", "his")):
+        pat = (
+            rf"\b((?:[Tt]he\s+)?(?:East\s+Asian\s+)?{noun})\s+lies\s+on\s+"
+            rf"(?:the\s+)?(?:East\s+Asian\s+)?{noun}['’]s\s+back\b"
+        )
+        out = _re.sub(pat, lambda m, p=possessive: f"{m.group(1)} lies on {p} back", out)
+    # Drop image-model negative guarantees such as ", never a lounge room".
+    out = _re.sub(
+        r",\s*(?:never|not)\s+(?:a|an|the)\s+[^,.;!?]{1,80}(?=\s*[,.;!?]|$)",
+        "",
+        out,
+        flags=_re.IGNORECASE,
+    )
+    out = _re.sub(
+        r"(^|(?<=[.!?]\s))(?:never|not)\s+(?:a|an|the)\s+[^,.;!?]{1,80}(?=\s*[,.;!?]|$)",
+        r"\1",
+        out,
+        flags=_re.IGNORECASE,
+    )
+    # If the prompt lists retained garments but also says fully nude, keep the
+    # garments and make the nudity state consistent instead of contradicting.
+    if _re.search(r"\b(?:boots?|breeches|stockings?|socks?|gloves?|heels?|shoes?)\b", out, _re.IGNORECASE) and _re.search(
+        r"\b(?:still on|remain(?:s|ing)?|bunched|in place)\b", out, _re.IGNORECASE
+    ):
+        out = _re.sub(r"(?:,\s*)?\bfully\s+nude\b(?:\s*,)?\s*", "", out, flags=_re.IGNORECASE)
+    out = _re.sub(r"\s+([,.;!?])", r"\1", out)
+    out = _re.sub(r",\s*(?:,\s*)+", ", ", out)
+    out = _re.sub(r"\s{2,}", " ", out)
+    out = _re.sub(
+        r"([.!?]\s+)(the|a|an)\b",
+        lambda m: m.group(1) + m.group(2).capitalize(),
+        out,
+    )
+    return out.strip()
+
+
 def _extract_character_anchor(image_prompt: str) -> Optional[str]:
     """Extract the [ANCHOR: ...] line from an image_prompt. Returns None if not found."""
     if not image_prompt:
@@ -5298,6 +5351,228 @@ def _panel_theme_keywords_line(selected_theme) -> str:
 # key. Empirically OpenLux handles ~5-8 concurrent calls fine; higher counts
 # hit rate limits. We cap at 4 concurrent via a semaphore to stay safe.
 
+
+_WARDROBE_DECL_LINE_RE = re.compile(r"(?:^|\n)\s*(?:人物服装|人物衣服|服装设定)\s*[:：][^\n]*")
+_WARDROBE_DECL_RE = re.compile(r"(?:人物服装|人物衣服|服装设定)\s*[:：]([^\n]*)")
+_WHO_RE = re.compile(
+    r"(?P<f>女性|女人|女主|女方|护士|妻子|女友|新娘|空姐|女仆|女医生|女教师|女警|她|女士|夫人|太太)"
+    r"|(?P<m>男性|男人|男主|男方|男医生|男护士|医生|丈夫|男友|新郎|先生|上司|老板|教练|主人|王子|父亲|哥哥|弟弟|司机|保安|侍者|(?<!其)他)"
+)
+_OUTFIT_DECL_INSTRUCTION = (
+    "【OUTLINE WARDROBE DECLARATION — REQUIRED】\n"
+    "在 outline.arc 末尾必须写出完整服装声明：`人物服装：女性：<颜色+款式+服装名>；男性：<颜色+款式+服装名>`。\n"
+    "女性角色必须写；只有大纲里确实有男性角色时才写男性（有男性时必须写他的颜色+款式服装）。\n"
+    "人物服装必须从 ★ COSTUMES 中选取并带全称，每个分镜不得出现该声明以外的衣服、帽子、袜子或配饰；关键道具只能使用 ★ SCENARIOS 原文已有物品，不得自行添加护士帽/听诊器/法槌等主题道具。\n"
+)
+
+def _wardrobe_phrase_with_modifier(text: str, start: int, end: int, noun: str) -> str:
+    """Canonicalize a garment noun to the theme's single color+style+item phrase."""
+    try:
+        from app.services.theme_costume_canon import canonical_costume
+        spec = canonical_costume(noun)
+        if getattr(spec, "kind", "") == "garment" and spec.zh:
+            return spec.zh
+    except Exception:
+        pass
+    left = text[max(0, start - 24):start]
+    cut = max([left.rfind(c) for c in "，。；：、\n,.;:!?！？（）()"] + [-1])
+    left = left[cut + 1:]
+    for sep in ("身穿", "身着", "穿着", "披着", "戴着", "套着", "换上", "换了", "佩戴", "敞开", "解开", "搭配", "一身", "穿", "戴", "披", "套", "配"):
+        idx = left.rfind(sep)
+        if idx >= 0:
+            left = left[idx + len(sep):]
+    left = re.sub(r"^(?:一位|一名|一个|成年|东亚|女性|男性|女人|男人|女|男|的|着|上|是|有)+", "", left.strip())
+    left = left[-8:].strip(" 的着")
+    if len(left) > 8:
+        left = ""
+    return (left + noun).strip()
+
+def _detect_wardrobe_gender(text: str, start: int, end: int) -> str:
+    w0 = max(0, start - 44)
+    w1 = min(len(text), end + 30)
+    window = text[w0:w1]
+    center = ((start + end) / 2.0) - w0
+    best = ("", 999999)
+    for m in _WHO_RE.finditer(window):
+        d = abs(((m.start() + m.end()) / 2.0) - center)
+        if d < best[1]:
+            best = ("f" if m.lastgroup == "f" else "m", d)
+    return best[0]
+
+def _allowed_nouns_for_theme(theme_costumes):
+    if not theme_costumes:
+        return None
+    try:
+        from app.services.theme_costume_canon import theme_allowed_garments
+        return set(theme_allowed_garments(theme_costumes))
+    except Exception:
+        return None
+
+def _extract_declaration_outfits(text: str, allowed_nouns=None):
+    from app.services.outfit_consistency import find_zh_garment_mentions
+    out = []
+    for dm in _WARDROBE_DECL_RE.finditer(text):
+        line = dm.group(1)
+        labels = list(re.finditer(r"(女性|女方|女主|男性|男方|男主|其他)\s*[:：]", line))
+        for i, lm in enumerate(labels):
+            seg = line[lm.end(): labels[i + 1].start() if i + 1 < len(labels) else len(line)]
+            g = "f" if lm.group(1).startswith("女") else ("m" if lm.group(1).startswith("男") else "?")
+            for noun, s, e in find_zh_garment_mentions(seg):
+                if allowed_nouns is not None and noun not in allowed_nouns:
+                    continue
+                out.append((g, _wardrobe_phrase_with_modifier(seg, s, e, noun), noun))
+    return out
+
+def _extract_text_outfits(text: str, allowed_nouns=None):
+    from app.services.outfit_consistency import find_zh_garment_mentions
+    out = []
+    for noun, s, e in find_zh_garment_mentions(text):
+        if allowed_nouns is not None and noun not in allowed_nouns:
+            continue
+        g = _detect_wardrobe_gender(text, s, e)
+        if not g:
+            if re.search(r"裙|丝袜|高跟|内衣|胸罩|吊带|比基尼|泳衣|旗袍|婚纱|睡裙|护士|女", noun):
+                g = "f"
+            elif re.search(r"西装|领带|白大褂|大褂|长裤|裤|皮鞋|夹克|外套|衬衫|男|医生", noun):
+                g = "m"
+        out.append((g, _wardrobe_phrase_with_modifier(text, s, e, noun), noun))
+    return out
+
+def _theme_fallback_garments(theme_costumes, context: str = ""):
+    from app.services.theme_costume_canon import canonical_costume
+    specs = []
+    for c in (theme_costumes or []):
+        if isinstance(c, str) and c.strip():
+            try:
+                sp = canonical_costume(c)
+                if getattr(sp, "kind", "") == "garment" and sp.zh:
+                    specs.append((c, sp.zh))
+            except Exception:
+                pass
+    female = ""
+    for raw, zh in specs:
+        if re.search(r"帽|听诊器|眼镜|口罩|项圈|手套", raw):
+            continue
+        if re.search(r"白大褂|大褂|西装|衬衫|领带|长裤|夹克|风衣|大衣|外套|皮鞋", raw) and not re.search(r"裙|护士|女", raw):
+            continue
+        female = zh
+        break
+    if not female and specs:
+        female = specs[0][1]
+    male = ""
+    for raw, zh in specs:
+        if re.search(r"护士|裙|丝袜|高跟|内衣|比基尼|睡衣|新娘|空姐|女仆|旗袍|泳衣|泳装|帽|听诊器", raw):
+            continue
+        if re.search(r"白大褂|大褂|西装|衬衫|长裤|领带|外套|夹克|风衣|大衣|警服|工装|病号服|医疗装|医生", raw):
+            male = zh
+            break
+    if not male:
+        if re.search(r"医院|医疗|护士|医生|诊所|手术|病房", context):
+            male = "白色白大褂"
+        elif re.search(r"办公室|职场|公司|上司|老板|秘书|会议|通勤|白领", context):
+            male = "白色衬衫"
+        else:
+            male = "深色夹克"
+    return female, male
+
+def _ensure_outline_wardrobe_contract(outline: dict, theme_name: str, theme_costumes=None, theme_context: str = ""):
+    arc = str(outline.get("arc", "") or "")
+    scenes = [str(x) for x in (outline.get("scenes", []) or [])]
+    allowed_nouns = _allowed_nouns_for_theme(theme_costumes)
+    context = " ".join([theme_name or "", theme_context or "", arc, " ".join(scenes), " ".join(theme_costumes or [])])
+    has_female = any(m.lastgroup == "f" for m in _WHO_RE.finditer(context))
+    has_male = any(m.lastgroup == "m" for m in _WHO_RE.finditer(context))
+
+    declared = _extract_declaration_outfits(arc, allowed_nouns)
+    mentions = declared if declared else _extract_text_outfits(arc + " " + " ".join(scenes), allowed_nouns)
+
+    female, male, other = [], [], []
+    seen = set()
+    for g, phrase, noun in mentions:
+        if not phrase:
+            continue
+        key = (g, noun)
+        if key in seen:
+            continue
+        seen.add(key)
+        if g == "f":
+            female.append(phrase)
+        elif g == "m":
+            male.append(phrase)
+        else:
+            other.append((noun, phrase))
+
+    for noun, phrase in other:
+        if phrase in female or phrase in male:
+            continue
+        if re.search(r"裙|丝袜|内衣|胸罩|吊带|高跟|比基尼|泳衣|旗袍|婚纱|睡裙|女", noun):
+            female.append(phrase)
+        elif re.search(r"西装|领带|白大褂|大褂|长裤|裤|皮鞋|男|医生|外套|衬衫|夹克", noun):
+            male.append(phrase)
+        elif has_female and not female:
+            female.append(phrase)
+        elif has_male and not male:
+            male.append(phrase)
+
+    fb_f, fb_m = _theme_fallback_garments(theme_costumes, context)
+    if not female and fb_f:
+        female.append(fb_f)
+    if not male and (has_male or fb_m):
+        male.append(fb_m)
+
+    female = list(dict.fromkeys(female))
+    male = list(dict.fromkeys(male))
+    # Do not duplicate the same canonical garment across groups.
+    if female:
+        male = [m for m in male if m not in female]
+    manifest = list(dict.fromkeys(female + male))
+    parts = []
+    if female:
+        parts.append("女性：" + "、".join(female))
+    if male:
+        parts.append("男性：" + "、".join(male))
+    wardrobe_line = "人物服装：" + "；".join(parts) if parts else ""
+    clean_arc = _WARDROBE_DECL_LINE_RE.sub("", arc).strip()
+    clean_scenes = [_WARDROBE_DECL_LINE_RE.sub("", sc).strip() for sc in scenes]
+    outline["arc"] = ((clean_arc + "\n") if clean_arc else "") + wardrobe_line if wardrobe_line else clean_arc
+    outline["scenes"] = clean_scenes
+    outline["_allowed_garments"] = manifest
+    outline["wardrobe"] = {"female": female, "male": male}
+    return outline, manifest
+
+def _manifest_outfit_anchors(manifest) -> dict:
+    """Build noun→canonical-phrase anchors directly from an outline manifest.
+
+    Do not re-canonicalize an already canonical phrase (e.g. "白色白大褂" would
+    otherwise become "白色棉质白大褂" and drift from the outline declaration).
+    """
+    out = {}
+    try:
+        from app.services.theme_costume_canon import canonical_costume
+        for phrase in (manifest or []):
+            if not phrase:
+                continue
+            sp = canonical_costume(phrase)
+            for noun in (getattr(sp, "nouns", ()) or ()):
+                out.setdefault(noun, phrase)
+            if getattr(sp, "kind", "") == "garment":
+                out.setdefault(phrase, phrase)
+    except Exception:
+        pass
+    return out
+
+def _outfit_contract_for_phase2(manifest):
+    return (
+        "\n\n【OUTFIT CONTRACT — HARD LOCK (STORYBOARD OUTLINE IS AUTHORITATIVE)】\n"
+        "大纲服装清单（以下为唯一允许出现的衣服/配饰）:\n  "
+        + "；".join(manifest or [])
+        + "\n"
+        "1. 每个分镜的男女角色都只能穿以上清单中的服装；不得新增清单之外的帽子、听诊器、制服配件、丝袜、外套、领带或其他衣物。\n"
+        "2. 上方 MANDATORY COSTUMES / ★ COSTUMES 只是主题候选菜单，不是全部允许上镜；未出现在大纲服装清单里的项目禁止出现，即使它与主题相关。\n"
+        "3. 不得为了强化主题自行添加道具（例如护士帽、听诊器、法槌等）；只能使用 ★ SCENARIOS 场景文本中已经存在的物件。\n"
+        "4. 若大纲声明了男性服装，男性每个分镜都必须保持一致；女性同理。\n"
+    )
+
 _PARALLEL_PANEL_SYSTEM = """You are an expert adult comic scene-designer writing ONE panel for a storyboard.
 Theme: "{theme_title}"
 Panel role: {panel_role}
@@ -5314,8 +5589,8 @@ Output a JSON object ONLY (no markdown, no commentary) with this exact schema:
 RULES:
 1. START the image_prompt with a single-line [ANCHOR: ...] that includes ethnicity, hair color, eye color, skin tone, OUTFIT COLOR + ITEM, FOOTWEAR, and KEY PROPS.
 2. Use ONLY ★ SCENARIOS from the THEME CONTRACT above for location. Do NOT introduce new locations.
-3. Use ONLY ★ COSTUMES from the THEME CONTRACT for outfit. Anchor color must match theme.
-4. Key props make the scene READ as the theme (法官 → gavel / 温泉 → steam / 护士 → stethoscope, etc.).
+3. OUTFIT LOCK — HIGHEST PRIORITY: Use ONLY the outfits in the 【OUTFIT CONTRACT — HARD LOCK】 section (the storyboard outline wardrobe manifest) for every character, including male characters. ★ COSTUMES is only a theme menu; any garment, hat, footwear or accessory not in the outline manifest is FORBIDDEN. Do NOT add nurse caps, stethoscopes, gavels or other items to "make the scene read as the theme". Anchor color must match the outline manifest.
+4. PROPS/LOCATION: use only props and locations already present in ★ SCENARIOS or the outline manifest; never invent extra thematic props or accessories.
 5. Adult characters only (18+). No minors. No schoolgirl/schoolboy imagery.
 6. scene_description MUST be the FULL 2-4 sentences written out in Chinese — no truncation, no trailing '...', no '等', no 'etc.'. End every description with '。'.
 7. {r18_extra}
@@ -5501,6 +5776,7 @@ async def _generate_outline_parallel(
     task_id: str,
     store,
     panel_pose_plan: Optional[list] = None,
+    theme_costumes: Optional[list] = None,
 ) -> tuple[dict, list]:
     """
     Run the two-phase parallel outline generation.
@@ -5518,10 +5794,12 @@ async def _generate_outline_parallel(
         arc_label=arc_label,
         pose_list="",  # pose randomization isn't relevant for arc-level output
     )
+    phase1_system = phase1_system + "\n" + _OUTFIT_DECL_INSTRUCTION
     phase1_user = (
         f"Theme: {theme_name}\n"
         f"Panel count: {panel_count}\n"
         f"{base_user_prompt_user_part}\n"
+        f"{_OUTFIT_DECL_INSTRUCTION}\n"
         f"Output ONLY a JSON object with these top-level keys (raw JSON, no markdown):\n"
         f"  - \"outline\": {{\"arc\": \"<1-2 sentence Chinese narrative arc>\", \"scenes\": [<one short Chinese sentence per panel, in order, {panel_count} total>]}}\n"
         f"  - \"panels_count_hint\": {panel_count}\n"
@@ -5550,6 +5828,8 @@ async def _generate_outline_parallel(
     }
     if panel_pose_plan and arc_panels:
         outline["scenes"] = [str(p) for p in arc_panels[:panel_count]]
+    outline, _manifest = _ensure_outline_wardrobe_contract(outline, theme_name, theme_costumes or [])
+    phase2_coherence = coherence_context + _outfit_contract_for_phase2(_manifest)
     # ── Phase 2: N parallel panel calls (per-panel prompt is tiny) ───────────
     tasks = [
         _generate_single_panel(
@@ -5558,7 +5838,7 @@ async def _generate_outline_parallel(
             panel_count,
             outline,
             theme_name,
-            coherence_context,
+            phase2_coherence,
             theme_keywords_line,
             theme_keywords_en_line,
             r18,
@@ -5857,20 +6137,21 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
             arc_label=arc_label,
             pose_list=pose_list_str,
             theme_coherence=coherence_context,
-        )
+        ) + "\n" + _OUTFIT_DECL_INSTRUCTION
         # Build a short keyword list that the LLM MUST echo back. We pass this in
         # the user_prompt (not the system_prompt) so it's reinforced right at the
         # end of the prompt where models tend to follow instructions most strictly.
         theme_keywords_required: list = []
         if selected_theme:
             theme_keywords_required.extend(selected_theme.get("scenarios", []) or [])
-            theme_keywords_required.extend(selected_theme.get("costumes", []) or [])
+            # Outfits are controlled by the outline wardrobe manifest; do not
+            # force every theme costume (e.g. nurse cap) into every panel.
         # NEW (q2c step 3): include English aliases so the LLM has a glossary
         # for the image_prompt. Auto-derived from existing ZH→EN tables.
         theme_keywords_en_line = ""
         try:
             from app.services.theme_database import theme_keywords_en
-            en_aliases = theme_keywords_en(selected_theme) if selected_theme else []
+            en_aliases = theme_keywords_en({"scenarios": selected_theme.get("scenarios", []) or [], "costumes": []}) if selected_theme else []
             if en_aliases:
                 # Trim to max 30 aliases to avoid bloat
                 en_aliases = en_aliases[:30]
@@ -5964,6 +6245,7 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                 task_id=task_id,
                 store=store,
                 panel_pose_plan=twelve_grid_plan,
+                theme_costumes=list(selected_theme.get("costumes", []) or []) if isinstance(selected_theme, dict) else [],
             )
             # ── Post-process identical to legacy path (anchor lock,
             # theme coherence enforcement, panel rules, sanity).
@@ -6042,11 +6324,13 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                     _costs = []
                     if isinstance(canon_theme_pp, dict):
                         _costs = list(canon_theme_pp.get("costumes", []) or [])
+                    _manifest_pp = parallel_outline.get("_allowed_garments") if isinstance(parallel_outline, dict) else None
+                    _allowed_pp = list(_manifest_pp or _costs)
                     _outfit_panels, _outfit_conflicts = enforce_outfit_consistency(
                         panels,
                         fields=("scene_description", "image_prompt"),
-                        allowed_garments=_costs or None,
-                        canonical_anchors=theme_outfit_anchors(_costs) if _costs else None,
+                        allowed_garments=_allowed_pp or None,
+                        canonical_anchors=_manifest_outfit_anchors(_allowed_pp) if _allowed_pp else None,
                     )
                     for _c in _outfit_conflicts:
                         logging.warning("[outline:parallel] %s", _c)
@@ -6059,6 +6343,10 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                         "[outline:parallel] outfit color drift detected (%d issues): %s",
                         len(drifts_pp), "; ".join(drifts_pp[:3]),
                     )
+            # Clean grammar/self-reference and negative clauses in every prompt.
+            for p in panels:
+                if p.get("image_prompt"):
+                    p["image_prompt"] = _sanitize_image_prompt_en(str(p.get("image_prompt", "")))
             # Force the returned panel list to exactly panel_count before
             # building the response (LLMs occasionally return 12 for a 9-grid).
             panels = _normalize_storyboard_panel_count(panels, panel_count)
@@ -6144,6 +6432,16 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                     }
                 else:
                     outline = {"arc": arc_label, "scenes": list(arc_panels)}
+                _legacy_theme_ctx = " ".join([
+                    str((selected_theme or {}).get("description", "")) if isinstance(selected_theme, dict) else "",
+                    " ".join((selected_theme or {}).get("tags", []) or []) if isinstance(selected_theme, dict) else "",
+                ])
+                outline, _legacy_manifest = _ensure_outline_wardrobe_contract(
+                    outline,
+                    theme_name,
+                    list((selected_theme or {}).get("costumes", []) or []) if isinstance(selected_theme, dict) else [],
+                    theme_context=_legacy_theme_ctx,
+                )
 
                 panels_raw = data.get("storyboard", [])
                 panels = []
@@ -6313,11 +6611,12 @@ async def _run_outline_task(task_id: str, req: StoryboardOutlineRequest, api_key
                         _costs = []
                         if isinstance(selected_theme, dict):
                             _costs = list(selected_theme.get("costumes", []) or [])
+                        _allowed_legacy = list(outline.get("_allowed_garments", []) or _costs)
                         _outfit_panels, _outfit_conflicts = enforce_outfit_consistency(
                             panels,
                             fields=("scene_description", "image_prompt"),
-                            allowed_garments=_costs or None,
-                            canonical_anchors=theme_outfit_anchors(_costs) if _costs else None,
+                            allowed_garments=_allowed_legacy or None,
+                            canonical_anchors=_manifest_outfit_anchors(_allowed_legacy) if _allowed_legacy else None,
                         )
                         for _c in _outfit_conflicts:
                             logging.warning("[outline] %s", _c)
@@ -11307,10 +11606,11 @@ GRID_STORYBOARD_SYSTEM_PROMPT_NORMAL = """You are an expert visual narrative dir
 - 中文 scene_description 与英文 image_prompt 必须描述同一批人、同一属性。中文出现"黑人/白人/亚洲人/日本人/韩国人/金发/红发"等，英文必须出现对应 Black/white/East Asian/Japanese/Korean/blonde/redhead；禁止中文有、英文无。
 - 男性种族/肤色一旦在任一分镜出现，后面所有出现男性的分镜必须沿用同一人种，禁止中途换人。
 - 场景固定在同一地点；不要把"并非…也非…/只发生在…/而不是…"这类解释写进画面描述。
-- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。全裸后禁止再出现衣物。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
+- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。已全裸的分镜禁止再出现任何衣物、内裤、袜子、鞋、帽子、披肩的残留描写，也不要同时写 fully nude 与 still on/bunched 的服装；半褪分镜不要写 fully nude。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
 - 每个 scene_description 只写画面里看得见的内容，不写说明、否定、补充注释。
 - Panel 1 必须有内搭（白色吊带/文胸/蕾丝内衣），禁止露点、裸胸、全裸；有男性时 image_prompt 开头写 `a <race> man and a <race> woman`。
 - 每格只写一个主动作：口交与插入不能同格；禁止 macro/腰到裆特写这类容易误读的机位。
+- 分镜 image_prompt 控长：常规格 60-100 词；最后一格/收尾格最多 60 词，只写人物+主动作+场景+可见收尾结果，不堆叠多套服装/多动作/机位/风格长句；禁止自指句（如 the woman lies on the East Asian woman's back）和否定式场景声明（never a lounge room / not a bedroom 等）。
 - 全片禁止分屏：不要输出【分屏画面】/Split-screen/LEFT half/RIGHT half，一律单画面单机位。
 
 
@@ -11364,10 +11664,11 @@ GRID_STORYBOARD_SYSTEM_PROMPT_R18 = """You are an EXPERT uncensored adult visual
 - 中文 scene_description 与英文 image_prompt 必须描述同一批人、同一属性。中文出现"黑人/白人/亚洲人/日本人/韩国人/金发/红发"等，英文必须出现对应 Black/white/East Asian/Japanese/Korean/blonde/redhead；禁止中文有、英文无。
 - 男性种族/肤色一旦在任一分镜出现，后面所有出现男性的分镜必须沿用同一人种，禁止中途换人。
 - 场景固定在同一地点；不要把"并非…也非…/只发生在…/而不是…"这类解释写进画面描述。
-- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。全裸后禁止再出现衣物。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
+- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。已全裸的分镜禁止再出现任何衣物、内裤、袜子、鞋、帽子、披肩的残留描写，也不要同时写 fully nude 与 still on/bunched 的服装；半褪分镜不要写 fully nude。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
 - 每个 scene_description 只写画面里看得见的内容，不写说明、否定、补充注释。
 - Panel 1 必须有内搭（白色吊带/文胸/蕾丝内衣），禁止露点、裸胸、全裸；有男性时 image_prompt 开头写 `a <race> man and a <race> woman`。
 - 每格只写一个主动作：口交与插入不能同格；禁止 macro/腰到裆特写这类容易误读的机位。
+- 分镜 image_prompt 控长：常规格 60-100 词；最后一格/收尾格最多 60 词，只写人物+主动作+场景+可见收尾结果，不堆叠多套服装/多动作/机位/风格长句；禁止自指句（如 the woman lies on the East Asian woman's back）和否定式场景声明（never a lounge room / not a bedroom 等）。
 - 全片禁止分屏：不要输出【分屏画面】/Split-screen/LEFT half/RIGHT half，一律单画面单机位。
 
 
@@ -12494,10 +12795,11 @@ Generate a COMPLETELY UNIQUE and CREATIVE narrative outline and {panel_count} st
 - 中文 scene_description 与英文 image_prompt 必须描述同一批人、同一属性。中文出现"黑人/白人/亚洲人/日本人/韩国人/金发/红发"等，英文必须出现对应 Black/white/East Asian/Japanese/Korean/blonde/redhead；禁止中文有、英文无。
 - 男性种族/肤色一旦在任一分镜出现，后面所有出现男性的分镜必须沿用同一人种，禁止中途换人。
 - 场景固定在同一地点；不要把"并非…也非…/只发生在…/而不是…"这类解释写进画面描述。
-- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。全裸后禁止再出现衣物。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
+- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。已全裸的分镜禁止再出现任何衣物、内裤、袜子、鞋、帽子、披肩的残留描写，也不要同时写 fully nude 与 still on/bunched 的服装；半褪分镜不要写 fully nude。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
 - 每个 scene_description 只写画面里看得见的内容，不写说明、否定、补充注释。
 - Panel 1 必须有内搭（白色吊带/文胸/蕾丝内衣），禁止露点、裸胸、全裸；有男性时 image_prompt 开头写 `a <race> man and a <race> woman`。
 - 每格只写一个主动作：口交与插入不能同格；禁止 macro/腰到裆特写这类容易误读的机位。
+- 分镜 image_prompt 控长：常规格 60-100 词；最后一格/收尾格最多 60 词，只写人物+主动作+场景+可见收尾结果，不堆叠多套服装/多动作/机位/风格长句；禁止自指句（如 the woman lies on the East Asian woman's back）和否定式场景声明（never a lounge room / not a bedroom 等）。
 - 全片禁止分屏：不要输出【分屏画面】/Split-screen/LEFT half/RIGHT half，一律单画面单机位。
 """ + ETHNICITY_BLOCK + CHARACTER_BIBLE_BLOCK + THEME_COHERENCE_BOOST_BLOCK + """
 
@@ -12552,10 +12854,11 @@ _R18_OUTLINE_SYSTEM = """You are an EXPERT adult comic director specializing in 
 - 中文 scene_description 与英文 image_prompt 必须描述同一批人、同一属性。中文出现"黑人/白人/亚洲人/日本人/韩国人/金发/红发"等，英文必须出现对应 Black/white/East Asian/Japanese/Korean/blonde/redhead；禁止中文有、英文无。
 - 男性种族/肤色一旦在任一分镜出现，后面所有出现男性的分镜必须沿用同一人种，禁止中途换人。
 - 场景固定在同一地点；不要把"并非…也非…/只发生在…/而不是…"这类解释写进画面描述。
-- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。全裸后禁止再出现衣物。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
+- 服装弧线：Panel 1-2 穿主题服装；Panel 3 半褪/解开；Panel 4 起全裸。已全裸的分镜禁止再出现任何衣物、内裤、袜子、鞋、帽子、披肩的残留描写，也不要同时写 fully nude 与 still on/bunched 的服装；半褪分镜不要写 fully nude。服装每格最多一个"颜色+品类"短标签，不要复读材质/剪裁长句。
 - 每个 scene_description 只写画面里看得见的内容，不写说明、否定、补充注释。
 - Panel 1 必须有内搭（白色吊带/文胸/蕾丝内衣），禁止露点、裸胸、全裸；有男性时 image_prompt 开头写 `a <race> man and a <race> woman`。
 - 每格只写一个主动作：口交与插入不能同格；禁止 macro/腰到裆特写这类容易误读的机位。
+- 分镜 image_prompt 控长：常规格 60-100 词；最后一格/收尾格最多 60 词，只写人物+主动作+场景+可见收尾结果，不堆叠多套服装/多动作/机位/风格长句；禁止自指句（如 the woman lies on the East Asian woman's back）和否定式场景声明（never a lounge room / not a bedroom 等）。
 - 全片禁止分屏：不要输出【分屏画面】/Split-screen/LEFT half/RIGHT half，一律单画面单机位。
 
 
@@ -12568,14 +12871,14 @@ The character's outfit MUST stay identical across ALL panels — BOTH its color 
 (garment type + material). If Panel 1 shows a "black dress", every later panel must show the
 SAME "black dress" (not red, not white, not a slip instead of a dress).
 
-- EVERY panel must spell the outfit out IN FULL: color + style/material + garment name.
+- EVERY clothed / partially clothed panel must spell the outfit out IN FULL: color + style/material + garment name.
   Write "black silk slip dress" — NEVER a bare noun like "dress" / "robe" / "shirt" / "outfit".
   A bare noun drops the color, and the image model then re-invents a different garment
   in that panel — that is exactly the "前后款式/颜色不一致" bug.
-- The wording must be CHARACTER-FOR-CHARACTER the same in every panel:
-  Panel 1 "black silk slip dress" → Panel 2 "removing her black silk slip dress"
-  → Panel 3 "the black silk slip dress slides to the floor".
-- When clothing is removed, describe the SAME pieces (same color, same style) being discarded.
+- Keep that exact clothing wording while the garment remains worn. In the single panel where it is removed,
+  describe the SAME piece (same color, same style) falling away. Once a panel is fully nude, omit clothing,
+  shoes, socks, hats and accessories completely; never write "fully nude" together with residual garments.
+  Final/ending panel: keep the image_prompt short and focused on the people, one action, setting and visible result.
 - If the theme costume list names a garment without a color, you MUST pick ONE concrete
   color + style and reuse that EXACT description in every panel.
 - NO color or style changes between panels unless explicitly part of the theme costume list.
@@ -12932,7 +13235,7 @@ async def generate_storyboard_outline(
         arc_label=arc_label,
         pose_list=pose_list_str,
         theme_coherence=coherence_context,
-    )
+    ) + "\n" + _OUTFIT_DECL_INSTRUCTION
 
     # Build a short keyword list that the LLM MUST echo back. We pass this in
     # the user_prompt (not the system_prompt) so it's reinforced right at the
@@ -13027,6 +13330,17 @@ async def generate_storyboard_outline(
                 )
             else:
                 outline = StoryboardOutline(arc=arc_label, scenes=list(arc_panels))
+            _sync_theme_ctx = " ".join([
+                str((selected_theme or {}).get("description", "")) if isinstance(selected_theme, dict) else "",
+                " ".join((selected_theme or {}).get("tags", []) or []) if isinstance(selected_theme, dict) else "",
+            ])
+            _sync_outline_dict, _sync_manifest = _ensure_outline_wardrobe_contract(
+                {"arc": outline.arc, "scenes": list(outline.scenes)},
+                theme_name,
+                list((selected_theme or {}).get("costumes", []) or []) if isinstance(selected_theme, dict) else [],
+                theme_context=_sync_theme_ctx,
+            )
+            outline = StoryboardOutline(arc=_sync_outline_dict["arc"], scenes=_sync_outline_dict["scenes"])
 
             panels_raw = data.get("storyboard", [])
             if not isinstance(panels_raw, list):
@@ -13233,6 +13547,7 @@ async def generate_storyboard_outline(
                     _theme_costumes = []
                     if _theme_dict:
                         _theme_costumes = list(_theme_dict.get("costumes", []) or [])
+                    _sync_allowed = list(locals().get("_sync_manifest", []) or _theme_costumes)
                     _outfit_panels = [
                         {
                             "panel_number": p.panel_number,
@@ -13241,10 +13556,12 @@ async def generate_storyboard_outline(
                         }
                         for p in panels
                     ]
+                    from app.services.theme_costume_canon import theme_outfit_anchors as _sync_outfit_anchors
                     _outfit_panels, _outfit_conflicts = enforce_outfit_consistency(
                         _outfit_panels,
                         fields=("scene_description", "image_prompt"),
-                        allowed_garments=_theme_costumes or None,
+                        allowed_garments=_sync_allowed or None,
+                        canonical_anchors=_manifest_outfit_anchors(_sync_allowed) if _sync_allowed else None,
                     )
                     for _c in _outfit_conflicts:
                         logging.warning("[storyboard/outline] %s", _c)
@@ -13271,6 +13588,9 @@ async def generate_storyboard_outline(
 
             if panels:
                 panels = _normalize_storyboard_panel_count(panels, panel_count)
+                for _sp in panels:
+                    if getattr(_sp, "image_prompt", ""):
+                        _sp.image_prompt = _sanitize_image_prompt_en(_sp.image_prompt)
             if not panels:
                 # q3+ bugfix: empty panels — retry instead of immediate 500.
                 # Strengthen the prompt with a "no drift, output valid JSON" note.
