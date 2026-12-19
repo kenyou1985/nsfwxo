@@ -254,7 +254,7 @@ export function normalizeH3Script(raw: string, opts: NormalizeOptions): string[]
     return hasVisual && visualText.length >= 70 ? beat : `${visualFallback[Math.min(i, visualFallback.length - 1)]} ${beat}`.trim();
   });
   beats = normalizeClothing(beats);
-  return beats.slice(0, opts.shotCount || 12);
+  return beats.slice(0, opts.shotCount || 20);
 }
 
 /**
@@ -362,7 +362,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
   if (!byNum.has(1) && byNum.has(2)) {
     byNum.set(1, 'The opening frame establishes the same location, the same two people, and the first visible action of the theme.');
   }
-  let shots = [...byNum.entries()].sort((a, b) => a[0] - b[0]).slice(0, opts.shotCount || 12).map(([, v]) => v);
+  let shots = [...byNum.entries()].sort((a, b) => a[0] - b[0]).slice(0, opts.shotCount || 20).map(([, v]) => v);
 
   const anchor = 'Fully clothed.';
   const maleNudePattern = /(?:\b(?:man|he)\b[^.\n]{0,100}\b(?:fully\s+|still\s+)?nude\b|\bboth\s+(?:are\s+|now\s+|still\s+)?(?:fully\s+)?nude\b|\bhe\s+(?:is\s+|now\s+)?shirtless\b|\b(?:his\s+)?(?:torso|chest)\s+(?:is\s+)?bare\b|\brevealing\s+(?:a\s+)?(?:massive\s+)?(?:tattooed\s+)?chest\b|\bhis\s+(?:\w+\s+){0,4}(?:cock|penis)\s+(?:springs|is|comes)\s+free\b|\bhis\s+\w+\s+(?:cock|penis)\s+(?:out|free)\b|(?:\bhe\s+)?(?:then\s+)?(?:yanks?|pulls?|rips?|strips?|shoves?)\s+(?:his|the)\s+(?:own\s+)?(?:hoodie|t-shirt|shirt|tee|top|clothes)[^.;]*|\bhe\s+(?:remains?|stays?)\s+in\s+(?:jeans|pants|trousers)\s+only\b|\bhe\s+(?:shoves|kicks|pushes|strips)\s+(?:his|the)\s+(?:jeans|pants|trousers|boxers|clothes)[^.;]*|\bclothing stays off forever\b)/i;
@@ -421,7 +421,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
 
   shots = shots.filter(Boolean);
   while (shots.length < 12) shots.push('Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.');
-  shots = shots.slice(0, opts.shotCount || 12);
+  shots = shots.slice(0, opts.shotCount || 20);
 
   const overallMatch = raw.match(/overall_soundscape\s*:\s*([\s\S]*?)(?=\n\s*non_diegetic_music\s*:|\n\s*speaker_mapping\s*:|$)/i);
   const overall = (overallMatch ? overallMatch[1] : 'Location ambience, wet skin contact, breathing, one climax cry, then after-breaths.').trim();
