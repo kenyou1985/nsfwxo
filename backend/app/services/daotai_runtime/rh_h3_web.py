@@ -44,6 +44,32 @@ os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(IMAGES_DIR, exist_ok=True)
 os.makedirs(REFS_DIR, exist_ok=True)
 
+def _ensure_blank_png():
+    """生成 Chain 空参考槽使用的 1x1 透明 PNG，容器/本地首次启动时自动创建。"""
+    import struct as _struct, zlib as _zlib
+    path = os.path.join(REFS_DIR, 'blank_1x1.png')
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+        w = h = 1
+        raw = b'\x00' + b'\x00\x00\x00\xff' * (w * h)
+        def _chunk(tag, data):
+            c = _zlib.crc32(tag + data) & 0xffffffff
+            return _struct.pack('>I', len(data)) + tag + data + _struct.pack('>I', c)
+        png = b'\x89PNG\r\n\x1a\n'
+        png += _chunk(b'IHDR', _struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+        png += _chunk(b'IDAT', _zlib.compress(raw, 9))
+        png += _chunk(b'IEND', b'')
+        tmp = path + '.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(png)
+        os.replace(tmp, path)
+    except Exception as e:
+        print('[blank] 创建 blank_1x1.png 失败: %s' % e, flush=True)
+    return path
+
+_BLANK_1X1 = _ensure_blank_png()
+
 # ================= 日志归属（线程局部） =================
 _tls = threading.local()
 
@@ -1076,8 +1102,8 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
         #   ④workflow JSON 提交（/task/openapi/create 的 workflow 参数覆盖 workflowId）+ 新增 9999 LoadImage(blank_1x1)
         #     → 276/282 全部图像槽 = [9999,0] → 组合图输出 1×1 透明 → LLM 15/228 视觉 tokens≈1 永不爆；
         #     28/273/285/406/420 不动 → H3 参考图（127/199.ref_image）与尺寸链（24/26）不受影响。
-        _blank = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'refs', 'blank_1x1.png')
-        if os.path.exists(_blank):
+        _blank = _BLANK_1X1
+        if os.path.exists(_blank) and os.path.getsize(_blank) > 0:
             with UPLOAD_LOCK:
                 if _blank not in job.uploaded:
                     _emit('  [路%d] 上传 1×1 透明占位图 -> %s' % (rng[0], os.path.basename(_blank)))
@@ -3519,7 +3545,7 @@ def _run_chain(job):
         _emit('  参考图去重：%d -> %d（重复图不再塞进多个参考槽）' % (len(_refs_raw), len(refs)))
     ref_nodes = wfc.get('ref_nodes') or []
     _emit('  参考槽: %d 个；有图槽=%d，空槽将用空白占位图' % (len(ref_nodes), min(len(refs), len(ref_nodes))))
-    blank = os.path.join(REFS_DIR, 'blank_1x1.png')
+    blank = _ensure_blank_png()
     fn_cache = {}
 
     def _slot_file(i):
