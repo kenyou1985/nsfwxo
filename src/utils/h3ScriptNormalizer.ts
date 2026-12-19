@@ -93,11 +93,7 @@ function cleanBeat(raw: string): string {
     .replace(/(?:[,;.]\s*)?then\s+(?:a\s+)?(?:rack(?:[- ]?focus)?\s*to|pull\s*to|push\s*(?:onto|through)|low tracking|low angle|macro|close on|medium on|wide on|tight on)\b[^.;\n]*/gi, '')
     .replace(/(?:[,;]\s*)?(?:hard\s+)?cut\s+(?:back\s+)?to\b[^.;\n]*/gi, '')
     .replace(/\bSplit\s*:\s*/gi, '')
-    // 克隆人/多男性词：silhouette / dark figure / second figure → him
-    .replace(/\b(?:his|the)\s+silhouette\b/gi, 'him')
     .replace(/\*{2,}/g, '')
-    .replace(/\b(?:is|as|like)?\s*a\s+silhouette\b/gi, 'him')
-    .replace(/\bsilhouette\b/gi, 'him')
     // 单镜头内禁止身体旋转（H3 解剖协议）：spinning/turns her → walking/takes her
     .replace(/\bspinning\s+(her|him)\b/gi, 'walking $1')
     .replace(/\bspins?\s+(her|him)\s+around\b/gi, 'moves $1')
@@ -369,7 +365,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
   let shots = [...byNum.entries()].sort((a, b) => a[0] - b[0]).slice(0, opts.shotCount || 12).map(([, v]) => v);
 
   const anchor = 'Fully clothed.';
-  const maleNude = /(?:\b(?:man|he)\b[^.\n]{0,100}\b(?:fully\s+|still\s+)?nude\b|\bboth\s+(?:now\s+|still\s+)?(?:fully\s+)?nude\b|\bhe\s+(?:is\s+|now\s+)?shirtless\b|\b(?:his\s+)?(?:torso|chest)\s+(?:is\s+)?bare\b|\brevealing\s+(?:a\s+)?(?:massive\s+)?(?:tattooed\s+)?chest\b|\bhis\s+(?:\w+\s+){0,4}(?:cock|penis)\s+(?:springs|is|comes)\s+free\b|\bhis\s+\w+\s+(?:cock|penis)\s+(?:out|free)\b|(?:\bhe\s+)?(?:then\s+)?(?:yanks?|pulls?|rips?|strips?|shoves?)\s+(?:his|the)\s+(?:own\s+)?(?:hoodie|t-shirt|shirt|tee|top|clothes)[^.;]*|\bhe\s+(?:remains?|stays?)\s+in\s+(?:jeans|pants|trousers)\s+only\b|\bhe\s+(?:shoves|kicks|pushes|strips)\s+(?:his|the)\s+(?:jeans|pants|trousers|boxers|clothes)[^.;]*|\bclothing stays off forever\b)/gi;
+  const maleNude = /(?:\b(?:man|he)\b[^.\n]{0,100}\b(?:fully\s+|still\s+)?nude\b|\bboth\s+(?:are\s+|now\s+|still\s+)?(?:fully\s+)?nude\b|\bhe\s+(?:is\s+|now\s+)?shirtless\b|\b(?:his\s+)?(?:torso|chest)\s+(?:is\s+)?bare\b|\brevealing\s+(?:a\s+)?(?:massive\s+)?(?:tattooed\s+)?chest\b|\bhis\s+(?:\w+\s+){0,4}(?:cock|penis)\s+(?:springs|is|comes)\s+free\b|\bhis\s+\w+\s+(?:cock|penis)\s+(?:out|free)\b|(?:\bhe\s+)?(?:then\s+)?(?:yanks?|pulls?|rips?|strips?|shoves?)\s+(?:his|the)\s+(?:own\s+)?(?:hoodie|t-shirt|shirt|tee|top|clothes)[^.;]*|\bhe\s+(?:remains?|stays?)\s+in\s+(?:jeans|pants|trousers)\s+only\b|\bhe\s+(?:shoves|kicks|pushes|strips)\s+(?:his|the)\s+(?:jeans|pants|trousers|boxers|clothes)[^.;]*|\bclothing stays off forever\b)/gi;
   // coercive 框架前 4 镜男性穿衣；Shot 5 是男性脱裤/全裸的动作点，不能清洗掉。
   const maleCleanUntil = coercive ? 4 : shots.findIndex((s0) => maleNude.test(s0));
   const maleLimit = maleCleanUntil > 0 ? maleCleanUntil : (coercive ? 4 : 0);

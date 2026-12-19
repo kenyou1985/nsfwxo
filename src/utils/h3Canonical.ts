@@ -69,7 +69,6 @@ function cosmetic(line: string): string {
     .replace(/\bturns?\s+(her|him)\s+to\s+face\b/gi, 'repositions $1 to face')
     .replace(/\bturns?\s+around\b/gi, 'repositions')
     .replace(/\bturns?\s+to\b/gi, 'repositions toward')
-    .replace(/\bsilhouette\b/gi, 'him')
     .replace(/[\u201c\u201d]/g, '')
     .replace(/\bno restoration\b/gi, 'never reset')
     .replace(/\bskirt-skirted\b/gi, 'skirted')
@@ -251,7 +250,7 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
         .replace(/\.,/g, '.');
       const sec = i * 6;
       const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}.000`;
-      return `[Shot ${i + 1}] ${stamp} ${rest}`;
+      return `[Shot ${i + 1}] ${stamp} ${rest.replace(/^[a-z]/, (c) => c.toUpperCase())}`;
     }).join('\n');
     t = t.slice(0, ddStart) + `detailed_description:\n${body}\n\n` + t.slice(ddEnd);
   }

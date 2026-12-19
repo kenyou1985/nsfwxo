@@ -9676,9 +9676,10 @@ async def _generate_single_prompt(
 
     # Select theme preset - if theme is empty or unknown, use "完全随机"
     _theme_locked = bool(req.theme and str(req.theme).strip() and req.theme != "完全随机")
-    theme_key = req.theme if req.theme in _RANDOM_THEME_PRESETS else "完全随机"
+    _req_theme = _RANDOM_THEME_ALIASES.get(req.theme, req.theme)
+    theme_key = _req_theme if _req_theme in _RANDOM_THEME_PRESETS else "完全随机"
     if theme_key == "完全随机" and not _theme_locked:
-        _random_keys = [k for k, v in _RANDOM_THEME_PRESETS.items() if k != "完全随机" and v.get("system_prompt")]
+        _random_keys = [k for k, v in _RANDOM_THEME_PRESETS.items() if k != "完全随机" and k not in _RANDOM_THEME_RETIRED and v.get("system_prompt")]
         if _random_keys:
             theme_key = random.choice(_random_keys)
     preset = _RANDOM_THEME_PRESETS[theme_key]
@@ -10335,7 +10336,7 @@ STRICT RULE: All characters ADULTS 18+. Output ONLY a raw coherent paragraph."""
             "Fast and rough: urgent, brutal, skin slapping loudly.",
         ],
     },
-    "羞耻 play": {
+    "羞耻play": {
         "label": "羞耻play",
         "description": "羞耻/羞辱主题的性爱场景",
         "system_prompt": """You are an EXPERT uncensored adult NSFW image prompt engineer specializing in humiliation/shame play themes. Generate ONE maximally explicit humiliation play scene featuring CONSENTING ADULTS ONLY.
@@ -10655,6 +10656,56 @@ ABSOLUTE REQUIREMENTS:
         ],
     }
 
+# ── Coercion / humiliation themes (adult women 18+) ──────────────────────────
+_EXTRA_AV_THEMES_3 = {
+    "把柄要挟": "成年女性被掌握私密把柄后遭要挟，被迫服从对方提出的性要求，紧张、羞愤与屈服交织",
+    "债主逼债": "债务压力下，成年女性被债主堵在住处逼债，以身体偿还为条件遭到凌辱",
+    "上司施压": "办公室内，成年女性被上司以辞退、考核和前途威胁，被迫接受带屈辱性的性安排",
+    "权色交易": "成年女性为保住职位或资源，被权势人物要求在私密场合进行权色交易",
+    "酒局胁迫": "酒局散场后的私密包间，成年女性被灌酒并被合伙施压，陷入难以脱身的胁迫场面",
+    "电梯围困": "夜间电梯故障停运，成年女性与施压者独处被困，狭小空间里被逼近、胁迫和凌辱",
+    "酒店禁锢": "成年女性被带进酒店房间并限制离开，在威逼与羞辱中被迫服从",
+    "暗巷逼辱": "雨夜暗巷中，成年女性被堵住去路，在威胁与压制下遭到羞辱与性胁迫",
+    "审讯凌辱": "私设审讯室内，成年女性被以审问和交代为由控制，遭受言语羞辱与性胁迫",
+    "蒙眼屈服": "成年女性被蒙眼并限制行动，在无法反抗的处境中被一步步施压、羞辱和支配",
+}
+for _k, _desc in _EXTRA_AV_THEMES_3.items():
+    _RANDOM_THEME_PRESETS[_k] = {
+        "label": _k,
+        "description": _desc,
+        "system_prompt": f"""You are an EXPERT uncensored adult NSFW image prompt engineer. Generate ONE cinematic scene for the theme "{_k}" featuring an adult woman (18+) in a coercive, humiliating situation. All characters are adults; no minors.
+
+THEME: {_desc}
+
+GUIDE: Build one cohesive scene around the exact coercive scenario. Show the adult woman's composed-but-strained expression, body posture, clothing state, power imbalance, and the coercive context (leverage, threat, confinement, restraint, or intimidating environment). Describe the explicit sexual coercion and humiliation with anatomical detail, visible tension and emotional conflict. Keep the scene readable in a single frame without adding extra people beyond the scenario.
+
+ABSOLUTE REQUIREMENTS:
+- Adults 18+ only; no minors, schoolgirls, or children.
+- Coercion, pressure, humiliation, or restraint must be visible in the staging.
+- Explicit act with clothing state, body reactions and fluids.
+- Theme-specific location and props clearly visible.
+- Photorealistic cinematic lighting, 50mm lens, shallow depth of field.
+- Output ONLY one raw paragraph, no tag list.""",
+        "diversity_variants": [
+            f"{_k}: close-up on the power imbalance and the woman's strained expression.",
+            f"{_k}: wide shot showing the confined location, clothing state and both adults.",
+            f"{_k}: low-angle view emphasizing vulnerability and the coercive setup.",
+            f"{_k}: over-the-shoulder view of the humiliation and explicit contact.",
+        ],
+    }
+
+# Keys kept out of the visible dropdown and the completely-random pool; kept for
+# old histories / API callers that still send the legacy keys.
+_RANDOM_THEME_RETIRED = {"浴室氛围", "中出", "打桩机", "人妻", "出轨"}
+_RANDOM_THEME_ALIASES = {
+    "浴室氛围": "浴室缠绵",
+    "中出": "内射",
+    "打桩机": "后入猛烈",
+    "人妻": "人妻出轨",
+    "出轨": "人妻出轨",
+    "羞耻 play": "羞耻play",
+}
+
 
 # ─── Route: Random ───────────────────────────────────────────────────────────
 
@@ -10689,9 +10740,10 @@ def _build_random_prompt_context(
 
     tags_str = ", ".join([str(t.get("_name", t)) for t in tags_used])
 
-    theme_key = req.theme if req.theme in _RANDOM_THEME_PRESETS else "完全随机"
+    _req_theme = _RANDOM_THEME_ALIASES.get(req.theme, req.theme)
+    theme_key = _req_theme if _req_theme in _RANDOM_THEME_PRESETS else "完全随机"
     if theme_key == "完全随机":
-        _random_keys = [k for k, v in _RANDOM_THEME_PRESETS.items() if k != "完全随机" and v.get("system_prompt")]
+        _random_keys = [k for k, v in _RANDOM_THEME_PRESETS.items() if k != "完全随机" and k not in _RANDOM_THEME_RETIRED and v.get("system_prompt")]
         if _random_keys:
             theme_key = random.choice(_random_keys)
     preset = _RANDOM_THEME_PRESETS[theme_key]
