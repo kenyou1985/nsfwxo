@@ -2,10 +2,11 @@ import { getDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 import { normalizeKrea2Prompt } from '../utils/krea2Prompt';
-import { applyThemeWardrobeAnchor } from '../utils/imagePromptColor';
+import { applyThemeWardrobeAnchor, deriveWardrobeFromPanels } from '../utils/imagePromptColor';
 import { canonicalizeH3 } from '../utils/h3Canonical';
 import { normalizeH3Script, normalizeDialogueSpeakers, normalizeH3PromptStructure, isModelRefusal, stripModelRefusal, stripOrphanSpeech } from '../utils/h3ScriptNormalizer';
 import { selfCheckH3Prompt } from '../utils/h3SelfCheck';
+import { enforceH3LogicSelfCheck, type H3FixedPositionConstraint, type H3FinishKind } from '../utils/h3LogicSelfCheck';
 
 const H3_SEX_FILLERS = [
   'He keeps their bodies joined and moves with her in the same position.',
@@ -626,7 +627,7 @@ function buildAnchoredH3(imagePrompt: string, variant = 0, malePicture = false, 
   if (!core) core = 'the exact act and pose shown in Picture 1';
   const place = sentences.find((x) => /(room|salon|street|garden|forest|bed|arches|pool|beach|car|office|bathroom|kitchen|alley|studio)/i.test(x)) || '';
   const themeText = `${scene} ${userHint}`;
-  const explicitTwoWomen = /(two women|two girls|lesbian|female partner|another woman|second woman|strap-on|女女|百合|双女|两个女人|两名女性)/i.test(themeText);
+  const explicitTwoWomen = /(two women|two girls|lesbian|female partner|another woman|second woman|女女|百合|双女|两个女人|两名女性)/i.test(themeText);
   const twoWomen = explicitTwoWomen || (/(^|\s)women(\s|$)/i.test(scene) && !/(男子|男人|男性|\bman\b)/i.test(themeText));
   const userHasMan = /(男子|男人|男性|男友|男主|一个强壮|跟踪|尾随|大叔|痴汉|猥琐|色狼|老汉|老头|叔叔|乘客|\bman\b|\bmale\b)/i.test(userHint);
   const hasMan = !twoWomen && (
@@ -1306,6 +1307,10 @@ function computePerSegShots(prompt: string, segments: number, routes: number, fa
 
 function deriveSceneAnchor(text: string): string {
   const t = String(text || '');
+  if (IMAGE_GLORY_WALL_RE.test(t)) {
+    const _gloryWall = /\bindustrial\b|工业/i.test(t) ? 'industrial concrete wall' : 'concrete wall';
+    return `Scene: the ${_gloryWall} and its padded glory-hole opening shown in the opening frame; the woman stays locked at the waist through that same hole and the action stays at the same wall and opening from Shot 1 to the end.`;
+  }
   // 地点来自“Location 字段 + 主题/首句正文”，不维护主题→场景硬编码表。
   const _cleanLocs = (s: string) => collapseLocations(extractScriptLocations(s))
     .map((l) => l.replace(/\s+(?:in|with|on|at|beside|near)\s+[a-z].*$/i, '').trim())
@@ -1412,12 +1417,19 @@ function isSexualImagePrompt(t: string): boolean {
 }
 
 function isExplicitSoloImagePrompt(t: string): boolean {
-  return /(?:only her own|solo female|no man|no male|masturbat|self[- ]touch|two women|lesbian|女同|百合|双女|两个女人)/i.test(String(t || ''));
+  // 只匹配真正的单人语义；“two women/lesbian/strap-on”属于双人场景，不能触发 solo。
+  return /(?:\bonly\s+(?:her\s+own|one\s+woman|the\s+woman)\b|\bsolo\s+(?:female|woman)\b|\bno\s+(?:man|men|male)\b|\bwithout\s+(?:a\s+)?(?:man|male)\b|\bmasturbat\w*|\bself[- ]touch\w*|独自|单人|无男(?:性|人)?|没有男(?:性|人)?)/i.test(String(t || ''));
 }
 
-/** 图片里已经明确在自慰时，才继续单人线；否则默认让男性进入。 */
+/** 图片里已经明确在自慰时，才继续单人线；有男性参与者时，dildo/strap-on 等玩具词不能误判为 solo。 */
 function isMasturbationImagePrompt(t: string): boolean {
-  return /(?:masturbat|self[- ]touch|fingers? (?:herself|between her)|hand (?:slides|between).{0,40}(?:thigh|pussy|clit)|rubs? (?:her )?(?:clit|pussy)|touching herself|vibrator|dildo|wand|rabbit)/i.test(String(t || ''));
+  const text = String(t || '');
+  const cleaned = text.replace(/\b(?:no|without)\s+(?:a\s+)?(?:man|men|male|males)\b|无男(?:性|人)?|没有男(?:性|人)?/gi, ' ');
+  const hasMalePartner = /\b(?:man|men|male|he|his|him|boyfriend|husband|cock|penis|shaft|dick)\b|男人|男性|男子/i.test(cleaned);
+  const explicitSelfTouch = /(?:masturbat\w*|self[- ]touch\w*|touching herself|fingers?\s+herself|fingers?\s+between\s+her\s+(?:own\s+)?(?:thighs|legs|folds|pussy|clit)|(?:^|[^a-z])(?:her\s+)?hand\s+(?:slides?|moves?|moving|between)[^.]{0,60}(?:her\s+(?:own\s+)?(?:thighs|legs|pussy|clit|folds)|between\s+her\s+(?:thighs|legs))|rubs?\s+(?:her\s+)?(?:clit|pussy))/i.test(text);
+  if (explicitSelfTouch) return !hasMalePartner;
+  const toy = /\b(?:vibrator|wand|rabbit|dildo)\b/i.test(text);
+  return toy && !hasMalePartner;
 }
 
 type FirstFrameClothingState = 'nude' | 'partial' | 'clothed' | 'unknown';
@@ -1448,16 +1460,64 @@ function hasImageExplicitSexCue(text: string): boolean {
   return IMAGE_EXPLICIT_SEX_RE.test(text);
 }
 
-type FirstFrameSexAct = 'female_oral' | 'male_oral' | 'fingering' | 'penetration' | 'none';
+type FirstFrameSexAct = 'female_oral' | 'male_oral' | 'fingering' | 'penetration' | 'facial' | 'none';
+
+// 首帧已经是颜射/脸部射精高潮：先单独识别，避免被下面的“精液沾脸”口交正则吞掉。
+const IMAGE_FACIAL_FINISH_RE = /\b(?:semen|cum|ejaculat\w*)\b[^.]{0,120}\b(?:forehead|face|cheeks?|lashes?|eyelashes?|lips?|mouth|chin)\b|\b(?:finishes?|finishing|cums?|cumshot|ejaculates?)\b[^.]{0,100}\b(?:on|across|over)\s+(?:her\s+)?(?:face|cheeks?|mouth|forehead|lips?)\b|\bfacial\s+cumshot\b/i;
+const IMAGE_ORAL_ACTIVE_RE = /\b(?:mouth|lips?|tongue)\b[^.]{0,80}\b(?:around|sealed\s+around|wrapped\s+around|full\s+of|sucking|bobbing\s+on)\b[^.]{0,40}\b(?:his\s+|the\s+)?(?:shaft|cock|penis|dick)\b|\b(?:takes?|taking|took|sucks?|sucking|bobbing|deep[- ]?throat\w*)\b[^.]{0,50}\b(?:shaft|cock|penis|dick)\b[^.]{0,40}\b(?:mouth|throat|lips)\b/i;
 
 // 首帧画面里的具体性行为判断。必须优先贴合 Picture 1，不能把“口交/颜射首帧”套成脱衣前戏或泛化插入。
-const IMAGE_ORAL_FEMALE_TO_MALE_RE = /\b(?:blowjob|fellatio|deep[- ]?throat|deepthroat)\b|\b(?:mouth|lips?|tongue)\b[^.]{0,100}\b(?:parted|open|wrapped|sealed|closed|full|stuffed|around)\b[^.]{0,45}\b(?:around|on|over)\s+(?:him|his\s+(?:shaft|cock|penis|dick|lap|hips))\b|\bmouth\s+(?:parted|open|full|wrapped|sealed)\s+around\s+(?:him|his\s+(?:shaft|cock|penis|dick))\b|\b(?:semen|cum|ejaculate)\b[^.]{0,100}\b(?:coats?|covers?|streaks?|on|across|drip\w*|spilling|seeping)\b[^.]{0,80}\b(?:collarbone|breasts?|belly|thighs?|chest|abdomen)\b|\b(?:cock|penis|shaft|dick)\b[^.]{0,90}\b(?:against|at|near|to|on|between|inside|in|touching|pressed)\b[^.]{0,45}\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b|\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b[^.]{0,70}\b(?:around|full\s+of|stuffed\s+with|against|on|touching|wrapped\s+around)\b[^.]{0,35}\b(?:cock|penis|shaft|dick)\b|\b(?:semen|cum|ejaculate)\b[^.]{0,90}\b(?:streak\w*|on|across|drip\w*|covering|spilling|seeping)\b[^.]{0,60}\b(?:lips?|face|cheek|mouth|tongue|chin|hair)\b|\b(?:takes?|taking|took|has|had)\b[^.]{0,45}\b(?:cock|penis|shaft|dick)\b[^.]{0,35}\b(?:mouth|throat|lips)\b/i;
-const IMAGE_ORAL_MALE_TO_FEMALE_RE = /\b(?:cunnilingus|eating\s+her\s+out|goes\s+down\s+on\s+her|licks?\s+her\s+(?:pussy|clit|vulva|cunt))\b|\b(?:mouth|tongue|lips)\b[^.]{0,80}\b(?:her\s+)?(?:pussy|clit|vulva|cunt|vagina)\b|\b(?:head|face|mouth)\b[^.]{0,70}\b(?:between|at|on)\b[^.]{0,45}\b(?:her\s+)?(?:thighs|legs|pussy|clit)\b/i;
+const IMAGE_ORAL_FEMALE_TO_MALE_RE = /\b(?:blowjob|fellatio|deep[- ]?throat|deepthroat)\b|\b(?:mouth|lips?|tongue)\b[^.]{0,100}\b(?:parted|open|wrapped|sealed|closed|full|stuffed|around)\b[^.]{0,45}\b(?:around|on|over)\s+(?:him|his\s+(?:shaft|cock|penis|dick|lap|hips))\b|\bmouth\s+(?:parted|open|full|wrapped|sealed)\s+around\s+(?:him|his\s+(?:shaft|cock|penis|dick))\b|\b(?:cock|penis|shaft|dick)\b[^.]{0,90}\b(?:against|at|near|to|on|between|inside|in|touching|pressed)\b[^.]{0,45}\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b|\b(?:cheek|lips?|mouth|tongue|face|chin|throat)\b[^.]{0,70}\b(?:around|full\s+of|stuffed\s+with|against|on|touching|wrapped\s+around)\b[^.]{0,35}\b(?:cock|penis|shaft|dick)\b|\b(?:takes?|taking|took|has|had)\b[^.]{0,45}\b(?:cock|penis|shaft|dick)\b[^.]{0,35}\b(?:mouth|throat|lips)\b/i;
+const IMAGE_ORAL_MALE_TO_FEMALE_RE = /\b(?:cunnilingus|eating\s+her\s+out|goes\s+down\s+on\s+her|licks?\s+her\s+(?:pussy|clit|vulva|cunt))\b|\b(?:mouth|tongue|lips)\b[^.]{0,60}\b(?:her\s+)?(?:pussy|clit|vulva|cunt|vagina)\b|\b(?:head|face|mouth)\b[^.]{0,30}\b(?:between|at|on|to)\s+(?:her\s+|the\s+woman's\s+)?(?:spread\s+|open\s+)?(?:pussy|clit|thighs?|legs?)\b/i;
 const IMAGE_FINGERING_RE = /\b(?:fingering|fingered)\b|\b(?:hand|fingers?)\b[^.]{0,100}\b(?:slides?|glides?|pushes?|presses?|works?|thrusts?|rubs?|dips?|inserts?)\b[^.]{0,70}\b(?:into her|inside her|between her (?:thighs|legs|folds)|under her (?:skirt|dress)|into her pussy|against her clit)\b|\b(?:hand|fingers?)\b[^.]{0,70}\b(?:between|inside|in)\b[^.]{0,40}\b(?:her (?:thighs|legs|pussy|clit|vulva|folds))\b/i;
 const IMAGE_PENETRATION_RE = /\b(?:penetrat\w*|creampie|thrust\w*|fuck\w*|pound\w*)\b|\b(?:cock|penis|shaft|dick)\b[^.]{0,70}\b(?:inside|deep\s+inside|buried\s+(?:in|inside)|deep\s+in|sliding\s+into|entering)\b|\b(?:deep\s+)?inside\s+(?:her|him)\b|\b(?:bur[ie]ed|joint?ed)\b[^.]{0,30}\b(?:in|inside|beneath|together|where|at\s+the\s+hips)\b|\bhips?\b[^.]{0,35}\b(?:joined|locked|pressed\s+flush|flush)\b|\b(?:slowly\s+)?sinks?\s+(?:down\s+)?(?:into|onto)\s+(?:her|him)\b|\benters?\s+(?:her|him)\b|\bsits?\s+astride\b|\b(?:riding|rides)\s+(?:him|his\s+(?:lap|shaft|cock|penis)|her\s+(?:partner|man|lover|boyfriend|husband))\b|\bstraddl\w*\s+(?:him|his\s+lap|her\s+(?:partner|man|lover|boyfriend|husband))\b|\bon\s+top\s+of\s+(?:him|her\s+(?:partner|man|lover|boyfriend|husband))\b|\blower(?:s|ed|ing)?\s+(?:herself\s+)?onto\s+(?:him|his\s+(?:lap|shaft|cock|penis))\b|\bmounts?\s+(?:him|her)\b/i;
+// 墙洞 / glory-hole（腰部锁在墙洞内，只有髋部/臀腿在镜头一侧）：属于固定的墙洞场景，不能套用普通床戏姿势。
+const IMAGE_GLORY_WALL_RE = /\bglory[- ]?hole\b|locked\s+at\s+the\s+waist\s+through|torso\s+and\s+face\s+hidden\s+on\s+the\s+far\s+side|\bonly\s+her\s+(?:hips|ass|rear|butt)[^.]{0,80}(?:emerge|visible|through)/i;
+
+const WALL_LOCK_REQUIRED_RE = /\b(?:glory[- ]?hole|padded\s+(?:oval\s+)?(?:rim|opening)|locked\s+at\s+the\s+waist)\b/i;
+const WALL_LOCK_FORBIDDEN_RE = /\b(?:seated|sits?\s+back|sits?\s+astride|kneels?|kneeling|on\s+her\s+knees|missionary|cowgirl|reverse\s+cowgirl|doggy|all\s+fours|hands\s+and\s+knees|turns?\s+(?:her|around)|straddles?\s+(?:his\s+)?lap|guides?\s+her\s+onto|lies?\s+(?:back|down)|on\s+her\s+back|spread\s+(?:her\s+)?thighs|room\s+floor|same\s+room|in\s+the\s+room|takes?\s+(?:him|his\s+(?:shaft|cock|penis))\s+into\s+(?:her|his)\s+mouth|blowjob|fellatio|deep[- ]?throat|cunnilingus|licks?\s+her\s+(?:pussy|clit)|self[- ]?touch|fingering|masturbat\w*|piledriver|spooning|prone\s+(?:bone|from\s+behind))\b/i;
+const WALL_LOCK_EXTERNAL_RE = /(?:外射|射在外面|射在臀|射在腿|pull(?:s|ing)?\s+out\s+and\s+(?:cums?|finishes?)|finishes?\s+on\s+her\s+(?:ass|hips|thighs)|external\s+finish|cum\s+on\s+(?:her\s+)?(?:ass|hips|thighs))/i;
+
+/** 由调用方按当前图片提示词提供“固定墙洞体位”的通用约束数据；自检引擎本身不识别任何主题。 */
+function buildWallLockedConstraint(imagePrompt: string): H3FixedPositionConstraint {
+  const loc = /\bindustrial\b|工业/i.test(imagePrompt) ? 'industrial concrete wall' : 'concrete wall';
+  const opening = 'the same padded oval glory-hole opening';
+  const beats = [
+    `He remains on this same side of the ${loc}, both hands gripping her hips through ${opening}, and continues thrusting into her from behind without pulling out; her hips and thighs press against the padded rim while the rest of her body stays hidden on the far side of the ${loc}.`,
+    `He keeps his hips aligned with ${opening} and thrusts into her from behind in a steady, deeper rhythm, his fingers spread over her ass and hips as her thighs tense and her body rocks against the ${loc}.`,
+    `Keeping the same locked position at the ${loc}, he quickens the pace with short, firm thrusts from behind; she pushes her hips back toward him through ${opening}, her ass and thighs quivering against the padded rim.`,
+    `He stays behind her at the same ${loc} opening and keeps thrusting into her in longer, deeper strokes, one hand braced beside ${opening} and the other gripping her hip; her legs tremble slightly as her body stays pressed to the wall.`,
+    `With her waist still locked in ${opening}, he pulls her hips flush against the padded rim and keeps thrusting into her in a deeper rhythm, sweat shining on her skin; she arches her lower back and presses back into each thrust, the ${loc} and the opening never changing.`,
+    `He keeps the same rear-entry angle through ${opening} and thrusts with a slower, deliberate pace, then lets the rhythm build again; his hands slide from her hips to her ass while her thighs tighten and her breath visibly quickens.`,
+    `At the same ${loc} and ${opening}, he draws back to the head and sinks all the way into her from behind again in a long stroke; the padded opening stays tight around her lower body while her hips push back to meet him.`,
+    `He stays behind her at the same locked opening and drives into her from behind in a faster, harder rhythm; her hips meet every thrust while the ${loc} takes her weight and the rest of her body remains hidden on the far side.`,
+  ];
+  return {
+    id: 'wall-locked',
+    label: 'wall-locked position',
+    requiredPattern: WALL_LOCK_REQUIRED_RE,
+    forbiddenPattern: WALL_LOCK_FORBIDDEN_RE,
+    beats,
+    sceneLine: `the ${loc} and its padded glory-hole shown in the opening frame; keep that same wall, padded opening and position from Shot 1 to the end`,
+    resolveFinish: (ctx) => {
+      const hint = `${ctx.themeHint || ''}\n${ctx.imagePrompt || ''}`;
+      return WALL_LOCK_EXTERNAL_RE.test(hint) ? 'external' : 'creampie';
+    },
+    finish: (kind: H3FinishKind, ctx) => {
+      const hint = `${ctx.themeHint || ''}\n${ctx.imagePrompt || ''}`;
+      const external = kind === 'external' || WALL_LOCK_EXTERNAL_RE.test(hint);
+      if (external) {
+        return `Same locked glory-hole position in the ${loc}: he drives in once more, then pulls out only at the last instant and ejaculates across her ass and thighs in thick white streaks, his hips pressing against her as the release lands; semen runs down her thigh to the ${loc === 'concrete wall' ? 'concrete floor' : 'floor'}. Camera: rear medium close-up on both bodies and the padded opening; continuous motion through the finish, no oral, no position change and no cut.`;
+      }
+      return `Same locked glory-hole position in the ${loc}: he drives into her from behind one last time and ejaculates deep inside her in a clear internal creampie, staying buried to the base as his hips press flush against her ass; she tightens around him and trembles, and visible white semen seeps from where they are joined and runs down her thigh. Camera: rear medium close-up on both bodies and the padded opening; continuous motion through the finish, no pull-out, no oral, no position change and no cut.`;
+    },
+  };
+}
 
 function detectImageFirstFrameSexAct(imagePrompt: string): FirstFrameSexAct {
   const text = String(imagePrompt || '').toLowerCase();
+  // 颜射首帧：脸上/额头/嘴唇有精液，且不是正在含住阴茎，必须先走颜射分支，不走口交分支。
+  if (IMAGE_FACIAL_FINISH_RE.test(text) && !IMAGE_ORAL_ACTIVE_RE.test(text)) return 'facial';
   if (IMAGE_ORAL_FEMALE_TO_MALE_RE.test(text)) return 'female_oral';
   if (IMAGE_ORAL_MALE_TO_FEMALE_RE.test(text)) return 'male_oral';
   if (IMAGE_FINGERING_RE.test(text)) return 'fingering';
@@ -1538,10 +1598,12 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     .replace(/\bsubway\s+tiles?\b/gi, 'ceramic wall tiles');
   if (src && !/[.!?]$/.test(src)) src += '.';
   let lower = src.toLowerCase();
-  const hasManInText = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(lower);
+  const _maleCueText = lower.replace(/\b(?:no|without)\s+(?:a\s+)?(?:man|men|male|males)\b|无男(?:性|人)?|没有男(?:性|人)?/g, ' ');
+  const hasManInText = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(_maleCueText);
   const twoWomen = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(lower);
   // 单人女性图片：只要画面没有男性线索，就一律走女生自慰脚本，不再因为性感服装而凭空补一个男人。
-  const solo = !twoWomen && (forceSolo || !hasManInText);
+  // 清晰的男性线索优先：即使调用方残留 forceSolo，也不能把男女画面生成成单人自慰。
+  const solo = !twoWomen && !hasManInText;
   const maleMode = !twoWomen && !solo && hasManInText;
   // 主场景解析：优先看主题标签和首句场景线索，否则取正文里最早出现的场景线索；
   // 不被后文偶发的冲突词（例如电梯描述中出现一句 cramped car）覆盖，也不依赖主题→场景白名单。
@@ -1586,6 +1648,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _carSeatName = /\bfront seat\b/i.test(lower) ? 'front seat' : /\brear seat\b|\bback ?seat\b/i.test(lower) ? 'rear seat' : 'car seat';
   const _isLoungeChair = /\b(?:lounge chair|sun lounger|sunlounger|chaise longue|chaise|deck chair|recliner|beach chair|pool chair|sunbed)\b|躺椅|沙滩椅|泳池椅/i.test(lower);
   const _isPool = /\b(?:outdoor pool|swimming pool|pool edge|poolside|pool deck|pool water|by the pool|at the pool)\b|泳池|池边/i.test(_sceneLower);
+  const _isGloryWall = IMAGE_GLORY_WALL_RE.test(lower);
   const _rawPenetration = hasImageExplicitSexCue(lower) || /\b(?:cock|penis|shaft|penetrat\w*|creampie|bur[ie]ed|thrust\w*|fuck\w*)\b|\binside her\b|\brid(?:e|es|ing)\s+(?:him|his|her lover|the man)\b|\bstraddl\w*\s+(?:him|his|her lover|the man)\b|\bon top of him\b|\benters? her\b/i.test(lower);
   // 首帧状态严格以图片提示词为准：视频首帧就是这张生成图，后续 H3 必须延续同一衣物/裸体状态。
   const _firstFrame = detectImagePromptFirstFrameState(src);
@@ -1594,13 +1657,14 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _exposedFirstFrame = _firstFrame.exposed;
   const _bothNudeFirstFrame = _firstFrame.bothNude;
   const _firstFrameAct = detectImageFirstFrameSexAct(src);
+  const _facialFirstFrame = _firstFrameAct === 'facial';
   const _femaleOralFirstFrame = _firstFrameAct === 'female_oral';
   const _maleOralFirstFrame = _firstFrameAct === 'male_oral';
   const _fingeringFirstFrame = _firstFrameAct === 'fingering';
   const _oralFirstFrame = _femaleOralFirstFrame || _maleOralFirstFrame;
   const imageHasPenetration = _firstFrameAct === 'penetration'
     || (_firstFrameAct === 'none' && _rawPenetration && _exposedFirstFrame && /\b(?:inside her|from behind|enters? her|hips? (?:are )?joined|sits? astride|riding|straddles?|on top of him)\b/i.test(lower));
-  const imageSexStarted = _oralFirstFrame || imageHasPenetration || _fingeringFirstFrame;
+  const imageSexStarted = _oralFirstFrame || imageHasPenetration || _fingeringFirstFrame || _facialFirstFrame;
   const _firstStateNote = _exposedFirstFrame
     ? (_fullyNudeFirstFrame
       ? (_bothNudeFirstFrame
@@ -1624,17 +1688,19 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       : 'Keep the exact partial clothing and exposed areas from Picture 1; never add clothing.')
     : 'Keep Picture 1 clothing until explicitly removed; never add clothing.';
   // 全局：地点取图片文本里第一个合法地点名词；电梯单独识别，避免落入 bed 默认。
-  const _loc = (_isCar ? 'car interior'
+  const _loc = (_isGloryWall ? (/\bindustrial\b|工业/i.test(lower) ? 'industrial concrete wall' : 'concrete wall')
+    : _isCar ? 'car interior'
     : _isGarage ? 'garage'
     : _isElevator ? 'elevator'
     : _isBathtub ? 'bathtub'
+    : /\b(?:street|pavement|sidewalk|asphalt|roadside|shopfronts?|shop fronts?|alley|alleyway|crosswalk|streetlamp|street light)\b|街头|街道|路边|人行道|柏油路|路面/i.test(lower) ? 'street'
     : _isPool ? 'pool'
     : /\bfashion design studio\b/i.test(lower) ? 'fashion design studio'
     : /\bdesign studio\b/i.test(lower) ? 'design studio'
     : /\bdining room\b/i.test(lower) ? 'dining room'
     : /\bliving room\b/i.test(lower) ? 'living room'
     : /\bdressing room\b|\btry(?:-| )?on room\b|更衣室|试衣间|化妆间/i.test(lower) ? 'dressing room'
-    : (extractScriptLocations(src)[0] || 'room')).replace(/^(?:the|a|an)\s+/i, '').trim();
+    : (extractScriptLocations(src)[0] || extractScriptLocations(String(themeHint || ''))[0] || 'room')).replace(/^(?:the|a|an)\s+/i, '').trim();
   const _wardrobe = extractWardrobe(src);
   const _cloth = _wardrobe
     ? ` Wardrobe continuity: ${_wardrobe} ${/(?:bunched|pulled aside|hiked|pushed up|thigh-high|stocking|hem|unbuttoned|open)/i.test(lower) ? 'is pushed aside or bunched where the action requires it, never removed or reset' : 'stays in place except where the action explicitly moves it, never reset at a cut'}.`
@@ -1648,7 +1714,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _isTrainScene = /\b(?:train|commuter|carriage)\b|列车|车厢/i.test(_sceneLower);
   const _isOutdoor = /\b(?:meadow|field|forest|woods|woodland|beach|shore|seaside|park|street|alley|road|rooftop|terrace|balcony|garden|outdoor|outdoors|grass|lawn|clearing|hill|desert|riverbank|river|lake|sand|straw)\b|草地|田野|野外|森林|海滩|公园|街道|巷|天台|露台|花园|户外/i.test(lower);
   const _hasExplicitWall = /\b(?:wall|walls|door|glass|window|mirror|pillar|column|railing|banister|handrail|vanity|counter|desk|table|sink|shower|locker|doorframe|bathtub rim)\b|墙|门|玻璃|窗|镜|柱|栏杆|洗手台|台面|桌/i.test(lower);
-  const _hasWallSupport = _isElevator || _isCar || (_isSubway && _isSlidingGlassDoor) || _isBathtub || _hasExplicitWall || !_isOutdoor;
+  const _hasWallSupport = _isGloryWall || _isElevator || _isCar || (_isSubway && _isSlidingGlassDoor) || _isBathtub || _hasExplicitWall || !_isOutdoor;
   const _isKitchen = /\b(?:kitchen|counter)\b|厨房|料理台/i.test(lower);
   const _isStudio = /\b(?:photo studio|photography studio|cyclorama|seamless backdrop)\b|摄影棚|无缝背景/i.test(lower);
   const _isDraftingTable = /\b(?:drafting table|drawing table|work table|worktable)\b|画板桌|制图桌|工作台/i.test(lower);
@@ -1659,8 +1725,9 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _isTerrace = /\b(?:terrace|balcony|rooftop)\b|露台|阳台|天台/i.test(lower);
   const _isDressingRoom = /\bdressing room\b|\btry(?:-| )?on room\b|更衣室|试衣间|化妆间/i.test(lower);
   const _isBench = /\b(?:tufted\s+(?:velvet\s+)?bench|velvet\s+bench|bench)\b|长椅|长凳|更衣凳/i.test(lower);
-  const _canLie = !_isElevator && !_isBathtub;
-  const _surface = _isElevator ? 'elevator floor'
+  const _canLie = !_isElevator && !_isBathtub && !_isGloryWall;
+  const _surface = _isGloryWall ? 'wall opening'
+    : _isElevator ? 'elevator floor'
     : _isCar ? _carSeatName
     : _isBathtub ? 'bathtub edge'
     : _isLoungeChair ? 'lounge chair'
@@ -1690,8 +1757,8 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     : _isBed ? 'bed edge'
     : '';
   const _hasSeat = !!_seat;
-  const _wall = _isElevator ? 'elevator wall' : _isCar ? 'car door' : _isSubway ? (_isSlidingGlassDoor ? 'sliding glass door' : 'steel pole') : _isBathtub ? 'bathtub edge' : _isPool ? 'poolside wall' : (_hasWallSupport ? 'wall' : _surface);
-  const _floor = _isElevator ? 'elevator floor' : _isCar ? 'car floor' : _isSubway ? (_isTrainScene ? 'train floor' : 'subway car floor') : _isBathtub ? 'bathtub floor' : _isPool ? 'pool deck' : _isOffice ? 'office floor' : (_isBed && (_loc === 'bed' || _loc === 'wide bed')) ? 'floor' : `${_loc} floor`;
+  const _wall = _isGloryWall ? (/\bindustrial\b|工业/i.test(lower) ? 'industrial concrete wall' : 'concrete wall') : _isElevator ? 'elevator wall' : _isCar ? 'car door' : _isSubway ? (_isSlidingGlassDoor ? 'sliding glass door' : 'steel pole') : _isBathtub ? 'bathtub edge' : _isPool ? 'poolside wall' : (_hasWallSupport ? 'wall' : _surface);
+  const _floor = _isGloryWall ? 'concrete floor' : _isElevator ? 'elevator floor' : _isCar ? 'car floor' : _isSubway ? (_isTrainScene ? 'train floor' : 'subway car floor') : _isBathtub ? 'bathtub floor' : _isPool ? 'pool deck' : _isOffice ? 'office floor' : (_isBed && (_loc === 'bed' || _loc === 'wide bed')) ? 'floor' : `${_loc} floor`;
 
   const n = Math.max(6, shotCount);
   const cut1 = Math.max(2, Math.round(n * 0.25));
@@ -1911,6 +1978,34 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
       : /(?:内射|中出|creampie|finish inside|finishes? inside)/i.test(_finishHint)
         ? 'creampie'
         : (_hash % 2 === 0 ? 'oral' : 'creampie');
+
+    // 固定墙洞（waist-locked glory-hole）场景：只保留同一墙面、同一开口、同一后入位置，
+    // 从首帧插入继续，不转成口交/床戏/地面姿势或 room 场景，最后按主题内射或外射收尾。
+    if (_isGloryWall) {
+      const _gWall = /\bindustrial\b|工业/i.test(lower) ? 'industrial concrete wall' : 'concrete wall';
+      const _gOpening = 'the same padded oval glory-hole opening';
+      const _gBeats = [
+        `He remains on this same side of the ${_gWall}, both hands gripping her hips through ${_gOpening}, and continues thrusting into her from behind without pulling out; her hips and thighs press against the padded rim while the rest of her body stays hidden on the far side of the ${_gWall}.`,
+        `He keeps his hips aligned with ${_gOpening} and thrusts into her from behind in a steady, deeper rhythm, his fingers spread over her ass and hips as her thighs tense and her body rocks against the ${_gWall}.`,
+        `Keeping the same locked position at the ${_gWall}, he quickens the pace with short, firm thrusts from behind; she pushes her hips back toward him through ${_gOpening}, her ass and thighs quivering against the padded rim.`,
+        `He stays behind her at the same ${_gWall} opening and keeps thrusting into her in longer, deeper strokes, one hand braced beside ${_gOpening} and the other gripping her hip; her legs tremble slightly as her body stays pressed to the wall.`,
+        `With her waist still locked in ${_gOpening}, he pulls her hips flush against the padded rim and keeps thrusting into her in a deeper rhythm, sweat shining on her skin; she arches her lower back and presses back into each thrust, the ${_gWall} and the opening never changing.`,
+        `He keeps the same rear-entry angle through ${_gOpening} and thrusts with a slower, deliberate pace, then lets the rhythm build again; his hands slide from her hips to her ass while her thighs tighten and her breath visibly quickens.`,
+      ];
+      const _gOut: string[] = [];
+      _gOut.push(`${_stateNote} ${src} The opening frame is already in the waist-locked position: she is bent forward through ${_gOpening}, only her hips, ass and thighs visible on the camera side, and his thighs are already pressing against her from behind as he continues thrusting.`);
+      for (let gi = 1; gi < n - 1; gi++) {
+        const _gBeat = _gBeats[(gi - 1) % _gBeats.length];
+        _gOut.push(`${_gBeat} ${_stateNote}`);
+      }
+      const _gFinishCue = `${lower}\n${String(themeHint || '').toLowerCase()}`;
+      const _gExternal = /(?:外射|射在外面|射在臀|射在腿|pull(?:s|ing)? out and (?:cums?|finishes?)|finishes? on her (?:ass|hips|thighs)|external finish)/i.test(_gFinishCue);
+      const _gFinish = _gExternal
+        ? `At the peak he pulls out just enough to finish on her ass and thighs, thick semen streaking across her skin and dripping along the padded rim of ${_gOpening}; her hips stay locked against the ${_gWall}, both bodies trembling as it ends.`
+        : `He drives in to the hilt through ${_gOpening} and finishes deep inside her with a thick creampie, his hips pressing flush against her ass while her body shudders against the ${_gWall}; his thrust slows and white semen visibly seeps and drips from the joined point at the padded opening.`;
+      _gOut.push(`${_gFinish} ${_stateNote}`);
+      return _gOut.slice(0, n);
+    }
 
     const _standingPool = ['standing', 'bentStanding', 'lifted', 'sideStanding', 'wallWrap', 'wallSquat'];
     const _poseAllowed = (p: string): boolean => {
@@ -2216,6 +2311,40 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
     const _explicitOralFinishCue = /(?:口爆|颜射|吞精|cum in (?:her )?mouth|oral finish|finishes? in (?:her )?mouth)/i.test(lower);
     const _oralBranchFinish: 'oral' | 'creampie' = _femaleOralFirstFrame && !_explicitOralFinishCue ? 'creampie' : _finishMode;
 
+    if (_facialFirstFrame) {
+      const _facialState = `${_stateNote} Keep the exact Picture 1 clothing state on both bodies; never undress, reset, or add garments during this facial aftercare sequence. ${_constraintLine}`.trim();
+      const _facialVisible = /\b(?:semen|cum|ejaculate)\b[^.]{0,140}\b(?:forehead|face|cheeks?|lashes?|eyelashes?|lips?|mouth|chin|hair)\b/i.test(lower);
+      const _facialKeep = _facialVisible
+        ? 'The white semen already on her forehead, cheeks, lashes, lips and hair stays visible throughout; the finish has just landed and must not disappear.'
+        : 'The facial finish visible in Picture 1 stays visible throughout and must not disappear.';
+      const _facialOpening = `${_clothedSrc} The image is the exact opening frame: same kneeling pose, same face lifted with eyes shut, same ${_loc}, same lighting, same clothing state and exposed areas. The adult man stands over her with one hand cupping her head; he is at the peak of the facial finish, his hips tense as the last spurts land across her face while the semen already streaking her forehead, cheeks, lashes and lips stays visible. She keeps the exact first-frame position and posture, breathing through the release. Do not reset her pose, change her clothes, remove the semen, or replace the man with a solo scene. Camera: same tight overhead framing as Picture 1, both the woman and the man in frame; one continuous setup, no cut. ${_facialKeep} ${_facialState}`;
+      const _facialLastSpurt = `Same ${_loc}, same two bodies and the same kneeling pose at the pavement; the man stays standing over her with his hand cupping her head as the final spurt lands, his breathing ragged and his hips easing still. The woman keeps her face lifted and eyes shut while the fresh semen joins the streaks already across her forehead, cheeks, lashes and lips; her shoulders relax and her breath catches. ${_facialKeep} Camera: same overhead three-quarter framing, both bodies and the wet streetlamp-lit pavement visible; continuous motion, no cut. ${_facialState}`;
+      const _facialFaceClose = `Close-up on the woman's face from the same angle: streaks of pearlescent semen cling to her forehead, cheeks and lashes and pool along her parted lips; her eyes flutter open and focus upward at the man, her breathing slowing. The man's hand remains gently on the back of her head; the same streetlamp highlight and blurred shopfronts stay behind her. ${_facialKeep} Camera: tight close-up on her face and his hand, one continuous setup, no cut. ${_facialState}`;
+      const _facialLookUp = `Same ${_loc}, same two bodies: she looks up at the man from her kneeling position, lips still parted, semen visible across her face, while he looks down at her and exhales; his hand slides from the back of her head to cup her jaw without wiping the semen away. She holds his gaze and rests her weight back on her heels. ${_facialKeep} Camera: side medium close-up, her kneeling body, his standing figure and the streetlamp-lit wet pavement visible; continuous motion. ${_facialState}`;
+      const _facialCaress = `Same ${_loc}, same two bodies: the man's thumb traces the edge of her jaw and her cheek, careful not to wipe away the semen visible on her forehead, cheeks and lips; she leans into his palm and closes her eyes for a beat, her shoulders dropping as her breathing slows. He keeps one hand on her head and looks down at her. ${_facialKeep} Camera: medium close-up from the side, both faces, his hand and the rain-dark street behind them; no cut. ${_facialState}`;
+      const _facialRise = `Same ${_loc}, same two bodies: the man keeps a steady hand on her elbow and waist as she rises slowly from her knees to stand close in front of him; her black sleeveless catsuit stays unzipped to mid-chest, her knee-high boots stay on, and the semen across her forehead, cheeks, lashes and lips remains visible. He steadies her until she is balanced on the wet pavement, their bodies facing each other. ${_facialKeep} Camera: three-quarter side medium shot, both standing bodies and the streetlamp-lit pavement visible; continuous motion, no cut. ${_facialState}`;
+      const _facialStandClose = `Same ${_loc}, same two bodies standing face to face: the man's hand settles at her waist while she rests one palm on his chest, still catching her breath; she looks up at him with a soft, sated expression while the semen stays visible on her face. Their bodies stay close under the streetlamp, the blurred shopfronts behind them unchanged. ${_facialKeep} Camera: medium two-shot at a slight three-quarter angle, both faces and upper bodies in frame; no cut. ${_facialState}`;
+      const _facialSmile = `Same ${_loc}, same two standing bodies: she smiles faintly up at him, eyes lowering for a moment before returning to his face; he looks down at her with a quiet exhale, his thumb resting at her waist. The semen across her forehead, cheeks and lips remains untouched and visible, the rain-dark street shining behind them. ${_facialKeep} Camera: close two-shot, both faces and shoulders visible, shallow depth of field; continuous motion. ${_facialState}`;
+      const _facialEmbrace = `Same ${_loc}, same two bodies: she leans into his chest and he wraps one arm around her shoulders, the other hand resting at the back of her waist; she tilts her face up so the semen on her skin stays visible under the streetlamp. They breathe together in the afterglow, her boots planted on the wet pavement and his body steady against hers. ${_facialKeep} Camera: medium side two-shot, both bodies from head to hips and the wet street visible; no cut. ${_facialState}`;
+      const _facialChin = `Same ${_loc}, same two bodies: the man tilts her chin up gently with one finger and studies her face; she meets his eyes with a slow breath, a faint smile on her lips, the semen still streaking her cheeks and forehead. His other hand stays at her waist while her own hand rests on his arm. ${_facialKeep} Camera: close side angle on both faces and his hand at her chin; continuous motion. ${_facialState}`;
+      const _facialKiss = `Same ${_loc}, same two standing bodies: the man leans down and kisses her slowly, one hand cradling her jaw and the other firm at her waist; she kisses him back softly, her hands settling on his chest. The visible semen on her cheeks, forehead and the edges of her lips remains in frame as they part just enough to breathe. ${_facialKeep} Camera: medium close-up from the side, both faces, hands and the streetlamp behind them; no cut. ${_facialState}`;
+      const _facialKissClose = `Closer side framing on the same two bodies: their lips meet again in a slow, lingering kiss, her fingers curling into his shirt as his hand slides from her jaw to the back of her neck; the semen on her cheeks and forehead still catches the warm streetlamp light. Both remain standing in the same spot on the wet pavement. ${_facialKeep} Camera: tight close-up on their faces and hands; continuous motion. ${_facialState}`;
+      const _facialParted = `Same ${_loc}, same two bodies: they part from the kiss and rest their foreheads close without touching, sharing a breath; her eyes stay on his lips and then lift to his eyes, a small smile returning. The semen remains visible across her face, his hands stay at her neck and waist. ${_facialKeep} Camera: intimate close two-shot, same streetlamp glow and blurred shopfronts; no cut. ${_facialState}`;
+      const _facialLaugh = `Same ${_loc}, same two bodies: she lets out a quiet breathless laugh and rests a hand over her mouth, then lowers it; the man watches her with a warm half-smile, his hand still at her waist. The semen on her cheeks and forehead stays visible as she tilts her head up toward him. ${_facialKeep} Camera: medium close-up, both faces and upper bodies in frame; continuous motion. ${_facialState}`;
+      const _facialWrist = `Same ${_loc}, same two bodies: she reaches up and lightly holds his wrist, leaning her cheek into his palm; he lets his hand rest there and brushes her jaw with his thumb, keeping the semen streaks intact on her face. Her eyes close halfway as she breathes out. ${_facialKeep} Camera: tight side close-up on her face, his hand and her fingers at his wrist; no cut. ${_facialState}`;
+      const _facialHold = `Same ${_loc}, same two bodies: the man gathers her closer with one arm around her waist while she rests her hands on his shoulders; they stand chest to chest under the streetlamp, her face tilted up toward his, the semen still visible on her forehead, cheeks and lips. Both breathe slowly in the quiet afterglow. ${_facialKeep} Camera: medium two-shot from a three-quarter angle, both bodies and the rain-slick pavement visible; continuous motion. ${_facialState}`;
+      const _facialWhisper = `Same ${_loc}, same two bodies: he leans down and murmurs against her temple while one hand rests at the back of her neck; she closes her eyes and smiles faintly, her fingers resting on his chest. The warm streetlamp light and the visible semen on her face remain unchanged. ${_facialKeep} Camera: close two-shot, both faces and his hand at her neck; no cut. ${_facialState}`;
+      const _facialStep = `Same ${_loc}, same two bodies: he eases half a step back but keeps both hands on her waist, and she steps with him to stay close, her boots splashing softly on the wet pavement; she looks up at him with a relaxed smile while the semen streaks remain visible on her face. ${_facialKeep} Camera: side medium shot, both standing figures and the wet streetlamp-lit pavement visible; continuous motion, no cut. ${_facialState}`;
+      const _facialFinal = `Same ${_loc}, same two bodies in a quiet afterglow: the man stands close with one hand cupping her jaw and the other at her waist; she tilts her face up into the streetlamp light, eyes half closed, a soft smile on her lips, and the semen already on her forehead, cheeks and lashes remains visible. Both stand steady on the rain-dark pavement, breathing slowing together, no new person and no reset. ${_facialKeep} Camera: medium two-shot holding both bodies and the warm streetlamp glow; slow continuous settle with no cut. ${_facialState}`;
+      const _facialBeats = [
+        _facialOpening, _facialLastSpurt, _facialFaceClose, _facialLookUp, _facialCaress, _facialRise,
+        _facialStandClose, _facialSmile, _facialEmbrace, _facialChin, _facialKiss, _facialKissClose,
+        _facialParted, _facialLaugh, _facialWrist, _facialHold, _facialWhisper, _facialStep,
+        _facialLookUp, _facialFinal,
+      ];
+      return Array.from({ length: n }, (_, i) => _facialBeats[Math.min(i, _facialBeats.length - 1)]);
+    }
+
     if (_femaleOralFirstFrame) {
       const _hasVanity = /\bvanity\b/i.test(lower);
       const _kneelingOral = /\b(?:kneels?|kneeling|on\s+(?:her\s+)?knees)\b/i.test(lower);
@@ -2504,9 +2633,10 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     : (_themeLocs.length >= 2 ? themeHint : `${script}\n${themeHint}`);
   const _imageLike0 = !!_imageSrc;
   const _imageTwoWomenCue = /\b(?:two women|another woman|her girlfriend|lesbian|she and her|both women)\b|女同|百合|双女|两个女人|两个女性|她和她|两个女生/i.test(_imageSrc);
-  const _imageHasManCue = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(_imageSrc);
-  const _explicitSoloCue = isExplicitSoloImagePrompt(_imageSrc) || isExplicitSoloImagePrompt(themeHint) || isMasturbationImagePrompt(_imageSrc);
-  const _imageSolo = !!_imageSrc && !_imageTwoWomenCue && (_explicitSoloCue || !_imageHasManCue);
+  const _imageMaleCueText = _imageSrc.replace(/\b(?:no|without)\s+(?:a\s+)?(?:man|men|male|males)\b|无男(?:性|人)?|没有男(?:性|人)?/gi, ' ');
+  const _imageHasManCue = /\b(?:man|men|male|he|his|him|cock|penis|boyfriend|husband)\b|男人|男性|男子|男/i.test(_imageMaleCueText);
+  // 单图视频以画面文字里的真实参与者为准：有明确男性 actor 时，dildo/strap-on 等玩具词不能把场景强制成 solo。
+  const _imageSolo = !!_imageSrc && !_imageTwoWomenCue && !_imageHasManCue;
   // 单图视频以图片文本的真实人物为准：单女画面一律 solo，不因性感服装补男性；两女或明确男性才走双人。
   if (_imageSrc) hasMan = _imageTwoWomenCue ? false : !_imageSolo;
   const shots = _imageSrc
@@ -2550,15 +2680,16 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     : deriveSceneAnchor(_sceneAnchorText);
   const wardrobeRule = _imageSrc && _imageFirstFrame
     ? (_imageFirstFrame.state === 'clothed'
-      ? 'First-frame clothing comes ONLY from Picture 1: the opening frame is clothed; keep those exact garments until the written undress beat removes them. Do not invent colors or garments.'
+      ? 'First-frame clothing comes ONLY from Picture 1: the opening frame is clothed; keep those exact garments, colors, fabrics and cut as shown in Picture 1 until the written undress beat removes them. Picture 1 overrides any conflicting garment or color wording in the text; do not invent, recolor or substitute garments.'
       : _imageFirstFrame.state === 'nude'
         ? 'First-frame nudity comes ONLY from Picture 1: the opening frame is already fully nude; keep that exact nudity and exposed body from Shot 1 to the end, never add clothing or restart an undressing arc.'
         : _imageFirstFrame.state === 'partial'
-          ? 'First-frame state comes ONLY from Picture 1: the opening frame is already partially clothed / partially nude; preserve the exact visible garments and exposed areas shown at the start; when a later shot explicitly removes a garment, keep it removed for every following shot; never reset to dressed or add clothing that is not shown.'
-          : 'First-frame clothing state must match Picture 1 exactly; if Picture 1 shows skin, keep that exposure; do not invent garments.')
+          ? 'First-frame state comes ONLY from Picture 1: the opening frame is already partially clothed / partially nude; preserve the exact visible garments, garment colors, fabrics, cut and exposed areas shown at the start. Picture 1 overrides any conflicting garment or color wording in the text; when a later shot explicitly removes a garment, keep it removed for every following shot; never reset to dressed, recolor or add clothing that is not shown.'
+          : 'First-frame clothing state must match Picture 1 exactly; if Picture 1 shows skin, keep that exposure; use only the garment colors and shapes visible in Picture 1 and do not invent garments.')
     : 'Clothing comes from the current theme description. If the theme does not specify an item, use the clothing visible in Picture 1. Do not invent colors or garments.';
   // 从当前主题/剧本提取一次服装锚点（不是硬编码锁），只写在 Subject/summary，防止 H3 中途换色。
-  const wardrobeAnchorItems = extractWardrobe(`${script}\n${themeHint}`);
+  // 图片直出时不能把文本里的颜色/服装当成硬锚点：Picture 1 才是画面里实际服装的唯一依据。
+  const wardrobeAnchorItems = _imageSrc ? '' : extractWardrobe(`${script}\n${themeHint}`);
   const wardrobeAnchor = wardrobeAnchorItems ? `Wardrobe from the current theme: ${wardrobeAnchorItems}; keep these colors and pieces consistent until they are removed.` : '';
   const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction; torso, shoulders, hips and limbs stay connected and naturally aligned on the same body, with clear weight-bearing support (floor, wall, chair, bed, deck or other surface present in the scene) and clear physically plausible contact points; only during penetration are the two hips aligned and joined at the clear contact point; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet. For medium and wide shots show both bodies and their supporting surfaces clearly; for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position.';
   let framedShots = _imageLike0 ? shots : (detected === 'coercive' && hasMan ? ensureCoerciveArc(shots, sceneText, shotCount) : shots);
@@ -2706,12 +2837,15 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     .trim();
   const _imgFirstActTop = _imageSrc ? detectImageFirstFrameSexAct(_imageSrc) : 'none';
   const _imgStartsInSex = _imgFirstActTop !== 'none' || _imageFirstFrame?.state === 'nude';
+  const _isGloryWallTop = !!_imageSrc && IMAGE_GLORY_WALL_RE.test(_imageSrc);
   const _storyArc = hasMan
-    ? (_imageLike0
-      ? (_imgStartsInSex
-        ? 'Story arc: follow the detailed_description shot order without repeating entries or resetting; keep each position/action as one continuous block for several shots before a motivated physical transition; oral acts belong only to their written block at the start or end; finish exactly as written.'
-        : 'Story arc: follow the detailed_description shot order; undress and brief foreplay, at most one continuous oral block if written, then each penetration position as one continuous block; never alternate back and forth between oral and penetration or repeat the same entry; finish exactly as written.')
-      : 'Story arc: contained tension, undressing, escalating intimacy, one continuous oral/foreplay block if written, then multiple varied penetration positions held for several shots each, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.')
+    ? (_isGloryWallTop
+      ? 'Story arc: locked glory-hole rear-entry only; stay at the same concrete wall and padded opening, continue the first-frame penetration without changing position or location, vary depth, rhythm and camera while keeping the same waist-locked rear-entry, and end with the explicit finish specified in the detailed_description at that same opening; no oral, no room, no bed, no other position.'
+      : (_imageLike0
+        ? (_imgStartsInSex
+          ? 'Story arc: follow the detailed_description shot order without repeating entries or resetting; keep each position/action as one continuous block for several shots before a motivated physical transition; oral acts belong only to their written block at the start or end; finish exactly as written.'
+          : 'Story arc: follow the detailed_description shot order; undress and brief foreplay, at most one continuous oral block if written, then each penetration position as one continuous block; never alternate back and forth between oral and penetration or repeat the same entry; finish exactly as written.')
+        : 'Story arc: contained tension, undressing, escalating intimacy, one continuous oral/foreplay block if written, then multiple varied penetration positions held for several shots each, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.'))
     : '';
   const prompt = `subject_definitions:
 <Subject 1> is @Woman <Picture 1> — the exact adult woman shown in Picture 1. Picture 1 defines face, hair, hairstyle, skin tone, body proportions and breast size/shape ONLY. ${wardrobeRule} ${wardrobeAnchor} ${shotRule} ${sceneAnchor} Clothing, undressing and nudity follow the detailed_description exactly; never reset clothing at a segment boundary.
@@ -2721,7 +2855,7 @@ summary:
 [reference generation] ${summaryFirst} ${frameworkHint} ${_storyArc} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
 
 retention_analysis:
-<Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing state is controlled only by the detailed_description.
+<Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing colors, fabric, cut and exposed areas follow Picture 1; only explicit undress beats in the detailed_description change that state, and nothing is recolored or reset.
 <Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is the opening frame reference for Shot 1 only, then the scene continues in the same location with the written continuity.
 ${malePicture ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}
 Scene and action: fully_preserved from Picture 1 and the written scene; only the written shot progression changes.
@@ -2746,8 +2880,27 @@ speaker_mapping: ${speakerMap}`;
   const _canonFinal = _canonLocs.length ? _canonLocs[_canonLocs.length - 1].replace(/^the\s+/i, '') : '';
   const _canon = canonicalizeH3(checked.prompt, { locs: _canonLocs, finalLoc: _canonFinal, wardrobe: wardrobeAnchor });
   if (_canon.issues.length) console.info('[h3-canonical]', _canon.issues.join(', '));
-  H3_LAST_SELF_CHECK = [...checked.issues, ..._canon.issues];
-  return _canon.text;
+  // 最终逻辑自检与自动修正：首帧状态/行为续接、场景一致、固定墙洞/姿势/收尾/人物连续性。
+  const _isGloryWallChk = !!_imageSrc && IMAGE_GLORY_WALL_RE.test(_imageSrc);
+  const _fixedPosition = _isGloryWallChk ? buildWallLockedConstraint(_imageSrc) : undefined;
+  const _gloryWallLoc = _isGloryWallChk ? (/\bindustrial\b|工业/i.test(_imageSrc) ? 'industrial concrete wall' : 'concrete wall') : '';
+  const _logic = enforceH3LogicSelfCheck(_canon.text, {
+    imagePrompt: _imageSrc,
+    themeHint,
+    firstFrameImage: !!_imageSrc,
+    shotCount: actualShots,
+    hasMan,
+    firstFrameAct: _imageSrc ? detectImageFirstFrameSexAct(_imageSrc) : 'none',
+    firstFrameState: (_imageFirstFrame?.state || 'unknown') as 'clothed' | 'partial' | 'nude' | 'unknown',
+    sceneLoc: _gloryWallLoc || _canonFinal,
+    fixedPosition: _fixedPosition,
+    expectedFirstShot: shots[0],
+  });
+  if (_logic.issues.length || _logic.remaining.length) {
+    console.info('[h3-logic-selfcheck]', JSON.stringify({ issues: _logic.issues, repairs: _logic.repairs, remaining: _logic.remaining }));
+  }
+  H3_LAST_SELF_CHECK = [...checked.issues, ..._canon.issues, ..._logic.issues, ..._logic.remaining.map((x) => `logic:${x}`)];
+  return _logic.prompt || _canon.text;
 }
 
 export let H3_LAST_SELF_CHECK: string[] = [];
@@ -6715,6 +6868,13 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     id: number; title: string; description: string; tags: string[]; r18_level: string; category?: string; scenario_count?: number; costume_count?: number;
   } | null>(null);
   const [customThemeMode, setCustomThemeMode] = useState(false);
+  // 一键出图：开启后大纲生成完成即自动提交该主题全部分镜的生图任务（含自动 H3）。
+  const [autoImageEnabled, setAutoImageEnabled] = useState(() => {
+    try { return localStorage.getItem('sb_auto_image') === '1'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('sb_auto_image', autoImageEnabled ? '1' : '0'); } catch { /* ignore */ }
+  }, [autoImageEnabled]);
   const [customThemeDescription, setCustomThemeDescription] = useState('');
   const [customThemeCount, setCustomThemeCount] = useState(3);
   const [themeLibraryOpen, setThemeLibraryOpen] = useState(false);
@@ -6917,6 +7077,14 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         });
         setHistory(getStoryboardHistory());
         onSuccessRef.current(`「${res.theme_title ?? '主题'}」的大纲已生成`);
+        // 一键出图：大纲就绪即自动提交该主题全部分镜的生图任务。
+        // 服装锁定用该主题自己的大纲推导（不是当前激活 tab 的）。
+        if (autoImageEnabledRef.current) {
+          const title = res.theme_title ?? '主题';
+          const wardrobe = buildThemeOverview({ outlineArc: res.outline?.arc ?? '', outlineScenes: res.outline?.scenes ?? [], panels }).outfits
+            || deriveWardrobeFromPanels(panels.map((p) => String(p.scene_description || '')));
+          void submitPanelImagesRef.current?.({ panels, hid: historyId, themeTitle: title, wardrobe });
+        }
       } else if (taskType === 'script' && res?.panels) {
         const scriptRes = {
           script_title: res.script_title ?? `${res.theme_title ?? '主题'} 脚本`,
@@ -7237,6 +7405,10 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const activePanels = activeThemeTab !== null ? (themeOutlineStates[activeThemeTab]?.panels || []) : panels;
   const activeThemeInfo = activeThemeTab !== null ? selectedThemes.find((t) => t.id === activeThemeTab) : (selectedTheme || (selectedThemes[0] ?? null));
   const themeOverview = buildThemeOverview({ outlineArc: activeOutlineArc, outlineScenes: activeOutlineScenes, panels: activePanels });
+  // 大纲没提取到服装时的兜底：用当前主题全部分镜多数表决，避免某一格被 LLM
+  // 写错颜色（深色夹克 → 白色夹克）就改掉整套衣服。只作用于线性分镜。
+  const activeWardrobe = themeOverview.outfits
+    || deriveWardrobeFromPanels(activePanels.map((p) => String(p.scene_description || '')));
 
   // 主题切换兜底：优先当前 historyId；找不到时按主题标题回退到同主题的历史缓存，
   // 避免切换 tab 后 genStates 键变化导致图片空白。
@@ -7398,6 +7570,16 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   /** 跟踪哪些分镜已经自动触发了 H3 生成（避免用户编辑后再被覆盖或重复调用 LLM）
    * key 格式：${sbHistoryId}_${idx} */
   const autoH3TriggeredRef = useRef<Set<string>>(new Set());
+  /** 一键出图开关的最新值（供异步回调读取，避免闭包拿到旧值） */
+  const autoImageEnabledRef = useRef(false);
+  useEffect(() => { autoImageEnabledRef.current = autoImageEnabled; }, [autoImageEnabled]);
+  /** 批量生图函数的最新引用（异步大纲回调里调用，避免闭包/声明顺序问题） */
+  const submitPanelImagesRef = useRef<((args: {
+    panels: { panel_number: number; scene_description: string; image_prompt: string }[];
+    hid?: string;
+    themeTitle?: string;
+    wardrobe?: string;
+  }) => Promise<number>) | null>(null);
 
   /** 自动触发的 H3 提示词生成（图片生成成功后自动调用）
    *
@@ -7940,6 +8122,12 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       });
       setHistory(getStoryboardHistory());
       onSuccess(`剧情大纲已生成，${res.storyboard.length} 个分镜就绪`);
+      // 一键出图：单主题同步路径也自动提交生图。
+      if (autoImageEnabledRef.current) {
+        const wardrobe = buildThemeOverview({ outlineArc: res.outline.arc, outlineScenes: res.outline.scenes, panels: res.storyboard }).outfits
+          || deriveWardrobeFromPanels(res.storyboard.map((p) => String(p.scene_description || '')));
+        void submitPanelImagesRef.current?.({ panels: res.storyboard, hid: historyId, themeTitle: selectedTheme.title, wardrobe });
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : '分镜生成失败');
     } finally {
@@ -8029,16 +8217,21 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     // browses a peer theme that's still generating.
     if (state?.historyId) {
       setCurrentHistoryId(state.historyId);
-      const cachedImages = getAllCachedPanelImages(state.historyId, state.panels.length);
-      if (Object.keys(cachedImages).length > 0) {
+      const hid = state.historyId;
+      const count = state.panels.length;
+      // 统一图片缓存（IndexedDB → 内存）是异步同步的，冷启动同步读只会拿到空数组，
+      // 表现为“切回已完成的主题图片不见了”。先等同步完成再回填。
+      _ensureSync().then(() => {
+        const cachedImages = getAllCachedPanelImages(hid, count);
+        if (Object.keys(cachedImages).length === 0) return;
         setGenStates((prev) => {
           const next = { ...prev };
           for (const [idx, imgs] of Object.entries(cachedImages)) {
-            next[`${state.historyId}_${idx}`] = { loading: false, images: imgs };
+            next[`${hid}_${idx}`] = { loading: false, images: imgs };
           }
           return next;
         });
-      }
+      }).catch(() => {});
     }
 
     // Don't announce "loaded" for in-flight themes — that message
@@ -8084,6 +8277,20 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           return next;
         });
       }
+      // 冷启动时上面同步读可能为空：等统一缓存同步完成后再补一次（只补空槽位）。
+      _ensureSync().then(() => {
+        const late = getAllCachedPanelImages(historyId, state.panels.length);
+        if (Object.keys(late).length === 0) return;
+        setGenStates((prev) => {
+          const next = { ...prev };
+          for (const [idx, imgs] of Object.entries(late)) {
+            const key = `${historyId}_${idx}`;
+            if (next[key]?.images?.length) continue;
+            next[key] = { loading: false, images: imgs };
+          }
+          return next;
+        });
+      }).catch(() => {});
       saveStoryboardSession({
         plot: theme.title, panelCount, panels: state.panels, expandedPanel: null,
         themeId: theme.id, themeTitle: theme.title, outlineArc: state.outlineArc,
@@ -8406,7 +8613,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       const anchorPrompt = selectedGirlfriend
         ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
         : '';
-      const colorSafePrompt = applyThemeWardrobeAnchor(prompt, themeOverview.outfits, activePanels[panelIdx]?.scene_description || '');
+      const colorSafePrompt = applyThemeWardrobeAnchor(prompt, activeWardrobe, activePanels[panelIdx]?.scene_description || '');
       const finalPrompt = withQualityBoost(anchorPrompt ? `${anchorPrompt}\n\n${colorSafePrompt}` : colorSafePrompt);
       const refUrl = downloadUrl || imagePath || undefined;
       await submitPromptImageTask({
@@ -8425,7 +8632,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       onError(err instanceof Error ? err.message : '提交失败');
       setGenStates((prev) => { const next = { ...prev }; delete next[key]; return next; });
     }
-  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId, activeThemeTab, activeThemeInfo, plot, imageModel, img2imgAspectRatio, themeOverview.outfits, activePanels]);
+  }, [taskManager, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, sbHistoryId, activeThemeTab, activeThemeInfo, plot, imageModel, img2imgAspectRatio, activeWardrobe, activePanels]);
 
   /** 重新生成分镜的图片提示词（panel.image_prompt）。
    *
@@ -8479,7 +8686,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       if (!first?.prompt) {
         throw new Error('扩写返回为空，请重试');
       }
-      const newPrompt = applyThemeWardrobeAnchor(first.prompt.trim(), themeOverview.outfits, sceneDesc);
+      const newPrompt = applyThemeWardrobeAnchor(first.prompt.trim(), activeWardrobe, sceneDesc);
       console.log('[重新生成图片提示词] 新提示词长度=', newPrompt.length);
 
       // 写入到 panels 或 themeOutlineStates（取决于模式）
@@ -9540,10 +9747,21 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     }
   }, [activePanels, genStates, taskManager, apiKey, onError, onSuccess, r18Mode]);
 
-  const handleBatchGenerate = useCallback(async () => {
-    if (activePanels.length === 0) return;
+  // 批量提交分镜生图（线性分镜）。抽成独立函数，既给「批量生图」按钮用，
+  // 也给「一键出图」开关在大纲生成完成后自动调用。
+  // 消费级 API 只有 5 路并发，超出的任务由 useTaskManager 排队（排队 ≠ 失败）。
+  const submitPanelImages = useCallback(async (args: {
+    panels: { panel_number: number; scene_description: string; image_prompt: string }[];
+    hid?: string;
+    themeTitle?: string;
+    /** 服装锁定：自动触发时按该主题自己的大纲推导，而不是当前激活 tab 的。 */
+    wardrobe?: string;
+  }) => {
+    const { panels: targetPanels, themeTitle } = args;
+    const wardrobe = args.wardrobe ?? activeWardrobe;
+    if (targetPanels.length === 0) return 0;
     const availableSlots = MAX_TASKS - taskManager.tasks.length;
-    if (availableSlots <= 0) { onError('任务队列已满'); return; }
+    if (availableSlots <= 0) { onError('任务队列已满'); return 0; }
     setBatchLoading(true);
     let submitted = 0;
 
@@ -9551,16 +9769,11 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     // for an already-loaded storyboard. Creating a brand-new history entry
     // on every click was producing a long list of duplicate rows in the
     // history panel (same theme + same panels, many copies).
-    //
-    // 多主题隔离：currentHistoryId 是全局单值，每张主题卡的大纲完成回调都会
-    // 覆写它（谁最后完成谁赢），所以它未必属于当前 tab 的主题。这里优先用
-    // 当前主题自己的 historyId，避免把 B 主题的批量任务挂到 A 主题的槽位上。
-    const themeHistoryId = activeThemeTab !== null ? themeOutlineStates[activeThemeTab]?.historyId : undefined;
-    const hid = themeHistoryId ?? currentHistoryId ?? addStoryboardHistory({
-      plot: activeThemeInfo?.title || selectedThemes[0]?.title || '新生成',
-      panel_count: activePanels.length,
+    const hid = args.hid ?? currentHistoryId ?? addStoryboardHistory({
+      plot: themeTitle || '新生成',
+      panel_count: targetPanels.length,
       r18: r18Mode,
-      panels: activePanels,
+      panels: targetPanels,
     });
     setCurrentHistoryId(hid);
     // Other parts of the app (e.g. FinishedTaskImagesContext subscriber) look
@@ -9570,7 +9783,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     // Mark all panels as loading immediately (use string keys for multi-theme support)
     setGenStates((prev) => {
       const next = { ...prev };
-      for (let i = 0; i < activePanels.length; i++) {
+      for (let i = 0; i < targetPanels.length; i++) {
         next[`${hid}_${i}`] = { loading: true, images: [] };
       }
       return next;
@@ -9585,27 +9798,20 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         downloadUrl = uploadResult.downloadUrl;
       } catch {
         setBatchLoading(false);
-        onError('AI 女友图片上传失败'); return;
+        onError('AI 女友图片上传失败'); return 0;
       }
     }
-    const toSubmit = activePanels.slice(0, availableSlots);
-    console.log(`[handleBatchGenerate] activePanels.length=${activePanels.length}, toSubmit.length=${toSubmit.length}, r18Mode=${r18Mode}`);
-    for (let i = 0; i < toSubmit.length; i++) {
-      console.log(`[handleBatchGenerate] panel[${i}].image_prompt = "${toSubmit[i].image_prompt.slice(0, 100)}" (length=${toSubmit[i].image_prompt.length})`);
-    }
+    const toSubmit = targetPanels.slice(0, availableSlots);
     const tasks: (() => Promise<void>)[] = toSubmit.map((panel, i) => {
       const panelIdx = i;
-      console.log(`[handleBatchGenerate] task[${i}] using panel.image_prompt="${panel.image_prompt.slice(0, 100)}" (length=${panel.image_prompt.length})`);
       const panelStoryboardInfo = { historyId: hid, panelIdx };
       const panelNum = panel.panel_number || (i + 1);
-      const themeForTask = activeThemeInfo?.title || plot || undefined;
       return async () => {
-        const charName = selectedGirlfriend?.nameZh || selectedGirlfriend?.name || '';
         const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
         const anchorPrompt = selectedGirlfriend
           ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
           : '';
-        const colorSafePanelPrompt = applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description || '');
+        const colorSafePanelPrompt = applyThemeWardrobeAnchor(panel.image_prompt, wardrobe, panel.scene_description || '');
         const finalPrompt = withQualityBoost(sanitizePromptForClip(
           anchorPrompt ? `${anchorPrompt}\n\n${colorSafePanelPrompt}` : colorSafePanelPrompt,
         ));
@@ -9618,7 +9824,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           refUrl,
           storyboardInfo: panelStoryboardInfo,
           source: 'storyboard',
-          themeTitle: themeForTask,
+          themeTitle,
           panelNumber: panelNum,
         });
       };
@@ -9635,7 +9841,20 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     if (submitted > 0) {
       onSuccess(`已提交 ${submitted} 个生图任务`);
     }
-  }, [activePanels, activeThemeInfo, activeThemeTab, themeOutlineStates, selectedThemes, taskManager, setGenStates, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, currentHistoryId, imageModel, img2imgAspectRatio, themeOverview.outfits, plot]);
+    return submitted;
+  }, [taskManager, setGenStates, onError, onSuccess, digitalHumanMode, selectedGirlfriend, apiKey, r18Mode, currentHistoryId, imageModel, img2imgAspectRatio, activeWardrobe]);
+
+  useEffect(() => { submitPanelImagesRef.current = submitPanelImages; }, [submitPanelImages]);
+
+  const handleBatchGenerate = useCallback(async () => {
+    if (activePanels.length === 0) return;
+    const themeHistoryId = activeThemeTab !== null ? themeOutlineStates[activeThemeTab]?.historyId : undefined;
+    await submitPanelImages({
+      panels: activePanels,
+      hid: themeHistoryId ?? currentHistoryId ?? undefined,
+      themeTitle: activeThemeInfo?.title || plot || selectedThemes[0]?.title,
+    });
+  }, [activePanels, activeThemeInfo, activeThemeTab, themeOutlineStates, selectedThemes, currentHistoryId, plot, submitPanelImages]);
 
   const hasContent = storyStep === 'panels' && (activePanels.length > 0 || !!activeOutlineArc);
 
@@ -10123,6 +10342,17 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-text-primary">已选主题</span>
                 <span className="px-1.5 py-0.5 rounded-full text-[11px] bg-primary/10 text-primary font-medium">{selectedThemes.length}</span>
+                {/* 一键出图开关：开启后大纲生成完成即自动提交该主题全部生图 */}
+                <button
+                  onClick={() => setAutoImageEnabled((v) => !v)}
+                  className="flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-full border border-border hover:bg-bg-hover transition-all"
+                  title="开启后：大纲生成完成即自动调用生图模型，无需手动点生图"
+                >
+                  <span className={`relative w-8 h-4 rounded-full transition-all flex-shrink-0 ${autoImageEnabled ? 'bg-primary' : 'bg-gray-300'}`}>
+                    <span className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white shadow-sm transition-all ${autoImageEnabled ? 'translate-x-4' : 'translate-x-0'}`} />
+                  </span>
+                  <span className={`text-[11px] font-medium ${autoImageEnabled ? 'text-primary' : 'text-text-tertiary'}`}>一键出图</span>
+                </button>
               </div>
               <button
                 onClick={handleGenerateSelectedThemes}
@@ -10244,14 +10474,19 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                                 const hid = state.historyId;
                                 if (hid) {
                                   setCurrentHistoryId(hid);
-                                  const cached = getAllCachedPanelImages(hid, state.panels.length);
-                                  if (Object.keys(cached).length > 0) {
+                                  const fill = (cached: Record<string, string[]>) => {
+                                    if (Object.keys(cached).length === 0) return;
                                     const initial: Record<string, { loading: boolean; images: string[] }> = {};
                                     for (const [idx, imgs] of Object.entries(cached)) {
                                       initial[`${hid}_${idx}`] = { loading: false, images: imgs };
                                     }
                                     setGenStates((prev) => ({ ...prev, ...initial }));
-                                  }
+                                  };
+                                  fill(getAllCachedPanelImages(hid, state.panels.length));
+                                  // 冷启动同步读可能为空：同步完成后补一次。
+                                  _ensureSync()
+                                    .then(() => fill(getAllCachedPanelImages(hid, state.panels.length)))
+                                    .catch(() => {});
                                 }
                               }}
                               className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-primary text-white hover:bg-primary/90 transition-all"
@@ -10696,7 +10931,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
             //   - 用户也可以手动编辑该区域
             //   - 不再自动兜底（之前用 extractVideoPromptFromImagePrompt 自动填充的设计取消）
             const videoPrompt = panelVideoPrompts[pK];
-            const panelImagePrompt = applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description);
+            const panelImagePrompt = applyThemeWardrobeAnchor(panel.image_prompt, activeWardrobe, panel.scene_description);
   const normalizedPanelPrompt = panelImagePrompt.trim().replace(/\s+/g, ' ');
             const panelRelatedTasks = taskManager.tasks.filter(
               (t: QueuedTask) => (t.status === 'RUNNING' || t.status === 'QUEUEING' || t.status === 'FINISHED') && t.images.length > 0
@@ -10721,7 +10956,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 onToggle={() => setExpandedPanel(expandedPanel === idx ? null : idx)}
                 onCopyPanel={() => handleCopyPanel(panel, idx)}
                 genState={panelGenState}
-                onGenerateImage={() => handleStoryboardGenerateImage(idx, applyThemeWardrobeAnchor(panel.image_prompt, themeOverview.outfits, panel.scene_description))}
+                onGenerateImage={() => handleStoryboardGenerateImage(idx, applyThemeWardrobeAnchor(panel.image_prompt, activeWardrobe, panel.scene_description))}
                 onFavorited={(url) => handleToggleFavorite(url, panel.image_prompt)}
                 taskManager={taskManager}
                 digitalHumanMode={digitalHumanMode}
@@ -10740,7 +10975,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 onRecoverVideo={() => handleRecoverPanelVideo(selKey)}
                 themeTitle={activeThemeInfo?.title || plot}
                 panelThemeBrief={activeOutlineScenes[idx] || activeOutlineArc}
-                themeWardrobe={themeOverview.outfits}
+                themeWardrobe={activeWardrobe}
                 onRegenerateVideoPrompt={() => handleRegenerateVideoPrompt(idx)}
                 promptEditLoading={!!promptEditLoading[idx]}
                 onVideoPromptChange={(newPrompt) => setPanelVideoPrompts((prev) => ({ ...prev, [pK]: newPrompt }))}

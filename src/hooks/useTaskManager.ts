@@ -11,6 +11,7 @@ import {
 } from '../services/runninghub';
 import { submitDaotaiImage, pollDaotaiTask } from '../services/daotai';
 import { getDefaultWorkflow } from '../services/modelDefaultsService';
+import { getEffectiveRhApiTier } from '../services/storage';
 import { cacheImages, getOrFetchTaskImages } from '../services/imageCacheService';
 import { fetchImageAsDataUrl } from '../services/runninghub';
 import type {
@@ -22,8 +23,23 @@ import type {
 
 const POLL_INTERVAL = 10000;
 export const MAX_TASKS = 100;
+// 前端默认不限并发（企业级不排队）；消费级 API 由 SUBMIT_CONCURRENCY 收到 5。
 export const MAX_CONCURRENT = 100;
+export const CONSUMER_CONCURRENCY = 5;
 export const TASK_PERSIST_KEY = 'ai_task_persist';
+
+/**
+ * 当前允许同时在途的提交数。
+ * 消费级 API 账号只有 5 路并发，超出的任务平台会直接返回 421 TASK_QUEUE_MAXED。
+ * 因此在提交侧就按 5 路排队（排队 ≠ 失败），而不是一次性全部打出去再收一堆失败。
+ */
+function submitConcurrency(): number {
+  try {
+    return getEffectiveRhApiTier() === 'consumer' ? CONSUMER_CONCURRENCY : MAX_CONCURRENT;
+  } catch {
+    return MAX_CONCURRENT;
+  }
+}
 
 // Returns true if the ComfyUI error is a kernel-size mismatch, which can be
 // worked around by reducing batch_size to 1 on SDXL-based workflows.
@@ -775,8 +791,25 @@ export function useTaskManager({
           })
           .catch((err) => {
             inFlightRef.current.delete(id);
-            unpersistTask(id);
             const msg = err instanceof Error ? err.message : '提交失败';
+            // 平台队列已满 / 限流：这是排队，不是失败。放回队列等空位，
+            // 保持“排队中”状态，避免批量生图时一片红色失败。
+            const isQueueFull = /队列|421|429|QUEUE_MAXED|rate/i.test(msg);
+            if (isQueueFull) {
+              const nextAttempt = attempt + 1;
+              const backoff = Math.min(15000, 2000 * Math.pow(1.5, Math.min(attempt, 6)));
+              console.warn(`[useTaskManager] daotai 任务 ${id} 队列已满，${backoff}ms 后排队重试 (第${nextAttempt}次): ${msg}`);
+              setTasks((prev) =>
+                prev.map((t) => (t.id === id ? { ...t, status: 'QUEUEING' as TaskStatus } : t))
+              );
+              setTimeout(() => {
+                pendingQueueRef.current = [id, ...pendingQueueRef.current.filter((qid) => qid !== id)];
+                retryAttemptRef.current.set(id, nextAttempt);
+                drainPendingQueueRef.current();
+              }, backoff);
+              return;
+            }
+            unpersistTask(id);
             setTasks((prev) =>
               prev.map((t) => (t.id === id ? { ...t, status: 'FAILED' as TaskStatus, error: msg } : t))
             );
@@ -804,27 +837,16 @@ export function useTaskManager({
 
           // Server-side queue limit (HTTP 200 with errorCode 421). The task
           // never made it to RunningHub, so put it back at the head of the
-          // pending queue and retry after a backoff delay. After MAX_RETRIES
-          // attempts, give up and mark the task as failed so the user knows
-          // to investigate (likely another device/tab is consuming the slot).
-          const MAX_421_RETRIES = 8;
+          // pending queue and retry after a backoff delay.
+          //
+          // 消费级 API 只有 5 路并发，批量生图时超出的任务必然排到 421。
+          // 这是“排队”，不是“失败”：一直放回队列等待，绝不标记 FAILED
+          // （之前重试 8 次后判失败，用户看到的就是大量红色失败）。
           if (!taskId && data.errorCode === '421') {
             inFlightRef.current.delete(id);
             const nextAttempt = attempt + 1;
-            if (nextAttempt > MAX_421_RETRIES) {
-              const finalMsg = '服务端并发数已满且多次重试仍被拒绝，请等待其他设备/页面的任务完成后再试';
-              unpersistTask(id);
-              setTasks((prev) =>
-                prev.map((t) =>
-                  t.id === id ? { ...t, status: 'FAILED' as TaskStatus, error: finalMsg } : t
-                )
-              );
-              onErrorRef.current?.(id, finalMsg);
-              drainPendingQueueRef.current();
-              return;
-            }
-            const backoff = Math.min(15000, 2000 * Math.pow(1.5, attempt));
-            console.warn(`[useTaskManager] Task ${id} hit server queue limit (421). Retrying in ${backoff}ms (attempt ${nextAttempt}/${MAX_421_RETRIES}).`);
+            const backoff = Math.min(15000, 2000 * Math.pow(1.5, Math.min(attempt, 6)));
+            console.warn(`[useTaskManager] Task ${id} 平台队列已满(421)，${backoff}ms 后排队重试 (第${nextAttempt}次)`);
             setTimeout(() => {
               // Re-insert at the head so it gets the next slot. Pass the
               // incremented attempt count so the next submitTask call also
@@ -928,7 +950,7 @@ export function useTaskManager({
   // Defined after submitTask so we can capture it in closure; the function
   // body is exposed via drainPendingQueueRef so submitTask can call back into it.
   const drainPendingQueue = useCallback(() => {
-    while (pendingQueueRef.current.length > 0 && inFlightRef.current.size < MAX_CONCURRENT) {
+    while (pendingQueueRef.current.length > 0 && inFlightRef.current.size < submitConcurrency()) {
       const nextId = pendingQueueRef.current.shift();
       if (!nextId) break;
       if (inFlightRef.current.has(nextId)) continue;
@@ -992,7 +1014,7 @@ export function useTaskManager({
       persistTask({ id, taskId: null, prompt, workflowType, workflowIdOverride, nodeInfoList, resultId, timestamp: Date.now(), storyboardInfo: newTask.storyboardInfo, source, themeTitle, panelNumber, daotaiConfig });
 
       // Concurrency gate based on synchronous in-flight tracker.
-      if (inFlightRef.current.size >= MAX_CONCURRENT) {
+      if (inFlightRef.current.size >= submitConcurrency()) {
         pendingQueueRef.current.push(id);
         return id;
       }

@@ -3648,10 +3648,12 @@ def _run_chain(job):
             for i, node in enumerate(ref_nodes):
                 if node in wf and isinstance(wf[node].get('inputs'), dict):
                     wf[node]['inputs']['image'] = _slot_file(i)
-            # 并发生成的后续段：不用穿衣全身参考图当首帧，改用空白槽，让首帧按分镜状态（裸体/插入）生成
+            # 并发生成的后续段：不用穿衣全身参考图当首帧，改用空白槽，让首帧按分镜状态（裸体/插入）生成。
+            # 例外：调用方显式传了 firstFrameUrl（九宫格/十二宫格逐格首帧、图生视频）时，
+            # 这张图就是本镜的真实首帧，必须原样作为首帧，不能被换成人脸裁切/空白槽。
             try:
                 _first_block = chosen[0][0] if chosen and chosen[0] else None
-                if _first_block is not None and env.get('blocks') and _first_block in env['blocks'] and env['blocks'].index(_first_block) > 0:
+                if (not cfg.get('anchor_first_frame')) and _first_block is not None and env.get('blocks') and _first_block in env['blocks'] and env['blocks'].index(_first_block) > 0:
                     if '137' in wf:
                         _refs0 = [x for x in (job.cfg.get('refs') or []) if x and os.path.exists(x)]
                         if _refs0:
@@ -5611,7 +5613,12 @@ def img_submit(cfg):
                                   'instanceType': cfg.get('instance', 'plus')})
         return L, payload
     L, payload = _prepare(wf)
-    for attempt in range(1, 6):
+    _last_err = None
+    attempt = 0
+    _queue_waits = 0          # 421 排队计数：不消耗普通重试次数
+    _MAX_QUEUE_WAITS = 60     # 约 8s × 60 ≈ 8 分钟，足够等前面 5 路任务出图
+    while attempt < 5:
+        attempt += 1
         try:
             conn = _conn()
             conn.request('POST', '/task/openapi/create', payload,
@@ -5651,11 +5658,25 @@ def img_submit(cfg):
                 _em('已刷新图片工作流 %s（%d 节点）' % (wid, len(wf)))
                 L, payload = _prepare(wf)
                 continue
+            # 平台队列已满（421 TASK_QUEUE_MAXED）：消费级 API 只有 5 路并发，
+            # 批量生图超出的任务会被平台挡回来。这是“排队”不是“失败”：
+            # 不抛错、不计入失败、也不消耗普通重试次数，等到有空位再提交。
+            if j.get('code') == 421 or 'QUEUE_MAXED' in _msg.upper():
+                _queue_waits += 1
+                if _queue_waits > _MAX_QUEUE_WAITS:
+                    raise RuntimeError('平台队列长时间无空位（421 TASK_QUEUE_MAXED，已排队约 8 分钟）')
+                _em('平台队列已满(421)，排队等待空位（第%d次）...' % _queue_waits)
+                attempt -= 1          # 排队不消耗重试次数
+                time.sleep(8)
+                continue
             raise RuntimeError('提交失败: ' + json.dumps(j)[:300])
         except Exception as e:
+            _last_err = e
             _em('提交异常(%s)，%d 秒后重试 (第%d/5次)...' % (e, 2 * attempt, attempt))
             time.sleep(2 * attempt)
-    raise RuntimeError('图片任务提交失败（重试5次仍失败）')
+    # 重试耗尽：把最后一次真实错误带上，不要把原因吞成一句“提交失败”。
+    _reason = str(_last_err)[:300] if _last_err else '未知错误'
+    raise RuntimeError('图片任务提交失败（重试5次仍失败）：' + _reason)
 
 def _img_ws_patch(job, task_id):
     """提交响应缺 netWssUrl 的兜底：轮询 outputs 补获 WS（804 执行中阶段 data 带 netWssUrl）
@@ -6760,6 +6781,9 @@ class Handler(BaseHTTPRequestHandler):
                     'instance': body.get('instance') or 'plus',
                     'aspect_ratio': _ar_use,
                     'refs': refs, 'submit_gap': 0.5, 'llm': False,
+                    # 显式首帧（firstFrameUrl）是调用方指定的真实首帧：整条链每段都必须
+                    # 以它为开头，禁止后续段被人脸裁切/空白槽替换（九宫格第 6/7 镜首帧错位根因）。
+                    'anchor_first_frame': bool(_main_url),
                     # 2026-10-21：透传火宝 UI 选择的总段数。
                     # 此前 cfg 里没有 target_segs → det16 分支 `cfg.get('target_segs') or 16`
                     # 恒从 16 起步，再被分镜数自动降级 → 火宝选 2 段与"自动降出来的 2 段"

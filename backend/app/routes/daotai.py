@@ -900,6 +900,10 @@ async def submit_image(request: Request):
             return JSONResponse(status_code=401, content={'error': _err, 'kind': 'platform_auth_invalid'})
         if '频率' in _err or 'rate' in _err.lower() or 'too many' in _err.lower() or 'code 380' in _err or 'code 429' in _err:
             return JSONResponse(status_code=429, content={'error': _err, 'kind': 'platform_rate_limit'})
+        # 平台任务队列打满（421 TASK_QUEUE_MAXED）：批量并发提交时最常见，
+        # 不是后端 bug，单独归类，前端据此提示“等任务完成再提交”。
+        if 'QUEUE_MAXED' in _err or '队列已满' in _err or 'code 421' in _err:
+            return JSONResponse(status_code=429, content={'error': _err, 'kind': 'platform_queue_maxed'})
         # 真后端 bug 才返回 500
         import traceback as _tb
         _tb.print_exc()
