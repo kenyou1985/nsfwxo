@@ -179,7 +179,7 @@ export function canonicalizeH3(text: string, ctx: H3CanonicalCtx): H3CanonicalRe
   const scene = sceneLine(ctx);
   if (scene) {
     // 只替换 Scene 这一句（到句号为止），绝不吞掉后面的 Only one man / Clothing 规则。
-    t = t.replace(/Scene:[\s\S]*?\.(?=\s*(?:Only one man|Clothing, undressing|Never reset|\n|$))/gi, `${scene.replace(/\.$/, '')}.`);
+    t = t.replace(/Scene:[\s\S]*?\.(?=\s*(?:Only one man|Multiple adult men|Clothing, undressing|Never reset|\n|$))/gi, `${scene.replace(/\.$/, '')}.`);
     // 没有句号的 Scene 行：只到行尾，不跨行。
     t = t.replace(/Scene:[^\n.]*(?=\n|$)/gi, `${scene.replace(/\.$/, '')}`);
     if (!/Scene:\s*the\b/i.test(t)) issues.push('scene-missing');

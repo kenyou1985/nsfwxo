@@ -3,8 +3,14 @@
 import json
 import random
 import re
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Set
+
+# 近期抽过的标签（跨请求保留）：随机抽卡时优先避开，降低重复率。
+_RECENT_TAGS: "deque[str]" = deque(maxlen=600)
+_RECENT_LOCK = threading.Lock()
 
 from app.services.tag_conflict import resolve_conflicts, detect_conflicts
 
@@ -320,7 +326,18 @@ def _is_safe(item: str, category: Optional[str] = None) -> bool:
 def _pick(items: List[Any], count: int) -> List[Any]:
     if not items:
         return []
-    return random.sample(items, min(count, len(items)))
+    # 去重随机：最近抽过的标签降权，避免连续几次抽卡出现同一批标签组合
+    # （用户反馈“老是输出之前输出过的选题”）。只在池子足够大时才排除，
+    # 池子太小就退回全量随机，保证不会抽不出东西。
+    with _RECENT_LOCK:
+        recent = set(_RECENT_TAGS)
+    fresh = [it for it in items if str(it).lower() not in recent]
+    pool = fresh if len(fresh) >= min(count, len(items)) else items
+    chosen = random.sample(pool, min(count, len(pool)))
+    with _RECENT_LOCK:
+        for c in chosen:
+            _RECENT_TAGS.append(str(c).lower())
+    return chosen
 
 
 def generate_random_tags(

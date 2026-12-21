@@ -4,9 +4,9 @@ import {
   THEME_CATEGORIES,
   INTENSITY_LABELS,
   随机抽取主题,
-  根据时长生成分镜,
   主题转视频提示词,
   type ThemeEntry,
+  type ThemeBeat,
   type ThemeCategory,
   type Intensity,
 } from '../data/themeLibrary';
@@ -14,7 +14,7 @@ import { Shuffle, ChevronDown, Check, X, Zap, Clock, Search, Layers, Loader2 } f
 
 interface ThemeLibraryPanelProps {
   /** 单个主题应用：填入提示词文本框（原有功能） */
-  on应用提示词: (提示词: string) => void;
+  on应用提示词: (提示词: string, 时长?: 15 | 30 | 60 | 120 | 180) => void;
   /** 批量生成：传入多个主题的完整数据，由父组件负责循环调用 submitTask */
   on批量生成?: (themes: ThemeEntry[], duration: 15 | 30 | 60 | 120 | 180) => void;
   /** 单独填入：传入多个主题完整数据，由父组件负责渲染标签切换 UI */
@@ -32,6 +32,26 @@ const 时长选项 = [
   { label: '120秒', value: 120 as 15 | 30 | 60 | 120 | 180, shots: 20, color: 'bg-amber-100 text-amber-700' },
   { label: '180秒', value: 180 as 15 | 30 | 60 | 120 | 180, shots: 30, color: 'bg-rose-100 text-rose-700' },
 ];
+
+/** 时长档位对应的 H3 镜头数（与 themeDurationEnglish 的 SHOT_COUNT 保持一致）。 */
+function 时长镜头数(时长: 15 | 30 | 60 | 120 | 180): number {
+  return 时长 === 15 ? 6 : 时长 === 30 ? 9 : 时长 === 60 ? 9 : 时长 === 120 ? 20 : 30;
+}
+
+/**
+ * 展开预览直接解析「主题转视频提示词」生成的真实 H3 分镜，
+ * 这样卡片里看到的镜头数、动作与提交给模型的提示词完全一致（含 120/180 秒扩展）。
+ */
+function 提取H3分镜(theme: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): ThemeBeat[] {
+  const text = 主题转视频提示词(theme, 时长);
+  const re = /\[Shot (\d+)\]\s+(\d+:\d+\.\d+)\n([\s\S]*?)(?=\n\[Shot \d+\]|\n\noverall_soundscape:|$)/g;
+  const out: ThemeBeat[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    out.push({ shotNumber: Number(m[1]), scene: m[2], prompt: m[3].trim() });
+  }
+  return out;
+}
 
 export default function ThemeLibraryPanel({
   on应用提示词,
@@ -98,14 +118,14 @@ export default function ThemeLibraryPanel({
 
   const 应用单个主题 = useCallback((theme: ThemeEntry) => {
     const 提示词 = 主题转视频提示词(theme, 时长);
-    on应用提示词(提示词);
+    on应用提示词(提示词, 时长);
   }, [时长, on应用提示词]);
 
   const 应用全部已选 = useCallback(() => {
     if (已选主题列表.length === 0) return;
     // 默认填入第一个主题的提示词
     const firstPrompt = 主题转视频提示词(已选主题列表[0], 时长);
-    on应用提示词(firstPrompt);
+    on应用提示词(firstPrompt, 时长);
     // 同时通知父组件所有主题数据（用于渲染标签切换 UI）
     on单独填入?.(已选主题列表, 时长);
   }, [已选主题列表, 时长, on应用提示词, on单独填入]);
@@ -327,7 +347,8 @@ export default function ThemeLibraryPanel({
         ) : (
           筛选后的主题.map((theme) => {
             const 已选 = 已选主题列表.some((t) => t.id === theme.id);
-            const beats = 根据时长生成分镜(theme, 时长);
+            const 镜头数 = 时长镜头数(时长);
+            const beats = 展开预览.has(theme.id) ? 提取H3分镜(theme, 时长) : [];
             const intensityColor = INTENSITY_LABELS[theme.intensity];
             const catDef = THEME_CATEGORIES.find((c) => c.key === theme.category);
             // 该主题的日式关键词：优先用主题自己的，否则用分类默认
@@ -391,7 +412,7 @@ export default function ThemeLibraryPanel({
                     <span className={`text-[10px] px-2 py-0.5 rounded-full text-white font-bold bg-gradient-to-r ${catDef?.color ?? 'from-gray-400 to-gray-500'}`}>
                       {theme.category}
                     </span>
-                    <span className="text-[10px] text-text-tertiary">{beats.length} 镜头 · {时长}秒</span>
+                    <span className="text-[10px] text-text-tertiary">{镜头数} 镜头 · {时长}秒</span>
                   </div>
                 </div>
 
@@ -411,7 +432,7 @@ export default function ThemeLibraryPanel({
                   >
                     <span className="flex items-center gap-1">
                       <Layers size={11} />
-                      查看 {beats.length} 镜头分镜
+                      查看 {镜头数} 镜头分镜
                     </span>
                     <ChevronDown
                       size={12}
@@ -471,4 +492,3 @@ export default function ThemeLibraryPanel({
     </div>
   );
 }
-

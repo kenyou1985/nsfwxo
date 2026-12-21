@@ -664,7 +664,7 @@ export const ImageDnaPanel: React.FC<ImageDnaPanelProps> = ({
           <span className="text-sm text-pink-600 font-medium">正在提取图片DNA...</span>
         </div>
         <p className="text-xs text-center text-text-tertiary">
-          Gemini-3.8-flash 视觉分析中，请稍候
+          Grok-4.7 视觉分析中（失败自动切换 Grok-4.6），请稍候
         </p>
       </div>
     );
@@ -801,7 +801,7 @@ export const ImageDnaPanel: React.FC<ImageDnaPanelProps> = ({
             <span className="text-xs font-semibold text-text-primary">动作预判</span>
           </div>
           <p className="text-[10px] text-text-secondary leading-relaxed">
-            {dna.action_prediction || '等待 Gemini 分析...'}
+            {dna.action_prediction || '等待 Grok 分析...'}
           </p>
         </div>
       </div>

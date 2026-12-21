@@ -719,7 +719,7 @@ export interface StreamRandomCallbacks {
   /** Called on every text chunk for the given index. Concatenate to build the prompt. */
   onDelta?: (info: { index: number; text: string }) => void;
   /** Called when a slot is fully generated. `prompt` is the final assembled text. */
-  onEnd?: (info: { index: number; theme_label?: string; prompt: string }) => void;
+  onEnd?: (info: { index: number; theme_label?: string; theme?: string; prompt: string }) => void;
   /** Called on a per-slot or global fatal error. */
   onError?: (err: { index?: number; message: string }) => void;
   /** Called when the whole stream has finished (always last). */
@@ -767,6 +767,7 @@ export async function streamRandomPrompt(
           callbacks.onEnd?.({
             index: (evt.index as number) ?? 0,
             theme_label: evt.theme_label as string | undefined,
+            theme: evt.theme as string | undefined,
             prompt: (evt.prompt as string) ?? '',
           });
           break;
@@ -1244,7 +1245,8 @@ export async function extractImageDna(
   imageUrl: string,
   options: { retries?: number; timeoutMs?: number } = {},
 ): Promise<ImageDnaResult> {
-  const { retries = 2, timeoutMs = 90_000 } = options;
+  // 后端：grok-4.7 → grok-4.6，每个模型最多 45s×2 次，超时要大于后端总耗时
+  const { retries = 1, timeoutMs = 200_000 } = options;
   const yunwuKey = getYunwuKey();
   if (!yunwuKey) {
     throw new Error('OpenLux API Key 未设置');
@@ -1337,7 +1339,7 @@ export async function extractImageDna(
         if (isSafariLoadFailed || lastError.message.includes('Failed to fetch')) {
           throw new Error(
             '网络请求失败（iOS Safari "Load failed"）。这通常不是 HEIC 格式问题（如果你已在系统设置 → 相机 → 格式中改为"兼容性最佳"，图片已是 JPEG）。\n\n' +
-            '这是 iPhone iOS 17+ Safari 在 POST + 大 base64 请求时的已知 bug。我们已经重试 3 次 + 压缩到 < 300KB 仍失败。\n\n' +
+            '这是 iPhone iOS 17+ Safari 在 POST + 大 base64 请求时的已知 bug。我们已经自动重试并压缩图片后仍失败。\n\n' +
             '可能的真实原因：\n' +
             '① 网络不稳定（4G/Wi-Fi 切换、信号弱时 Safari 会丢请求）→ 切换到稳定的 Wi-Fi 后重试\n' +
             '② 后端服务暂不可用 → 请稍后重试\n' +

@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { DAOTAI_WORKFLOWS, daotaiWorkflowMeta, getDefaultDaotaiWorkflow, type DaotaiWorkflowId } from '../utils/daotaiWorkflow';
 
 export interface VideoModelSettingsValue {
@@ -25,30 +25,44 @@ export function defaultSettingsForWorkflow(workflowId: DaotaiWorkflowId): VideoM
   return { workflowId, duration: 15, resolution: 0.2, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
 }
 
+// 同一页面可能有多个 useVideoModelSettings 实例（单格生视频 + 一键出片）。
+// 用一个模块级订阅保证改任意一处，其它实例立即同步，避免“设置里选的模型”和
+// “实际生视频用的模型”不一致。
+const listeners = new Set<(v: VideoModelSettingsValue) => void>();
+
+function normalizeSettings(parsed: Partial<VideoModelSettingsValue> | null): VideoModelSettingsValue {
+  if (parsed && DAOTAI_WORKFLOWS.some(w => w.id === parsed.workflowId)) {
+    const base = defaultSettingsForWorkflow(parsed.workflowId as DaotaiWorkflowId);
+    return {
+      ...base,
+      duration: Number(parsed.duration) || base.duration,
+      resolution: Number(parsed.resolution) || base.resolution,
+      targetSegs: Math.max(1, Math.min(16, Number(parsed.targetSegs) || base.targetSegs)),
+      shotsPerSeg: Math.max(1, Math.min(4, Number(parsed.shotsPerSeg) || base.shotsPerSeg)),
+      loopRoutes: Math.max(1, Math.min(16, Number(parsed.loopRoutes) || base.loopRoutes)),
+      aspectRatio: parsed.aspectRatio === '16:9' ? '16:9' : '9:16',
+    };
+  }
+  return defaultSettingsForWorkflow(getDefaultDaotaiWorkflow());
+}
+
 function readSettings(): VideoModelSettingsValue {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && DAOTAI_WORKFLOWS.some(w => w.id === parsed.workflowId)) {
-        const base = defaultSettingsForWorkflow(parsed.workflowId);
-        return {
-          ...base,
-          duration: Number(parsed.duration) || base.duration,
-          resolution: Number(parsed.resolution) || base.resolution,
-          targetSegs: Math.max(1, Math.min(16, Number(parsed.targetSegs) || base.targetSegs)),
-          shotsPerSeg: Math.max(1, Math.min(4, Number(parsed.shotsPerSeg) || base.shotsPerSeg)),
-          loopRoutes: Math.max(1, Math.min(16, Number(parsed.loopRoutes) || base.loopRoutes)),
-          aspectRatio: parsed.aspectRatio === '16:9' ? '16:9' : '9:16',
-        };
-      }
-    }
+    if (raw) return normalizeSettings(JSON.parse(raw));
   } catch {}
   return defaultSettingsForWorkflow(getDefaultDaotaiWorkflow());
 }
 
 export function useVideoModelSettings() {
   const [settings, setSettingsState] = useState<VideoModelSettingsValue>(readSettings);
+  useEffect(() => {
+    const fn = (v: VideoModelSettingsValue) => setSettingsState(v);
+    listeners.add(fn);
+    // 挂载时再读一次：其它实例可能已经改过设置。
+    setSettingsState(readSettings());
+    return () => { listeners.delete(fn); };
+  }, []);
   const update = useCallback((patch: Partial<VideoModelSettingsValue>) => {
     setSettingsState(prev => {
       let next: VideoModelSettingsValue = { ...prev, ...patch };
@@ -65,6 +79,7 @@ export function useVideoModelSettings() {
         aspectRatio: next.aspectRatio === '16:9' ? '16:9' : '9:16',
       };
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+      listeners.forEach(fn => fn(next));
       return next;
     });
   }, []);

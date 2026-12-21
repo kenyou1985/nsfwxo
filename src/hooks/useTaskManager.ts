@@ -764,7 +764,9 @@ export function useTaskManager({
       // ── 导演台 (daotai) 任务走 nsfwxo 后端专用通道，不调用 RunningHub ─────
       if (workflowType === 'daotai-img' && task.daotaiConfig) {
         inFlightRef.current.add(id);
-        submitDaotaiImage(currentApiKey, prompt, task.daotaiConfig)
+        // promptOverride：界面/历史仍用 task.prompt 原文，模型实际收到的是清洗后的版本（MOSS）。
+        const modelPrompt = task.daotaiConfig.promptOverride || prompt;
+        submitDaotaiImage(currentApiKey, modelPrompt, task.daotaiConfig)
           .then((resp) => {
             const taskId = resp.taskId;
             setTasks((prev) =>
@@ -1077,7 +1079,7 @@ export function useTaskManager({
       if (currentApiKey) {
         // 导演台 (daotai) 任务的重新生成：复用原 daotaiConfig 直接调后端
         if (task.workflowType === 'daotai-img' && task.daotaiConfig) {
-          submitDaotaiImage(currentApiKey, task.prompt, task.daotaiConfig)
+          submitDaotaiImage(currentApiKey, task.daotaiConfig.promptOverride || task.prompt, task.daotaiConfig)
             .then((resp) => {
               const taskId = resp.taskId;
               setTasks((current) =>

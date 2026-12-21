@@ -20,7 +20,8 @@ const COLORS: ColorRule[] = [
 ];
 
 const GARMENTS: { zh: string[]; en: string[]; key: string }[] = [
-  { key: 'loungewear', zh: ['休闲装', '休闲服', '家居服', '居家服', '便装', '居家便服'], en: ['loungewear', 'casual wear', 'homewear', 'lounge wear'] },
+  { key: 'loungewear', zh: ['休闲装', '休闲服', '家居服', '居家服', '便装', '居家便服', '宽松服装', '宽松衣裤', '宽松便装'], en: ['loungewear', 'casual wear', 'homewear', 'lounge wear', 'loose clothing', 'loose clothes'] },
+  { key: 'dancewear', zh: ['舞蹈服', '练功服', '体操服', '芭蕾舞裙', '芭蕾舞衣', '舞蹈衣', '紧身舞蹈服', '舞裙', '芭蕾服'], en: ['leotard', 'dancewear', 'dance bodysuit', 'unitard', 'tutu', 'ballet outfit'] },
   { key: 'yukata', zh: ['浴衣'], en: ['yukata'] },
   { key: 'kimono', zh: ['和服'], en: ['kimono'] },
   { key: 'hanfu', zh: ['汉服'], en: ['hanfu'] },
@@ -92,6 +93,57 @@ function colorInText(text: string, color: ColorRule): boolean {
   return color.zh.some((z) => text.includes(z)) || color.synonyms.some((e) => new RegExp(`\\b${e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(text));
 }
 
+// ── 性别归属：同一件衣物男女各有一套时不能互相覆盖 ────────────────────────────
+type Person = 'woman' | 'man' | 'unknown';
+
+const PERSON_RE: Array<[Person, RegExp]> = [
+  ['woman', /\b(?:woman|women|she|her|female|girl|wife|girlfriend|lady|bride)\b|女性|女人|女子|她|女孩|女友|妻子|女主|女方|女[\u4e00-\u9fff]{0,3}(?=穿|着|身|被|的|在)/g],
+  ['man', /\b(?:man|men|he|his|him|male|guy|boyfriend|husband|instructor|photographer)\b|男性|男人|男子|他|男伴|男友|丈夫|男主|男方|教练|男[\u4e00-\u9fff]{0,3}(?=穿|着|身|被|的|在)/g],
+];
+
+/** 找离 pos 最近的人物指代，判定这段衣物属于谁。只在同一子句内找，避免跨人串味。 */
+function nearestPerson(text: string, pos: number): Person {
+  // 先切出 pos 所在的子句（按标点分段），只在子句内匹配人物。
+  let start = 0;
+  let end = text.length;
+  for (let i = pos - 1; i >= 0; i--) {
+    if (/[，,。；;、\n]/.test(text[i])) { start = i + 1; break; }
+  }
+  for (let i = pos; i < text.length; i++) {
+    if (/[，,。；;、\n]/.test(text[i])) { end = i; break; }
+  }
+  const clause = text.slice(start, end);
+  const localPos = pos - start;
+  let best = Number.POSITIVE_INFINITY;
+  let who: Person = 'unknown';
+  for (const [kind, re] of PERSON_RE) {
+    for (const m of clause.matchAll(new RegExp(re.source, 'gi'))) {
+      const center = (m.index ?? 0) + m[0].length / 2;
+      const d = Math.abs(center - localPos);
+      if (d < best) { best = d; who = kind; }
+    }
+  }
+  return best <= 120 ? who : 'unknown';
+}
+
+/** 取衣物前的颜色描述；「深色夹克」这种没有具体色相的说法也保留明度。 */
+function pickDescriptor(text: string, from: number, to: number): string | undefined {
+  const chosen = pickColor(text, from, to);
+  if (chosen) {
+    // 颜色和衣物之间若夹着另一件衣物，说明这个颜色属于别人（如「浅粉色内衣 男性：深色夹克」）。
+    const gap = text.slice(chosen.pos + chosen.len, to);
+    const otherGarment = GARMENTS.some((g) =>
+      !g.en.includes(chosen.color.en[0]) &&
+      (g.zh.some((z) => gap.includes(z)) || g.en.some((e) => new RegExp(`\\b${e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(gap))),
+    );
+    if (!otherGarment) return chosen.en;
+  }
+  const win = text.slice(Math.max(0, from), Math.max(0, to));
+  if (/(?:深色|暗色|深沉的|暗沉的|暗色系|墨色)/.test(win)) return 'dark';
+  if (/(?:浅色|淡色|亮色|浅淡|素色)/.test(win)) return 'light';
+  return undefined;
+}
+
 function garmentMentioned(text: string, garment: typeof GARMENTS[number]): boolean {
   return garment.zh.some((z) => text.includes(z)) || garment.en.some((e) => new RegExp(`\\b${e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\ /g, '[ -]')}\\b`, 'i').test(text));
 }
@@ -105,41 +157,79 @@ function garmentMentioned(text: string, garment: typeof GARMENTS[number]): boole
 export function reconcileImagePromptColors(imagePrompt: string, sceneDescription?: string): string {
   if (!imagePrompt || !sceneDescription) return imagePrompt;
   let out = imagePrompt;
+  const wantSyn = COLORS.flatMap((c) => c.synonyms).sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const anyColorRun = new RegExp(
+    `\\b(?:(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby)[\\s-]+)?(?:${wantSyn})(?:[\\s-]+(?:${wantSyn})){0,2}(?:[- ]?(?:colored|toned|hued))?`,
+    'gi',
+  );
   for (const garment of GARMENTS) {
     const garmentMatches = garmentMentioned(sceneDescription, garment);
     if (!garmentMatches) continue;
-    // Find the color immediately preceding each mention of this exact garment
-    // type. Checking the whole sentence for any color would let the male's
-    // black swimsuit make the female's green bikini ambiguous.
-    const paired: string[] = [];
+    // 同一件衣物可能男女各穿一套：按“属于谁”分组，避免两人的颜色互相覆盖。
+    // 只取紧挨在衣物词前面的颜色描述（含「深色/浅色」这类没有具体色相的说法）。
+    const paired = new Map<string, Set<string>>();
     for (const zhGarment of garment.zh) {
       let from = 0;
       while (true) {
         const gi = sceneDescription.indexOf(zhGarment, from);
         if (gi < 0) break;
         const before = sceneDescription.slice(Math.max(0, gi - 14), gi).split(/[，,。；;\n]/).pop() || '';
-        // Only look after the garment up to the next clause; otherwise the next
-        // character's outfit color (e.g. “内搭黑色紧身衣”) would be paired too.
         const after = sceneDescription.slice(gi + zhGarment.length, gi + zhGarment.length + 12).split(/[，,。；;\n]/)[0];
-        const chosen = pickColor(sceneDescription, gi - before.length, gi)
+        const chosen = pickDescriptor(sceneDescription, gi - before.length, gi)
           || COLORS.map((c) => {
             const hit = c.zh.find((z) => after.includes(z));
-            return hit ? { color: c, pos: 0, len: hit.length, en: englishColor(c, COLOR_MODS.includes(hit[0]) ? hit[0] : '') } : undefined;
+            return hit ? englishColor(c, COLOR_MODS.includes(hit[0]) ? hit[0] : '') : undefined;
           }).find(Boolean);
-        if (chosen) paired.push(chosen.en);
+        if (chosen) {
+          const who = nearestPerson(sceneDescription, gi);
+          const key = who === 'unknown' ? '_' : who;
+          if (!paired.has(key)) paired.set(key, new Set());
+          paired.get(key)!.add(chosen);
+        }
         from = gi + zhGarment.length;
       }
     }
-    const unique = Array.from(new Set(paired));
-    if (unique.length !== 1) continue;
-    const wanted = unique[0];
+    if (paired.size === 0) continue;
+    // 有性别归属时按人分别纠正；都没有归属时退回全局唯一色。
+    const groups = Array.from(paired.entries());
+    const global = new Set(groups.flatMap(([, s]) => Array.from(s)));
+    const wantedList: Array<{ color: string; owner: string }> = groups.length === 1 && global.size === 1
+      ? [{ color: Array.from(global)[0], owner: groups[0][0] }]
+      : groups.filter(([, s]) => s.size === 1).map(([owner, s]) => ({ color: Array.from(s)[0], owner }));
     const garmentPhrase = garment.en.map((g) => g.replace(/\s+/g, '[ -]')).join('|');
-    const wantSyn = COLORS.flatMap((c) => c.synonyms).sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-    const colorWord = `(?:${wantSyn})`;
-    // Also consume a leading brightness modifier ("light gray" → "dark gray") so
-    // the outline's 深灰/浅灰 distinction is never silently dropped.
-    const re = new RegExp(`\\b(?:(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby)[\\s-]+)?${colorWord}(?:[\\s-]+${colorWord}){0,2}(?:[- ]?(?:colored|toned|hued))?(?=\\s+(?:[a-z0-9-]+\\s+){0,2}(?:${garmentPhrase})\\b)`, 'gi');
-    out = out.replace(re, wanted);
+    // 衣物前允许 0-2 个修饰词，但它们不能是颜色词：否则
+    // 「pink silk dress … dark gray jacket」会把深灰夹克的颜色改到粉色裙子上。
+    const garmentLookahead = new RegExp(`\\s+(?:(?!${_EN_COLOR_TOKEN}\\b)(?!${_EN_COLOR_MOD}\\b)[a-z0-9-]+\\s+){0,2}(?:${garmentPhrase})\\b`, 'i');
+    for (const { color: wanted, owner } of wantedList) {
+      const modifierOnly = wanted === 'dark' || wanted === 'light';
+      // 每次只改一处，避免把另一人的同款衣物也一起改色。
+      let guard = 0;
+      while (guard++ < 6) {
+        let done = false;
+        out = out.replace(anyColorRun, (m, offset: number) => {
+          if (done) return m;
+          // 只在同一子句内找衣物：否则「white fluorescent lighting. black catsuit」
+          // 会把灯光改成黑色（颜色和衣物跨句被当成了同一件）。
+          const rest = out.slice(offset + m.length).split(/[.;!?。；！？\n]/)[0];
+          if (!garmentLookahead.test(rest)) return m;
+          // 颜色必须属于同一个人：「深灰夹克」的深灰不能改到「粉色丝裙」上。
+          if (owner !== 'unknown') {
+            const who = nearestPerson(out, offset);
+            if (who !== 'unknown' && who !== owner) return m;
+          }
+          done = true;
+          if (!modifierOnly) return wanted;
+          // 只有明度修饰时：保留原有色相但换掉明度，避免出现 "dark white"。
+          const words = m.trim().split(/[\s-]+/);
+          const hue = words.find((w) => !/^(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby|colored|toned|hued)$/i.test(w));
+          if (!hue) return wanted;
+          // 白色/浅色系跟「深色」冲突，直接换成纯修饰，别拼出 "dark white"。
+          if (/^(?:white|ivory|cream|pearl|off-white|ivory-cream)$/i.test(hue)) return wanted;
+          return `${wanted} ${hue}`;
+        });
+        if (!done) break;
+      }
+    }
   }
   return norm(out);
 }
@@ -156,6 +246,68 @@ function nearestColorForGarment(text: string, garment: typeof GARMENTS[number]):
   return undefined;
 }
 
+/**
+ * 从同一主题的全部分镜描述里汇总人物服装，按「性别 + 衣物品类」多数表决。
+ * 单个分镜被 LLM 写错颜色（大纲深色夹克 → 某格白色）时，多数票仍是正确颜色，
+ * 不会让一格错色覆盖整套服装。
+ */
+export function deriveWardrobeFromPanels(sceneTexts: string[]): string {
+  const votes = new Map<string, Map<string, number>>();
+  const zhNoun = new Map<string, string>();
+  for (const text of sceneTexts) {
+    if (!text) continue;
+    for (const garment of GARMENTS) {
+      for (const zhGarment of garment.zh) {
+        let from = 0;
+        while (true) {
+          const gi = text.indexOf(zhGarment, from);
+          if (gi < 0) break;
+          const before = text.slice(Math.max(0, gi - 14), gi).split(/[，,。；;\n]/).pop() || '';
+          const chosen = pickDescriptor(text, gi - before.length, gi);
+          if (chosen) {
+            const who = nearestPerson(text, gi);
+            const key = `${who}|${garment.key}`;
+            if (!votes.has(key)) votes.set(key, new Map());
+            const bucket = votes.get(key)!;
+            bucket.set(chosen, (bucket.get(chosen) || 0) + 1);
+            if (!zhNoun.has(key)) zhNoun.set(key, zhGarment);
+          }
+          from = gi + zhGarment.length;
+        }
+      }
+    }
+  }
+  // 英文颜色/明度 → 中文，保证输出的是可直接解析的中文服装串。
+  const colorZh = (en: string): string => {
+    if (en === 'dark') return '深色';
+    if (en === 'light') return '浅色';
+    for (const c of COLORS) {
+      if (c.en.some((e) => en === e || en.endsWith(` ${e}`))) {
+        const mod = en.startsWith('dark ') ? '深' : en.startsWith('light ') ? '浅' : '';
+        return `${mod}${c.zh.find((z) => !COLOR_MODS.includes(z[0])) || c.zh[0]}`;
+      }
+    }
+    return en;
+  };
+  const pick = (who: string): string[] => {
+    const items: string[] = [];
+    for (const [key, bucket] of votes) {
+      const [owner] = key.split('|');
+      if (owner !== who) continue;
+      const winner = Array.from(bucket.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+      if (!winner) continue;
+      items.push(`${colorZh(winner)}${zhNoun.get(key) || ''}`);
+    }
+    return items;
+  };
+  const female = pick('woman');
+  const male = pick('man');
+  const parts: string[] = [];
+  if (female.length) parts.push(`女性：${female.join('、')}`);
+  if (male.length) parts.push(`男性：${male.join('、')}`);
+  return parts.join('  ');
+}
+
 // 生成 wardrobe hint 时优先使用的通用英文名，避免「制服 → flight suit」这类
 // 过于具体、和画面不符的叫法。
 const PREFERRED_EN_NAME: Record<string, string> = {
@@ -165,7 +317,7 @@ const PREFERRED_EN_NAME: Record<string, string> = {
   yukata: 'yukata', hanfu: 'hanfu', hat: 'hat', scarf: 'scarf', gloves: 'gloves',
   mask: 'mask', apron: 'apron', cape: 'cape', bodysuit: 'bodysuit',
   bikini: 'bikini', swimsuit: 'swimsuit', tulle: 'tulle', towel: 'towel',
-  loungewear: 'loungewear',
+  loungewear: 'loungewear', dancewear: 'leotard',
 };
 
 function englishWardrobeParts(wardrobe: string): Map<string, string> {
@@ -212,6 +364,11 @@ const GARMENT_FAMILY: Record<string, string> = {
 // ── 英文侧：剔除大纲里没有的衣物 ──────────────────────────────────────────────
 const _EN_COLOR_TOKEN = '(?:' + COLORS.flatMap((c) => c.synonyms).sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '[ -]')).join('|') + ')';
 const _EN_COLOR_MOD = '(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby)'
+// 只允许「颜色 + 少量款式词」做前缀：之前用 [a-z]+ 会把
+// "so the suit parts" 里的 "so the" 一起吃进匹配，删衣物时把句子主干也删了。
+const _EN_STYLE_WORD = '(?:tight|sleek|glossy|sheer|lace|leather|latex|silk|satin|skimpy|short|long|mini|high|low|form-fitting)';
+// 单独出现、且前面是 "the" 的泛称，多半是在回指前面那件衣服（"so the suit parts"）。
+const GENERIC_ANAPHOR_RE = /^(?:suit|outfit|garment|clothing|dress|uniform|top|bottom)s?$/i;
 /**
  * Remove English garment phrases that the outline wardrobe does not contain and
  * make the outline wardrobe authoritative. The outline is extracted from the
@@ -232,20 +389,149 @@ function stripOffOutlineGarments(imagePrompt: string, anchor: string): string {
     const noun = en.replace(/\s+/g, '[ -]');
     // color run (0-2 descriptors) + optional style words + garment noun
     const re = new RegExp(
-      `\\b(?:(?:${_EN_COLOR_MOD}|${_EN_COLOR_TOKEN})[\\s-]+){0,3}(?:[a-z]+[\\s-]+){0,2}${noun}s?\\b`,
+      `\\b(?:(?:${_EN_COLOR_MOD}|${_EN_COLOR_TOKEN})[\\s-]+){0,3}(?:${_EN_STYLE_WORD}[\\s-]+){0,2}${noun}s?\\b`,
       'gi',
     );
-    out = out.replace(re, ' ');
+    out = out.replace(re, (...args) => {
+      const match = args[0] as string;
+      const offset = args[args.length - 2] as number;
+      // 命中词可能是某个「允许保留」的更长衣物的组成部分：
+      // "the suit parts" 里的 suit 属于允许的 catsuit，不能删（否则句子变成 "the chest parts"）。
+      const before = out.slice(Math.max(0, offset - 24), offset);
+      const after = out.slice(offset + match.length, offset + match.length + 24);
+      const insideAllowed = Array.from(allowedKeys).some((k) => k.length > key.length && (
+        new RegExp(`${k}\\s*$`, 'i').test(before) || new RegExp(`^\\s*${k}`, 'i').test(after)
+      ));
+      if (insideAllowed) return match;
+      // 泛称回指：同一句里前面已经写过允许保留的衣物（"black catsuit ... so the suit parts"），
+      // 这里的 suit 是在指那件紧身衣，删掉会把句子主干一起删掉。
+      const sentenceStart = Math.max(
+        ...['.', ';', '!', '?', '。', '；', '！', '？', '\n'].map((ch) => out.lastIndexOf(ch, offset - 1)),
+        -1,
+      ) + 1;
+      const head = out.slice(sentenceStart, offset).toLowerCase();
+      const bareAnaphor = GENERIC_ANAPHOR_RE.test(match.trim())
+        && /\bthe\s*$/i.test(before)
+        && Array.from(allowedKeys).some((k) =>
+          GARMENTS.find((g) => g.key === k)?.en.some((n) => head.includes(n.toLowerCase())),
+        );
+      if (bareAnaphor) return match;
+      return ' ';
+    });
   }
   // 清理被删掉衣物后留下的空洞：「a woman in a, massage room」→「a woman, massage room」。
   out = out
     .replace(/(?:\b(?:in|wearing|with|of|and|a|an|the)\s+)+(?=,)/gi, '')
     .replace(/,\s*,+/g, ',');
+  // 删完衣物后残留的悬空短语：「she adjusts her cap」→「she adjusts her [.]」，
+  // 「the man is still wearing his shirt」→「the man is still wearing his」。
+  out = out
+    .split(/(?<=[,;.])\s+/)
+    .filter((clause) => !/\b(?:is|are|remains?|stays?)\s+(?:still\s+)?(?:wearing|in|dressed\s+in)\s*(?:his|her|their|the|a|an)?\s*[,.;]?\s*$/i.test(clause))
+    .join(' ')
+    .replace(/\b(wearing|wears|in|dons|dressed in|clad in)\s+(?:his|her|their|the|a|an)\b(?=[,.;]|$)/gi, '')
+    .replace(/\b(his|her|their)\b(?=\s*[,.;]|$)/gi, '')
+    .replace(/,\s*(?=[.;])/g, '')
+    .replace(/,\s*(?=[A-Z][a-z])/g, '. ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[,;]\s*$/, '');
   return norm(out.replace(/\s{2,}/g, ' ').replace(/\s+([,.;])/g, '$1').replace(/^[\s,;.]+/, ''));
 }
 
 function englishWardrobeHint(wardrobe: string): string {
   return Array.from(englishWardrobeParts(wardrobe).values()).join(', ');
+}
+
+/**
+ * 拆分「颜色 + 衣物」：'dark gray loungewear' → { color: 'dark gray', noun: 'loungewear' }。
+ * 颜色可能带明度修饰（dark/light…），按词逐个判断。
+ */
+function splitWardrobePart(part: string): { color: string; noun: string } {
+  const words = part.trim().split(/\s+/).filter(Boolean);
+  const MODS = /^(?:light|dark|deep|pale|bright|soft|pastel|dusty|jet|royal|hot|neon|sky|forest|wine|baby)$/i;
+  let i = 0;
+  while (i < words.length - 1) {
+    const w = words[i].toLowerCase();
+    const isColor = MODS.test(w) || COLORS.some((c) => c.synonyms.some((s) => s.toLowerCase() === w));
+    if (!isColor) break;
+    i++;
+  }
+  return { color: words.slice(0, i).join(' '), noun: words.slice(i).join(' ') };
+}
+
+/**
+ * 大纲里写明了颜色的衣物，必须真的出现在图片提示词里。
+ * reconcileImagePromptColors 只能改写「已有颜色」的衣物短语；当提示词只写了
+ * “the woman's clothing” 这种泛称、或者干脆没提这件衣服时，模型就自由发挥，
+ * 同一套衣服在不同分镜里变成粉色 / 白色 / 米色。这里补上缺失的颜色和品类。
+ */
+export function enforceWardrobeColors(imagePrompt: string, wardrobe: string): string {
+  if (!imagePrompt || !wardrobe) return imagePrompt;
+  const parts = englishWardrobeParts(wardrobe);
+  if (parts.size === 0) return imagePrompt;
+  // 已经写明全裸的人不要再补衣服：否则会出现「全裸的男性审讯官…穿着深灰色便装」。
+  const bothNude = /\bboth\b[^.;]{0,24}\b(?:fully\s+)?nude\b|\b(?:two|both)\s+(?:people|characters)\b[^.;]{0,20}\bnude\b/i.test(imagePrompt);
+  const nudeState = (who: 'male' | 'female'): boolean => {
+    if (bothNude) return true;
+    const person = who === 'male' ? '(?:male|man|men|he|his|him)' : '(?:female|woman|women|she|her)';
+    return new RegExp(`(?:the\\s+)?(?:adult\\s+|fully\\s+)?${person}\\b[^.;]{0,40}?\\b(?:fully\\s+|completely\\s+)?(?:nude|naked|topless)\\b`, 'i').test(imagePrompt)
+      || new RegExp(`\\b(?:fully\\s+|completely\\s+)?(?:nude|naked)\\s+(?:adult\\s+)?${person}\\b`, 'i').test(imagePrompt);
+  };
+  let out = imagePrompt;
+  const missing: string[] = [];
+  for (const [key, part] of parts) {
+    if (key.startsWith('male-') && nudeState('male')) continue;
+    if (key.startsWith('female-') && nudeState('female')) continue;
+    const { color, noun } = splitWardrobePart(part);
+    if (!color || !noun) continue;
+    const baseKey = key.replace(/^(?:male|female)-/, '');
+    const own = GARMENTS.find((g) => g.key === baseKey);
+    const family = GARMENT_FAMILY[baseKey] || baseKey;
+    // 同一件衣物的不同叫法（catsuit / bodysuit / jumpsuit）都算已存在：
+    // 否则提示词里已经有 "black catsuit" 时还会再补一条 "black bodysuit"，
+    // 模型会当成两件衣服，或者把「拉链拉开露出皮肤」写得更混乱。
+    // 先匹配同一衣物品类，找不到再退到同族（dress / skirt、robe / pajamas）。
+    const ownNouns = own?.en || [];
+    const familyNouns = GARMENTS.filter((g) => (GARMENT_FAMILY[g.key] || g.key) === family).flatMap((g) => g.en);
+    const lower = out.toLowerCase();
+    const findFirst = (names: string[]) => names
+      .map((n) => ({ n, i: lower.indexOf(n.toLowerCase()) }))
+      .filter((x) => x.i >= 0)
+      .sort((a, b) => a.i - b.i)[0];
+    const hit = findFirst(ownNouns) || findFirst(familyNouns);
+    if (hit) {
+      // 颜色可能出现在「black tight infiltration catsuit」这样隔了好几个修饰词的位置，
+      // 只在紧邻 24 字符内判断会重复插入 "black"。回看到子句起点。
+      const clauseStart = Math.max(
+        ...['.', ',', ';', '，', '。', '；', '\n'].map((ch) => lower.lastIndexOf(ch, hit.i - 1)),
+        -1,
+      ) + 1;
+      const before = lower.slice(clauseStart, hit.i);
+      const hue = color.split(/\s+/).pop()!.toLowerCase();
+      // 颜色在同一子句里已经修饰过这件衣物就不动；否则补上。
+      if (!new RegExp(`\\b${hue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(before)) {
+        out = `${out.slice(0, hit.i)}${color} ${out.slice(hit.i)}`;
+      }
+      continue;
+    }
+    missing.push(`${color} ${noun}`);
+  }
+  if (missing.length) {
+    const phrase = missing.join(' and ');
+    const generic = /\b(?:clothing|clothes|outfit|attire|garments?)\b/i;
+    if (generic.test(out)) {
+      let first = true;
+      out = out.replace(new RegExp(generic.source, 'gi'), () => {
+        if (first) { first = false; return phrase; }
+        return '';
+      });
+    } else if (/\bwearing\b/i.test(out)) {
+      out = out.replace(/\bwearing\b/i, (m) => `${m} ${phrase},`);
+    } else {
+      out = `${out.replace(/[,\s]+$/, '')}, wearing ${phrase}`;
+    }
+  }
+  return norm(out.replace(/\s{2,}/g, ' ').replace(/\s+([,.;])/g, '$1'));
 }
 
 /**
@@ -290,6 +576,51 @@ export function stripStoryboardLayoutText(prompt: string): string {
 }
 
 /**
+ * 服装状态是描述性说明，不是画面：同一段里已经写「全裸 / 露出皮肤 / 拉开衣服」，
+ * 又补一句「still wearing ...」会让 krea2 / moss 在裸体和穿衣之间摇摆
+ * （典型：画面全裸，提示词却写着“仍穿着未拉开的紧身衣”）。
+ * 这里只在确有冲突时删掉那句状态说明，正常的前戏穿衣描述不受影响。
+ */
+const EXPOSED_STATE_RE = /\b(?:fully|completely)\s+nude\b|\bnaked\b|\btopless\b|\bbare[- ](?:breasts?|chest|skin)\b|\bbreasts?\s+(?:are\s+)?(?:bare|exposed)\b|\bexposed\s+(?:breasts?|chest|skin)\b|\b(?:suit|dress|shirt|top|robe|gown|uniform|bodysuit|catsuit|jacket)\s+(?:parts?|opens?|opened|splits?|split)\b|\breveals?\b[^.;]{0,40}?\b(?:skin|chest|breasts?|nipples?)\b/i;
+const STILL_WEARING_RE = /\b(?:still|remains?|keeps?)\s+(?:wearing|in)\b|\bstays?\s+(?:fully\s+)?dressed\b|\bis\s+still\s+(?:fully\s+)?dressed\b/i;
+const OPENING_GARMENT_RE = /\b(?:unzipping|unzipped|opening|opened|parted|parting|pulled[- ]down|slipping off|half[- ]removed|torn)\b/i;
+
+export function stripContradictoryClothingState(prompt: string): string {
+  if (!prompt) return prompt;
+  const sentences = prompt.split(/(?<=[.!?。！？])\s+/);
+  const exposed = new Set<Person>();
+  const out: string[] = [];
+  for (const sentence of sentences) {
+    if (EXPOSED_STATE_RE.test(sentence)) {
+      const re = new RegExp(EXPOSED_STATE_RE.source, 'gi');
+      for (const m of sentence.matchAll(re)) exposed.add(nearestPerson(sentence, m.index ?? 0));
+    }
+    if (!STILL_WEARING_RE.test(sentence)) { out.push(sentence); continue; }
+    // 按子句处理：只删掉自相矛盾的那一句状态说明。
+    const clauses = sentence.split(/(?<=[,;，；])\s*/);
+    const kept = clauses.filter((clause) => {
+      if (!STILL_WEARING_RE.test(clause)) return true;
+      const at = clause.search(STILL_WEARING_RE);
+      const who = nearestPerson(clause, at);
+      // 1) 描述的是正在被解开/脱下的衣服 → 无论人物都矛盾
+      if (OPENING_GARMENT_RE.test(clause.slice(at))) return false;
+      // 2) 同一人（或全局的「两人都裸露」）已经写成裸露状态 → 矛盾
+      if (exposed.has(who) || exposed.has('unknown')) return false;
+      return true;
+    });
+    if (kept.length === 0) continue;
+    let joined = kept.map((c) => c.trim()).join(' ')
+      .replace(/\s{2,}/g, ' ').trim();
+    // 删掉的是句尾子句时，前一句会留下悬空的逗号：「tense, Medium close-up」
+    if (kept.length < clauses.length && /[,;，；]$/.test(joined)) {
+      joined = joined.replace(/[,;，；]+$/, '.').replace(/^([a-z])/, (m) => m.toUpperCase());
+    }
+    if (joined) out.push(joined);
+  }
+  return norm(out.join(' ').replace(/\s+([,.;])/g, '$1'));
+}
+
+/**
  * Use the theme overview's wardrobe string as the default wardrobe source, but
  * the panel's Chinese scene description is the authoritative source for every
  * panel image prompt: its colors win over both the LLM's English prompt and the
@@ -300,6 +631,9 @@ export function applyThemeWardrobeAnchor(imagePrompt: string, themeWardrobe?: st
   if (!imagePrompt) return imagePrompt;
   const anchor = (themeWardrobe || '').replace(/\s+/g, ' ').trim();
   let out = norm(stripStoryboardLayoutText(imagePrompt));
+  // 先解决自相矛盾的服装状态（“已裸露” + “仍穿着”），再做颜色/衣物对齐，
+  // 否则被删掉的那件衣服还会被 enforceWardrobeColors 重新补回去。
+  out = stripContradictoryClothingState(out);
   if (anchor) {
     // 大纲服装是唯一权威：先剔除大纲里没有的衣物，再把颜色强制拉回大纲。
     // 分镜自己的中文描述不允许覆盖大纲，否则同一套衣服会一格白一格红。
@@ -310,6 +644,8 @@ export function applyThemeWardrobeAnchor(imagePrompt: string, themeWardrobe?: st
   if (!anchor) return out;
   // 场景那一步之后再对齐一次大纲，场景只能补大纲没提到的衣物。
   out = reconcileImagePromptColors(out, anchor);
+  // 大纲写明的颜色如果提示词里根本没有，补进去（避免模型自由发挥换色）。
+  out = enforceWardrobeColors(out, anchor);
   // 不再往提示词里追加 "Wardrobe anchor (authoritative): ... Keep these garments..."
   // 这类说明性文字：它是给模型看的 meta 指令，不是画面描述，用户明确要求
   // 线性分镜只输出正常的图片提示词。颜色/衣物对齐已经在上面静默完成。

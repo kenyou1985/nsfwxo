@@ -2,11 +2,13 @@ import { getDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 import { normalizeKrea2Prompt } from '../utils/krea2Prompt';
+import { normalizeMossPrompt } from '../utils/mossPrompt';
 import { applyThemeWardrobeAnchor, deriveWardrobeFromPanels } from '../utils/imagePromptColor';
 import { canonicalizeH3 } from '../utils/h3Canonical';
 import { normalizeH3Script, normalizeDialogueSpeakers, normalizeH3PromptStructure, isModelRefusal, stripModelRefusal, stripOrphanSpeech } from '../utils/h3ScriptNormalizer';
 import { selfCheckH3Prompt } from '../utils/h3SelfCheck';
 import { enforceH3LogicSelfCheck, type H3FixedPositionConstraint, type H3FinishKind } from '../utils/h3LogicSelfCheck';
+import { buildForcedThemeH3Shots, forcedThemeMaleRoster, forcedThemeSceneLocs, isForcedThemeMultiMan, matchForcedTheme } from '../utils/forcedThemeH3';
 
 const H3_SEX_FILLERS = [
   'He keeps their bodies joined and moves with her in the same position.',
@@ -49,6 +51,8 @@ import {
   PromptResult,
 } from '../services/promptApi';
 import { submitDaotaiVideo, pollDaotaiTask } from '../services/daotai';
+import { useVideoModelSettings } from '../components/VideoModelSettings';
+import { getBackendUrl } from '../services/storage';
 import { recoverTaskVideo } from '../services/videoRecovery';
 import { publishExternalVideoTask } from '../services/videoTaskBridge';
 import { VIDEO_POSE_PRESETS } from '../data/presetPoses';
@@ -168,6 +172,37 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+type RandomVideoState = {
+  loading: boolean;
+  url?: string;
+  urls?: string[];
+  error?: string;
+  startTime?: number;
+  /** RunningHub 平台主任务 ID（与 RunningHub 后台任务列表一致，不是内部 job.id） */
+  taskId?: string;
+  /** 本次提交对应的全部 RunningHub 平台任务 ID */
+  taskIds?: string[];
+};
+
+/**
+ * 从导演台查询结果里提取 RunningHub 平台任务 ID。
+ * 后端 `taskId` 在尚未提交到平台时是内部 job.id，只有
+ * `platform_task_ids`（或明显不同于内部 id 的平台雪花 ID）才对应用户在
+ * RunningHub 后台看到的“任务 ID”。
+ */
+function extractPlatformTaskIds(
+  data: { taskId?: string; platform_task_ids?: string[] },
+  internalTaskId?: string,
+): string[] {
+  const full = Array.isArray(data.platform_task_ids)
+    ? data.platform_task_ids.map(String).filter(Boolean)
+    : [];
+  if (full.length) return Array.from(new Set(full));
+  const tid = data.taskId ? String(data.taskId) : '';
+  if (!tid || (internalTaskId && tid === internalTaskId)) return [];
+  return /^\d{15,22}$/.test(tid) ? [tid] : [];
+}
+
 type InlinePendingVideo = { taskId: string; promptKey: string; idx: number; startTime: number };
 const INLINE_VIDEO_PENDING_KEY = 'nsfwxo_inline_video_pending_v1';
 
@@ -186,13 +221,17 @@ function removeInlinePending(taskId: string): void {
 }
 
 const INLINE_VIDEO_DONE_KEY = 'nsfwxo_inline_video_done_v1';
-function readInlineDone(): Record<string, string> {
+type InlineDoneMeta = { url: string; taskId?: string; taskIds?: string[] };
+function readInlineDone(): Record<string, string | InlineDoneMeta> {
   try { return JSON.parse(localStorage.getItem(INLINE_VIDEO_DONE_KEY) || '{}'); } catch { return {}; }
 }
-function saveInlineDone(promptKey: string, url: string): void {
+function saveInlineDone(promptKey: string, url: string, taskIds?: string[]): void {
   try {
     const map = readInlineDone();
-    map[promptKey] = url;
+    const ids = taskIds?.filter(Boolean);
+    map[promptKey] = ids && ids.length
+      ? { url, taskId: ids[0], taskIds: Array.from(new Set(ids)) }
+      : url;
     const keys = Object.keys(map);
     if (keys.length > 40) for (const k of keys.slice(0, keys.length - 40)) delete map[k];
     localStorage.setItem(INLINE_VIDEO_DONE_KEY, JSON.stringify(map));
@@ -299,24 +338,44 @@ async function submitPromptImageTask(args: {
   themeTitle?: string;
   panelNumber?: number;
 }): Promise<string> {
-  const taskPrompt = args.taskPrompt ?? args.prompt;
+  // 生图模型只吃英文：中英混排时中文尾句会压过英文 tag，生成结果和提示词对不上。
+  // 所有调用方（智能扩写 / 智能分镜 / 线性分镜）统一在这里收敛，不用各自处理。
+  const englishPrompt = stripChineseForImagePrompt(args.prompt);
+  const taskPrompt = stripChineseForImagePrompt(args.taskPrompt ?? args.prompt);
   if (isImg2ImgImageChoice(args.imageModel)) {
     if (!args.refUrl) {
       throw new Error('单图/多图编辑需要参考图，请先开启数字人锚定并选择角色');
     }
-    const nodes = buildImg2ImgNodeList({ prompt: args.prompt, imagePath: args.refUrl, aspectRatio: args.aspectRatio });
+    const nodes = buildImg2ImgNodeList({ prompt: englishPrompt, imagePath: args.refUrl, aspectRatio: args.aspectRatio });
     return args.taskManager.addTask('img2img', nodes, taskPrompt, WORKFLOW.IMAGE_TO_IMAGE, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber);
   }
   if (args.imageModel === 'official') {
-    const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(args.prompt), workflowId: WORKFLOW.KREA2 });
+    const nodes = buildTxt2ImgNodeList({ ...buildUnifiedTxt2ImgOptions(englishPrompt), workflowId: WORKFLOW.KREA2 });
     return args.taskManager.addTask('txt2img', nodes, taskPrompt, WORKFLOW.KREA2, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber);
   }
   return args.taskManager.addTask('daotai-img', [], taskPrompt, undefined, undefined, args.storyboardInfo, args.source, args.themeTitle, args.panelNumber, {
     model: daotaiModelForImageChoice(args.imageModel),
+    // MOSS 吃纯 tag/自然语言：去掉 Krea2 风格的 [ANCHOR] 与 "no nudity" 之类
+    // 互相打架的安全宣言，否则露骨动作会被模型忽略。
+    ...(args.imageModel === 'moss' ? { promptOverride: normalizeMossPrompt(englishPrompt) } : {}),
     ratio: promptImageRatio(args.aspectRatio),
     batch: 2,
     refs: args.refUrl ? [args.refUrl] : [],
   });
+}
+
+/**
+ * Identity anchor for the digital-human reference image.
+ *
+ * Written in English on purpose: image models (MOSS / Krea2) read English
+ * prompts, and a Chinese directive at the head of the prompt was overriding the
+ * English scene tags. It only constrains identity, never pose or framing, so it
+ * cannot fight the panel's shooting angle.
+ */
+function buildDigitalHumanAnchor(gf: GirlfriendPreset): string {
+  const charId = gf.id.toUpperCase().slice(0, 4);
+  const who = gf.gender === 'male' ? '22-year-old man' : '22-year-old woman';
+  return `[IDENTITY LOCK] Keep the exact face of the ${who} in the reference image (ID:${charId}): same facial features, face shape, eyes, nose, lips, hairstyle, skin tone and body proportions; no face alteration; natural, fluid pose. Ultra HD 8K, photorealistic detail, fine skin texture, no distortion, no blur, no clipping.`;
 }
 
 function PromptImageModelControls({ imageModel, setImageModel, img2imgAspectRatio, setImg2imgAspectRatio }: {
@@ -385,6 +444,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { buildTxt2ImgNodeList } from '../utils/txt2imgNodeBuilder';
 import type { QueuedTask, TabType, NodeInfo } from '../types';
 import { withQualityBoost, sanitizePromptForClip } from '../constants';
+import { stripChineseForImagePrompt } from '../utils/promptLanguage';
 import { WORKFLOW, getWorkflowFormat, uploadImage, ensureDataUrl } from '../services/runninghub';
 import { buildUnifiedTxt2ImgOptions } from '../utils/txt2imgDefaults';
 
@@ -1657,6 +1717,16 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   const _exposedFirstFrame = _firstFrame.exposed;
   const _bothNudeFirstFrame = _firstFrame.bothNude;
   const _firstFrameAct = detectImageFirstFrameSexAct(src);
+  // 10 个新增的「强制凌辱」主题：H3 分镜必须使用主题专属的地点、服装、道具与行为链，
+  // 不能落回通用的 doggy/cowgirl 轮换模板。主题名由随机抽卡结果的 theme 显式传入。
+  const _forcedShots = buildForcedThemeH3Shots(themeHint, shotCount, {
+    state: (_firstFrame.state === 'clothed' || _firstFrame.state === 'partial' || _firstFrame.state === 'nude')
+      ? _firstFrame.state
+      : (_fullyNudeFirstFrame ? 'nude' : (_partiallyNudeFirstFrame || _exposedFirstFrame) ? 'partial' : 'clothed'),
+    firstAct: _firstFrameAct,
+    r18: adult,
+  });
+  if (_forcedShots) return _forcedShots;
   const _facialFirstFrame = _firstFrameAct === 'facial';
   const _femaleOralFirstFrame = _firstFrameAct === 'female_oral';
   const _maleOralFirstFrame = _firstFrameAct === 'male_oral';
@@ -2619,7 +2689,31 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   // 任何拒写（含“混合拒写”：一部分拒写 + 一部分占位）都整体判失败，
   // 不再剥离后继续输出，避免拒写/占位文本混进最终提示词。
   if (isModelRefusal(script)) return '';
-  script = unifySingleMale(sanitizeAgeTerms(script)).replace(/\bAn man\b/g, 'A man').replace(/\ban man\b/g, 'a man');
+  const _rawScript = sanitizeAgeTerms(script);
+  const _forcedProfile = matchForcedTheme(themeHint);
+  const _forcedTheme = !!_forcedProfile;
+  const _forcedMultiMan = _forcedTheme && isForcedThemeMultiMan(themeHint);
+  // Multi-man group acts are intentional in coercive stories. Detect them
+  // before unifySingleMale() so "two other adult men", "another man", etc.
+  // are not silently rewritten into a single male participant.
+  const _themeScriptText = `${_rawScript}\n${themeHint}`;
+  const _multiManCue = _forcedMultiMan || /(?:\b(?:two|three|four|2|3|4)\s+other\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males)\b|\b(?:two|three|four|2|3|4)\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males|guests|creditors|abductors|attackers|collectors)\b|\b(?:another|other|several|multiple)\s+(?:adult\s+)?men\b|\b(?:group of|gang of)\s+(?:\d+\s+)?(?:men|adult men)\b|\bgangbang\b|\bgroup sex\b|(?:两名|两个|两名以上|数名|多名|三名|四名|几个|一群|其他|另外)[^。；，]{0,8}(?:成年)?(?:男人|男性|男子|男人们|宾客|债主|打手|劫匪|绑匪|同伙)|轮奸|轮辱|轮暴|轮流)/i.test(_themeScriptText);
+  const _coerciveCue = _forcedTheme || detectFramework(_rawScript, hasMan) === 'coercive' || /(?:drugged|chloroform|unconscious|limp|abduct|kidnap|held down|pinned|restrain|restrained|bound|kidnapped|tied up|forced|coerc|non-consensual|rape|gangbang|迷药|下药|迷醉|昏迷|无力|绑架|拘禁|禁锢|捆绑|强暴|强奸|强迫|胁迫|轮奸|轮辱)/i.test(_themeScriptText);
+  // Keep every explicitly multi-man group scene multi-man, including
+  // consensual group acts: unifySingleMale() must never collapse named extra
+  // participants into one man. The framework itself still follows coercion
+  // cues, so consensual group scenes are not relabelled as coercive.
+  const _activeMultipleMen = _multiManCue;
+  script = (_activeMultipleMen ? _rawScript : unifySingleMale(_rawScript)).replace(/\bAn man\b/g, 'A man').replace(/\ban man\b/g, 'a man');
+  // 全局硬上限：任何剧本（含轮辱/多人设定）不得超过 2 名成年男性。
+  if (_activeMultipleMen) {
+    script = script
+      .replace(/\b(?:three|four|3|4)\s+(other\s+)?(?:[a-z-]+\s+){0,2}(adult\s+)?(men|males|guests|creditors|abductors|attackers|collectors|gang members|thugs)\b/gi, 'two adult men')
+      .replace(/\bthe\s+third\s+(?:(?:[a-z-]+\s+){0,2})(?:adult\s+)?(man|male|creditor|abductor|attacker|collector|gang member|thug|guest)\b/gi, 'the second adult man')
+      .replace(/\b(?:three|four|3|4)\s+adult\s+men\b/gi, 'two adult men')
+      .replace(/(?:三名|三个|四名|四个|数名|多名|一群)(?:成年)?(?:男人|男性|男子|男人们|宾客|债主|打手|劫匪|绑匪|同伙)/g, '两名成年男性')
+      .replace(/第三个(?:成年)?(?:男人|男性|男子|债主|打手|劫匪|绑匪|同伙|宾客)/g, '第二名成年男性');
+  }
   // 场景检测同时看“剧本 + 用户主题”，避免 LLM 漏写小黑屋/室内导致场景只停在巷子。
   // 主题优先：主题本身给出 ≥2 个地点时，场景链只用主题，避免剧本里的 street/road 抢走“最终地点”。
   const _imageRaw = isImageLikePrompt(script) ? script : (isImageLikePrompt(themeHint) ? themeHint : '');
@@ -2638,7 +2732,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   // 单图视频以画面文字里的真实参与者为准：有明确男性 actor 时，dildo/strap-on 等玩具词不能把场景强制成 solo。
   const _imageSolo = !!_imageSrc && !_imageTwoWomenCue && !_imageHasManCue;
   // 单图视频以图片文本的真实人物为准：单女画面一律 solo，不因性感服装补男性；两女或明确男性才走双人。
-  if (_imageSrc) hasMan = _imageTwoWomenCue ? false : !_imageSolo;
+  if (_imageSrc) hasMan = _forcedTheme ? true : (_imageTwoWomenCue ? false : !_imageSolo);
   const shots = _imageSrc
     ? expandImagePromptToShots(_imageSrc, shotCount, hasMan, _imageSolo, r18, themeHint)
     : normalizeH3Script(script, { hasMan, coercive: false, theme: script, shotCount });
@@ -2672,11 +2766,54 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const headPlaceholder = headShots.filter(isHeadPlaceholder).length;
   if (headShots.length >= 4 && headPlaceholder >= Math.ceil(headShots.length * 0.6)) return '';
   const detected = detectFramework(script, hasMan);
-  const _multiMan = /(?:bukkake|multiple men|other (?:frozen )?men|two men|group of men|other men)/i.test(script);
+  const _multiMan = _activeMultipleMen || /(?:bukkake|multiple men|other (?:frozen )?men|two men|group of men|other men)/i.test(script);
+  // Count the explicit adult male cast for coercive multi-man scenes. Forced
+  // themes use their authored roster; otherwise parse "two other adult men"
+  // (primary man + two others = three) or a simple total like "three men".
+  const _forcedRoster = _forcedTheme ? forcedThemeMaleRoster(themeHint) : null;
+  const _wordToNumber = (w: string): number => {
+    const s = String(w || '').toLowerCase();
+    if (/^(?:four|4|四名|四个|四人|四)$/.test(s)) return 4;
+    if (/^(?:three|3|三名|三个|三人|三)$/.test(s)) return 3;
+    if (/^(?:two|2|两名|两个|两人|二人|二)$/.test(s)) return 2;
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) ? n : 0;
+  };
+  let _totalMen = 0;
+  if (_activeMultipleMen) {
+    if (_forcedRoster && _forcedRoster.length) {
+      _totalMen = Math.min(2, _forcedRoster.length);
+    } else {
+      const t = _themeScriptText.toLowerCase();
+      const otherMatch = t.match(/\b(two|three|four|\d+)\s+other\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males)\b/)
+        || t.match(/(?:另有|还有|其他|另外)\s*(两名|两个|三名|三个|四名|四个|两人|二人)/);
+      if (otherMatch) {
+        _totalMen = 1 + Math.max(1, _wordToNumber(otherMatch[1]));
+      } else {
+        const totalMatch = t.match(/\b(two|three|four|\d+)\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males|guests|creditors|abductors|attackers|collectors)\b/)
+          || t.match(/(两名|两个|两名以上|三名|三个|四名|四个|数名|多名)[^，。；]{0,6}(?:男人|男性|男子|宾客|债主|打手)/);
+        _totalMen = totalMatch ? _wordToNumber(totalMatch[1]) : 3;
+      }
+      _totalMen = Math.max(2, Math.min(2, _totalMen));
+    }
+  }
+  const _maleRoster = _activeMultipleMen
+    ? ((_forcedRoster && _forcedRoster.length)
+      ? _forcedRoster.slice(0, _totalMen)
+      : ['the primary adult man', 'the second adult man'].slice(0, _totalMen))
+    : [];
+  const _extraMen = _maleRoster.slice(1).map((role, i) => ({
+    subject: i + 3,
+    tag: i === 0 ? 'Man2' : `Man${i + 2}`,
+    role,
+  }));
+  const _multiManSceneRule = _activeMultipleMen
+    ? `Exactly ${_totalMen} adult men appear in this sequence: Subject 2 (@Man, ${_maleRoster[0] || 'the primary adult male'})${_extraMen.map((e) => `, Subject ${e.subject} (@${e.tag}, ${e.role})`).join('')}. These are separate adult men with distinct faces, hair, builds and natural body proportions; each remains the same man in every shot, never cloned or merged into Subject 2, and no additional man appears beyond this cast. In the detailed_description, the first man introduced ("one of the men", "one of her attackers", "the primary man" or an authored lead role) is Subject 2; each later mention of "another of the men", "another man", "a different adult man", "another guest", "a collector", "a creditor", "a masked man", "her attackers" or any other male role maps to the other men in strict rotation: ${_extraMen.length ? _extraMen.map((e) => `Subject ${e.subject} (@${e.tag})`).join(' -> ') : 'the remaining listed man'}, never back to the same man unless the shot explicitly says so. They actively restrain her and take turns penetrating her exactly in the written order; never freeze the other men as background statues during a group act.`
+    : '';
   // 图片直出时，场景锚点同步参考“已归一化后的首帧镜头文本”，避免原始提示词里的个别冲突词抢走场景。
   const _sceneAnchorText = _imageLike0 && shots[0] ? `${themeHint || ''}\n${shots[0]}` : sceneText;
   const sceneAnchor = hasMan
-    ? `${deriveSceneAnchor(_sceneAnchorText)} ${_multiMan ? 'Subject 2 is the only man who moves; every other man stays frozen and motionless in the background, fully clothed, never touching her.' : 'Only one man exists in the entire video: Subject 2. Never duplicate him; never add a second male body, reflection, or shadow figure.'}`
+    ? `${deriveSceneAnchor(_sceneAnchorText)} ${_multiMan ? (_activeMultipleMen ? _multiManSceneRule : 'Subject 2 is the only man who moves; every other man stays frozen and motionless in the background, fully clothed, never touching her.') : 'Only one man exists in the entire video: Subject 2. Never duplicate him; never add a second male body, reflection, or shadow figure.'}`
     : deriveSceneAnchor(_sceneAnchorText);
   const wardrobeRule = _imageSrc && _imageFirstFrame
     ? (_imageFirstFrame.state === 'clothed'
@@ -2724,7 +2861,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const duration = actualShots >= 30 ? 180 : actualShots >= 20 ? 120 : 60;
   // 图片直出视频：给插入/反应镜头补少量贴合剧情的对白，避免只有动作没有声音。
   // 只加在少数关键镜，H3 不会把旁白念出来；<d> 之外的文字不会被朗读。
-  if (_imageLike0 && hasMan && !r18) {
+  if (_imageLike0 && hasMan && !r18 && !_forcedTheme) {
     const _themeText = `${_imageSrc}\n${themeHint}`.toLowerCase();
     const imgLines: Record<number, string> = /subway|train|车厢|地铁/.test(_themeText)
       ? {
@@ -2801,17 +2938,23 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
         ? 'The opening frame shows him clothed; keep the exact clothing visible in Picture 1 until the detailed_description reaches the undress beat, then he removes his trousers and boxers and is fully nude from that shot onward.'
         : 'Preserve the male clothing state visible in Picture 1; do not invent garments.')
     : 'wearing the clothing from Picture 2, or the clothing described by the current theme, no bicycle. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.';
-  const subject2 = hasMan
-    ? (malePicture
-      ? `<Subject 2> is @Man <Picture 2> — the exact adult man shown in Picture 2. ${_photoManState} Preserve his face, hair, body proportions and identity from Picture 2; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`
-      : `<Subject 2> is @Man — the adult man in the scene; ${_photoManState} No bicycle. Do NOT default to any race or skin tone. Preserve his identity if a male reference is present; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`)
+  const _multiSubject2Note = _activeMultipleMen
+    ? ` He is Subject 2 (@Man), the primary adult man of exactly ${_totalMen} adult men in this sequence — ${_maleRoster[0] || 'the primary adult male'}; keep him clearly distinct from every other man.`
     : '';
+  const _subject2Base = hasMan
+    ? (malePicture
+      ? `<Subject 2> is @Man <Picture 2> — the exact adult man shown in Picture 2.${_multiSubject2Note} ${_photoManState} Preserve his face, hair, body proportions and identity from Picture 2; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`
+      : `<Subject 2> is @Man — the adult man in the scene.${_multiSubject2Note} ${_photoManState} No bicycle. Do NOT default to any race or skin tone. Preserve his identity if a male reference is present; face kept off extreme close-up. All S2 lines are clear natural Mandarin Chinese, spoken in a low adult male voice; no gibberish, no English, no mumbling.`)
+    : '';
+  const _extraManDefs = _extraMen.map((e) => `<Subject ${e.subject}> is @${e.tag} — ${e.role}; a separate adult man aged 25–45, clearly distinct from Subject 2 and every other man in face, hair, build, clothing and natural body proportions. He is present only as one of the adult men written in the shot; he restrains her and takes his turn exactly as written, stays the same man from shot to shot, and never clones or merges with Subject 2 or any other man. He is silent except for low adult male grunts; do not give him S1 dialogue.`).join('\n');
+  const _extraManRetention = _extraMen.map((e) => `<Subject ${e.subject}> (@${e.tag}): fully_preserved — additional separate adult man; keep his own consistent adult face, hair, build and clothing in every shot he appears, never merge him with Subject 2 or any other man.`).join('\n');
+  const subject2 = _subject2Base;
 
   const speakerMap = hasMan
     ? '{"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}'
     : '{"S1":"Chinese (Mandarin)_Adult_Female_Soft"}';
 
-  const framework = detectFramework(script, hasMan);
+  const framework = (_forcedTheme || (_activeMultipleMen && _coerciveCue)) ? 'coercive' : detectFramework(script, hasMan);
   const frameworkMeta = H3_FRAMEWORKS[framework];
   const frameworkHint = framework === 'coercive'
     ? 'Coercive action framework: actions follow only the written shot list, beat by beat; the female starts resisting and gradually weakens into submission only where the shots describe it; never add an act that is not written. Dialogue stays sparse.'
@@ -2849,15 +2992,15 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     : '';
   const prompt = `subject_definitions:
 <Subject 1> is @Woman <Picture 1> — the exact adult woman shown in Picture 1. Picture 1 defines face, hair, hairstyle, skin tone, body proportions and breast size/shape ONLY. ${wardrobeRule} ${wardrobeAnchor} ${shotRule} ${sceneAnchor} Clothing, undressing and nudity follow the detailed_description exactly; never reset clothing at a segment boundary.
-${subject2}
+${subject2}${_extraManDefs ? `\n${_extraManDefs}` : ''}
 
 summary:
-[reference generation] ${summaryFirst} ${frameworkHint} ${_storyArc} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, no extra person.
+[reference generation] ${summaryFirst} ${frameworkHint} ${_storyArc} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, ${_activeMultipleMen ? 'only the adult men named in the detailed_description are present; no other person is added.' : 'no extra person.'}
 
 retention_analysis:
 <Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing colors, fabric, cut and exposed areas follow Picture 1; only explicit undress beats in the detailed_description change that state, and nothing is recolored or reset.
 <Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is the opening frame reference for Shot 1 only, then the scene continues in the same location with the written continuity.
-${malePicture ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}
+${malePicture ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}${_extraManRetention ? `\n${_extraManRetention}` : ''}
 Scene and action: fully_preserved from Picture 1 and the written scene; only the written shot progression changes.
 
 detailed_description:
@@ -2876,7 +3019,10 @@ speaker_mapping: ${speakerMap}`;
   // 最终门禁层：统一场景句、地点归并、性行为顺序、脱衣回穿、旁白尾巴、块去重。
   const _canonCompound = /\bdining room\b/i.test(sceneText) ? 'dining room' : (/\bliving room\b/i.test(sceneText) ? 'living room' : '');
   const _canonLocsAll = _canonCompound ? [_canonCompound] : collapseLocations(extractScriptLocations(sceneText));
-  const _canonLocs = _imageLike0 ? _canonLocsAll.slice(0, 1) : _canonLocsAll;
+  const _forcedLocs = _forcedTheme ? forcedThemeSceneLocs(themeHint) : null;
+  // 强制主题带有固定场景链（例如 车库→地下室、网约车→地窖）：整条链交给 canonicalizeH3，
+  // 保证场景句写的是真实迁移，且所有约束/性行为只发生在最终地点。
+  const _canonLocs = _forcedLocs && _forcedLocs.length ? _forcedLocs : (_imageLike0 ? _canonLocsAll.slice(0, 1) : _canonLocsAll);
   const _canonFinal = _canonLocs.length ? _canonLocs[_canonLocs.length - 1].replace(/^the\s+/i, '') : '';
   const _canon = canonicalizeH3(checked.prompt, { locs: _canonLocs, finalLoc: _canonFinal, wardrobe: wardrobeAnchor });
   if (_canon.issues.length) console.info('[h3-canonical]', _canon.issues.join(', '));
@@ -2895,6 +3041,8 @@ speaker_mapping: ${speakerMap}`;
     sceneLoc: _gloryWallLoc || _canonFinal,
     fixedPosition: _fixedPosition,
     expectedFirstShot: shots[0],
+    allowMultipleMen: _activeMultipleMen,
+    staticFinish: !!_forcedTheme,
   });
   if (_logic.issues.length || _logic.remaining.length) {
     console.info('[h3-logic-selfcheck]', JSON.stringify({ issues: _logic.issues, repairs: _logic.repairs, remaining: _logic.remaining }));
@@ -4209,9 +4357,8 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     }
     try {
       const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
-      const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
       const anchorPrompt = selectedGirlfriend
-        ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+        ? buildDigitalHumanAnchor(selectedGirlfriend)
         : '';
       const finalPrompt = digitalHumanMode && selectedGirlfriend
         ? `${anchorPrompt}\n\n${prompt}`
@@ -4282,14 +4429,15 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       return;
     }
 
-    // Store in sessionStorage and navigate to ImageToVideoPage (same pattern as existing storyboard_img2vid).
-    // imageUrl is down-scaled to a 64×64 JPEG thumbnail — full data: URLs can
-    // be 1-2 MB each, and even sessionStorage has a 10 MB cap that fills
-    // quickly with multiple panels in a row.
-    const thumbnail = await makeThumbnailForStorage(imageUrl);
-    const data = JSON.stringify({ imageUrl: thumbnail, imagePath, prompt: videoPrompt });
+    // Store in sessionStorage and navigate to ImageToVideoPage.
+    // 走「只预填、不自动提交」的通道（storyboard_img2vid）：用户要求智能分镜点
+    // 生视频时只把图片同步到图生视频页，由用户确认后再手动提交。
+    // 之前写的是 storyboard_img2vid_direct，进页面会立刻自动提交任务。
+    // 预览图用 384px（不是 64px 缩略图），否则参考图位置会糊成色块。
+    const preview = await makePreviewForStorage(imageUrl);
+    const data = JSON.stringify({ imageUrl: preview, imagePath, prompt: videoPrompt, targetModel: 'minimaxh3' });
     try {
-      sessionStorage.setItem('storyboard_img2vid_direct', data);
+      sessionStorage.setItem('storyboard_img2vid', data);
     } catch (storageErr) {
       console.error('[handleExpandModeGenerateVideo] sessionStorage write failed:', storageErr);
       onError('存储空间不足，请清理浏览器数据后重试');
@@ -4345,9 +4493,8 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const panelIdx = i;
       const panelStoryboardInfo = { historyId: newHistoryId, panelIdx };
       const panelNum = panel.panel_number || (i + 1);
-      const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
       const anchorPrompt = selectedGirlfriend
-        ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+        ? buildDigitalHumanAnchor(selectedGirlfriend)
         : '';
       const finalPrompt = digitalHumanMode && selectedGirlfriend
         ? `${anchorPrompt}\n\n${panel.image_prompt}`
@@ -4821,7 +4968,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // Track which indices are currently being processed (for parallel loading indicators)
   const [h3ProcessingIndices, setH3ProcessingIndices] = useState<Set<number>>(new Set());
   const autoH3Ref = useRef(false);
-  const [videoStates, setVideoStates] = useState<Record<number, { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number }>>({});
+  const [videoStates, setVideoStates] = useState<Record<number, RandomVideoState>>({});
   const videoStatesRef = useRef(videoStates);
   const batchStartedAtRef = useRef(batchStartedAt);
   const activeHistoryIdRef = useRef<string | null>(activeHistoryId);
@@ -4844,6 +4991,20 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   useEffect(() => { batchStartedAtRef.current = batchStartedAt; }, [batchStartedAt]);
   useEffect(() => { activeHistoryIdRef.current = activeHistoryId; }, [activeHistoryId]);
 
+  // 将 RunningHub 平台任务 ID 合并进当前卡片的视频状态（只更新同一批次的同一张卡）。
+  const applyVideoPlatformTaskIds = useCallback((idx: number, prompt: string, token: number, ids: string[]) => {
+    if (!ids.length) return;
+    if (batchTokenRef.current !== token || (resultsRef.current[idx]?.prompt || '') !== prompt) return;
+    const cur = videoStatesRef.current[idx] || { loading: true };
+    const merged = Array.from(new Set([...(cur.taskIds || []), ...ids].filter(Boolean)));
+    const next: RandomVideoState = { ...cur, taskId: merged[0], taskIds: merged };
+    videoStatesRef.current = { ...videoStatesRef.current, [idx]: next };
+    setVideoStates((prev) => ({
+      ...prev,
+      [idx]: { ...(prev[idx] || { loading: true }), taskId: merged[0], taskIds: merged },
+    }));
+  }, []);
+
   // Latest results mirror for use inside async callbacks (the `results` state
   // closure value would be stale by the time the stream finishes).
   const resultsRef = useRef<PromptResult[]>(results);
@@ -4860,9 +5021,15 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const hp = h3Prompts[idx];
       if (hp) patch.h3Prompt = hp;
       const vs = videoStates[idx];
-      if (vs && !vs.loading && vs.url) {
-        patch.videoUrl = vs.url;
-        if (vs.urls?.length) patch.videoUrls = vs.urls;
+      if (vs) {
+        if (vs.taskId) {
+          patch.videoTaskId = vs.taskId;
+          if (vs.taskIds?.length) patch.videoTaskIds = vs.taskIds;
+        }
+        if (!vs.loading && vs.url) {
+          patch.videoUrl = vs.url;
+          if (vs.urls?.length) patch.videoUrls = vs.urls;
+        }
       }
       if (Object.keys(patch).length && updateRandomHistoryResult(hid, r.prompt, patch)) changed = true;
     });
@@ -4890,8 +5057,14 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   useEffect(() => {
     if (!apiKey) return;
     const done = readInlineDone();
-    const doneState: Record<number, { loading: boolean; url: string }> = {};
-    results.forEach((r, i) => { if (done[r.prompt]) doneState[i] = { loading: false, url: done[r.prompt] }; });
+    const doneState: Record<number, RandomVideoState> = {};
+    results.forEach((r, i) => {
+      const entry = done[r.prompt];
+      if (!entry) return;
+      doneState[i] = typeof entry === 'string'
+        ? { loading: false, url: entry }
+        : { loading: false, url: entry.url, taskId: entry.taskId, taskIds: entry.taskIds };
+    });
     if (Object.keys(doneState).length) setVideoStates((prev) => ({ ...doneState, ...prev }));
     const items = readInlinePending();
     for (const item of items) {
@@ -4905,10 +5078,16 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       setVideoStates((prev) => ({ ...prev, [idx]: { loading: true, startTime: Date.now() } }));
       void (async () => {
         let url: string | undefined;
+        let platformIds: string[] = [];
         try {
           for (let i = 0; i < 480; i++) {
             await new Promise((r) => setTimeout(r, 5000));
             const data = await pollDaotaiTask(apiKey, item.taskId);
+            const gotIds = extractPlatformTaskIds(data, item.taskId);
+            if (gotIds.length) {
+              platformIds = Array.from(new Set([...platformIds, ...gotIds]));
+              applyVideoPlatformTaskIds(idx, restorePrompt, restoreToken, gotIds);
+            }
             if (data.status === 'SUCCESS') {
               url = data.video_url || data.output?.video_url || data.url || data.images?.[0];
               break;
@@ -4916,17 +5095,27 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             if (data.status === 'FAILED') throw new Error(data.message || '视频生成失败');
           }
           if (!url) throw new Error('视频生成超时');
-          if (restoreHistoryId && updateRandomHistoryResult(restoreHistoryId, restorePrompt, { videoUrl: url })) {
+          const idsPatch = platformIds.length ? { videoTaskId: platformIds[0], videoTaskIds: platformIds } : {};
+          if (restoreHistoryId && updateRandomHistoryResult(restoreHistoryId, restorePrompt, { videoUrl: url, ...idsPatch })) {
             setHistory(getRandomHistory());
           }
-          saveInlineDone(restorePrompt, url);
+          saveInlineDone(restorePrompt, url, platformIds);
           if (batchTokenRef.current === restoreToken && (resultsRef.current[idx]?.prompt || '') === restorePrompt) {
-            videoStatesRef.current = { ...videoStatesRef.current, [idx]: { loading: false, url } };
-            setVideoStates((prev) => ({ ...prev, [idx]: { loading: false, url } }));
+            const doneVideoState: RandomVideoState = {
+              loading: false,
+              url,
+              ...(platformIds.length ? { taskId: platformIds[0], taskIds: platformIds } : {}),
+            };
+            videoStatesRef.current = { ...videoStatesRef.current, [idx]: doneVideoState };
+            setVideoStates((prev) => ({ ...prev, [idx]: doneVideoState }));
           }
         } catch (err) {
           if (batchTokenRef.current === restoreToken && (resultsRef.current[idx]?.prompt || '') === restorePrompt) {
-            const errorState = { loading: false, error: err instanceof Error ? err.message : '视频生成失败' };
+            const errorState: RandomVideoState = {
+              loading: false,
+              error: err instanceof Error ? err.message : '视频生成失败',
+              ...(platformIds.length ? { taskId: platformIds[0], taskIds: platformIds } : {}),
+            };
             videoStatesRef.current = { ...videoStatesRef.current, [idx]: errorState };
             setVideoStates((prev) => ({ ...prev, [idx]: errorState }));
           }
@@ -4935,7 +5124,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         }
       })();
     }
-  }, [apiKey, results]);
+  }, [apiKey, results, applyVideoPlatformTaskIds]);
 
   useEffect(() => { resultsRef.current = results; }, [results]);
   // Refs for the toast callbacks — same pattern as ExpandMode/StoryboardMode.
@@ -5109,6 +5298,17 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     { key: '暗巷逼辱', label: '暗巷逼辱', group: '胁迫与凌辱' },
     { key: '审讯凌辱', label: '审讯凌辱', group: '胁迫与凌辱' },
     { key: '蒙眼屈服', label: '蒙眼屈服', group: '胁迫与凌辱' },
+
+    { key: '地下车库迷药掳走', label: '地下车库迷药掳走', group: '强制凌辱' },
+    { key: '私人会所轮奸之夜', label: '私人会所轮奸之夜', group: '强制凌辱' },
+    { key: '废弃仓库拘禁调教', label: '废弃仓库拘禁调教', group: '强制凌辱' },
+    { key: '网约车迷昏劫持', label: '网约车迷昏劫持', group: '强制凌辱' },
+    { key: '权贵酒局迷醉轮辱', label: '权贵酒局迷醉轮辱', group: '强制凌辱' },
+    { key: '人妻债主私刑凌辱', label: '人妻债主私刑凌辱', group: '强制凌辱' },
+    { key: '荒废疗养院禁锢', label: '荒废疗养院禁锢', group: '强制凌辱' },
+    { key: '后巷拖拽强暴', label: '后巷拖拽强暴', group: '强制凌辱' },
+    { key: '地牢铁链轮奸', label: '地牢铁链轮奸', group: '强制凌辱' },
+    { key: '审讯室暴力轮辱', label: '审讯室暴力轮辱', group: '强制凌辱' },
   ];
 
   const persistCurrentMediaToHistory = () => {
@@ -5203,6 +5403,8 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             images: currentGenStates[idx]?.images || undefined,
             videoUrl: currentVideoStates[idx]?.url || undefined,
             videoUrls: currentVideoStates[idx]?.urls?.length ? currentVideoStates[idx].urls : undefined,
+            videoTaskId: currentVideoStates[idx]?.taskId || undefined,
+            videoTaskIds: currentVideoStates[idx]?.taskIds?.length ? currentVideoStates[idx].taskIds : undefined,
           })),
       });
       activeHistoryIdRef.current = createdHistoryId;
@@ -5254,7 +5456,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               return next;
             });
           },
-          onEnd: ({ index, theme_label, prompt }) => {
+          onEnd: ({ index, theme_label, theme: presetTheme, prompt }) => {
             if (batchTokenRef.current !== batchToken) return;
             // When the backend sends an empty `theme_label` (second-pass LLM
             // call failed or returned non-Chinese), derive one locally from
@@ -5275,6 +5477,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               next[index] = {
                 ...next[index],
                 theme_label: derivedLabel,
+                theme: presetTheme || next[index].theme || derivedLabel,
                 prompt: normalizeKrea2Prompt(clampOneAction(prompt)),
               };
               return next;
@@ -5353,7 +5556,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     // 加载历史记录中的视频提示词、图片和视频
     let loadedH3Prompts: Record<number, string> = {};
     const loadedGenStates: Record<number, { loading: boolean; images: string[] }> = {};
-    const loadedVideoStates: Record<number, { loading: boolean; url?: string; urls?: string[] }> = {};
+    const loadedVideoStates: Record<number, RandomVideoState> = {};
     item.results.forEach((r, idx) => {
       if (r.h3Prompt) {
         loadedH3Prompts[idx] = r.h3Prompt;
@@ -5362,7 +5565,13 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         loadedGenStates[idx] = { loading: false, images: r.images };
       }
       if (r.videoUrl || (r.videoUrls && r.videoUrls.length > 0)) {
-        loadedVideoStates[idx] = { loading: false, url: r.videoUrl, urls: r.videoUrls || [] };
+        loadedVideoStates[idx] = {
+          loading: false,
+          url: r.videoUrl,
+          urls: r.videoUrls || [],
+          taskId: r.videoTaskId,
+          taskIds: r.videoTaskIds?.length ? r.videoTaskIds : (r.videoTaskId ? [r.videoTaskId] : undefined),
+        };
       }
     });
     // 立即更新 ref，确保点击"生视频"时能获取到最新的 H3 提示词
@@ -5506,12 +5715,13 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               return next;
             });
           },
-          onEnd: ({ index, theme_label, prompt }) => {
+          onEnd: ({ index, theme_label, theme: presetTheme, prompt }) => {
             setResults((prev) => {
               const next = [...prev];
               while (next.length <= index) next.push({ theme_label: '', theme: '', tags_used: {}, prompt: '' });
               const safeLabel = /抱歉|无法生成|无法提供|不能提供|sorry|i can'?t|i cannot|refuse/i.test(theme_label || '') ? '' : (theme_label || '');
-              next[index] = { ...next[index], theme_label: safeLabel || next[index].theme_label || `主题 ${index + 1}`, prompt: normalizeKrea2Prompt(prompt) };
+              const finalLabel = safeLabel || next[index].theme_label || `主题 ${index + 1}`;
+              next[index] = { ...next[index], theme_label: finalLabel, theme: presetTheme || next[index].theme || finalLabel, prompt: normalizeKrea2Prompt(prompt) };
               return next;
             });
           },
@@ -5579,7 +5789,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     });
     const refUrl = digitalHumanMode && selectedGirlfriend ? (downloadUrl || imagePath) : undefined;
     const tasks = toSubmit.map(async (result) => {
-      const perTaskTheme = result.theme_label || '';
+      const perTaskTheme = result.theme || result.theme_label || '';
       const idx = results.indexOf(result);
       const taskId = await submitPromptImageTask({
         taskManager,
@@ -5645,7 +5855,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const processOne = async (i: number, result: PromptResult): Promise<void> => {
         try {
           // 固定英文 20 镜 / 120 秒 H3 模板，锚定当前图片，不再走 LLM（避免审核拒绝与中文旧模板）
-          completed[i] = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
+          completed[i] = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme || result.theme_label || ''}\n${result.prompt}`, r18Mode));
           return;
         } finally {
           // 无论成功/失败/空结果，都立即从 processing 集合中移除该索引，
@@ -5699,11 +5909,11 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     // 标记该卡片为处理中
     setH3ProcessingIndices(prev => new Set([...prev, idx]));
     
-    const perTaskLabel = result.theme_label || THEMES.find(t => t.key === theme)?.label || theme || (r18Mode ? 'R18' : '默认主题');
+    const perTaskLabel = result.theme || result.theme_label || THEMES.find(t => t.key === theme)?.label || theme || (r18Mode ? 'R18' : '默认主题');
     
     try {
       // 固定英文 20 镜 / 120 秒 H3 模板，锚定当前图片
-      const localH3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
+      const localH3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme || result.theme_label || ''}\n${result.prompt}`, r18Mode));
       if (!localH3) { onError('当前剧本不足 8 镜，请重新生成主题剧本'); return undefined; }
       setH3Prompts(prev => ({ ...prev, [idx]: localH3 }));
       onSuccess(`第 ${idx + 1} 个 H3 视频提示词已生成`);
@@ -5731,10 +5941,11 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     setVideoStates(prev => ({ ...prev, [idx]: { loading: true, startTime: Date.now() } }));
     const rhKey = apiKey;
     let submittedTaskId: string | undefined;
+    let platformIds: string[] = [];
     if (!rhKey) { onError('请先配置 RunningHub API Key'); setVideoStates(prev => ({ ...prev, [idx]: { loading: false, error: '未配置 API Key' } })); return; }
     try {
       // 始终按当前图片重建英文 20 镜 / 120 秒 H3，避免复用旧缓存里的中文模板
-      const h3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme_label || ''}\n${result.prompt}`, r18Mode));
+      const h3 = normalizeDialogueSpeakers(buildH3FromScript(result.prompt, /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), /(?:@Man|<Subject 2>|\bman\b|\bhe\b|\bhis\b|\bhim\b|男人|男性|大叔|黑人)/i.test(result.prompt), RANDOM_H3_SHOTS, `${result.theme || result.theme_label || ''}\n${result.prompt}`, r18Mode));
       if (!h3) { onError('当前剧本不足 8 镜，请重新生成主题剧本'); return; }
       setH3Prompts(prev => ({ ...prev, [idx]: h3 }));
 
@@ -5766,11 +5977,16 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       let videoUrl: string | undefined;
       let videoUrls: string[] = [];
       // 对齐 RunningHub 后台任务 ID：拿到平台真实 ID 后，历史/发布都用它。
-      let platId = submit.taskId;
+      let platId = '';
       for (let i = 0; i < 480; i++) {
         await new Promise(r => setTimeout(r, 5000));
         const data = await pollDaotaiTask(rhKey, submit.taskId);
-        if (data.taskId) platId = data.taskId;
+        const gotIds = extractPlatformTaskIds(data, submit.taskId);
+        if (gotIds.length) {
+          platformIds = Array.from(new Set([...platformIds, ...gotIds]));
+          platId = platformIds[0];
+          applyVideoPlatformTaskIds(idx, resultPrompt, batchTokenAtStart, gotIds);
+        }
         if (data.status === 'SUCCESS') {
           videoUrl = data.video_url || data.output?.video_url || data.url || data.images?.[0] || data.output?.images?.[0];
           videoUrls = data.videos || data.output?.videos || (data.segments || []).map(s => s.url).filter(Boolean);
@@ -5792,19 +6008,21 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         if (data.status === 'FAILED') throw new Error(data.message || '视频生成失败');
       }
       if (!videoUrl) throw new Error('视频生成超时或未返回视频地址');
+      const taskIdsPatch = platformIds.length ? { videoTaskId: platformIds[0], videoTaskIds: platformIds } : {};
 
       // 无论用户是否已切换到新一批抽卡，都写回原批次的历史记录。
       if (historyIdAtStart && updateRandomHistoryResult(historyIdAtStart, resultPrompt, {
         videoUrl,
         videoUrls: videoUrls.length ? videoUrls : undefined,
         h3Prompt: h3,
+        ...taskIdsPatch,
       })) {
         setHistory(getRandomHistory());
       }
-      saveInlineDone(resultPrompt, videoUrl);
+      saveInlineDone(resultPrompt, videoUrl, platformIds);
       removeInlinePending(submit.taskId);
       publishExternalVideoTask({
-        id: localTaskId, taskId: platId, status: 'FINISHED', prompt: h3,
+        id: localTaskId, taskId: platId || submit.taskId, status: 'FINISHED', prompt: h3,
         imagePreview: image, images: [videoUrl], coins: null, elapsedSeconds: 0,
         error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai',
       });
@@ -5812,7 +6030,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
         records.unshift({
           id: `${localTaskId}-${Date.now()}`, prompt: h3, images: [videoUrl],
-          coins: null, taskId: platId, nodeInfoList: [], createdAt: Date.now(),
+          coins: null, taskId: platId || submit.taskId, nodeInfoList: [], createdAt: Date.now(),
           workflowId: '2110330160000516098',
         });
         localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 50)));
@@ -5820,7 +6038,10 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const isStillCurrent = batchTokenRef.current === batchTokenAtStart
         && (resultsRef.current[idx]?.prompt || '') === resultPrompt;
       if (isStillCurrent) {
-        const doneState = { loading: false, url: videoUrl, urls: videoUrls };
+        const doneState: RandomVideoState = {
+          loading: false, url: videoUrl, urls: videoUrls,
+          ...(platformIds.length ? { taskId: platformIds[0], taskIds: platformIds } : {}),
+        };
         videoStatesRef.current = { ...videoStatesRef.current, [idx]: doneState };
         setVideoStates(prev => ({ ...prev, [idx]: doneState }));
         onSuccess('视频已生成');
@@ -5831,13 +6052,21 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       const isStillCurrent = batchTokenRef.current === batchTokenAtStart
         && (resultsRef.current[idx]?.prompt || '') === resultPrompt;
       if (isStillCurrent) {
-        const errorState = { loading: false, error: msg };
-        videoStatesRef.current = { ...videoStatesRef.current, [idx]: errorState };
-        setVideoStates(prev => ({ ...prev, [idx]: errorState }));
-        onError(msg);
+        const errorState: RandomVideoState = {
+          loading: false, error: msg,
+          ...(platformIds.length ? { taskId: platformIds[0], taskIds: platformIds } : {}),
+        };
+            videoStatesRef.current = { ...videoStatesRef.current, [idx]: errorState };
+            setVideoStates(prev => ({ ...prev, [idx]: errorState }));
+            onError(msg);
+          }
+      if (historyIdAtStart && platformIds.length) {
+        if (updateRandomHistoryResult(historyIdAtStart, resultPrompt, { videoTaskId: platformIds[0], videoTaskIds: platformIds })) {
+          setHistory(getRandomHistory());
+        }
       }
     }
-  }, [results, selectedImageIndices, videoClarity, videoSegments, videoRoutes, apiKey, onError, onSuccess, handleGenerateSingleH3]);
+  }, [results, selectedImageIndices, videoClarity, videoSegments, videoRoutes, apiKey, onError, onSuccess, handleGenerateSingleH3, applyVideoPlatformTaskIds]);
 
   /**
    * 跳转长视频 1.1：把视频提示词和参考图暂存到 sessionStorage，
@@ -6189,7 +6418,7 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
   onGenerateVideo: () => void;
   onSendToH3Page: () => void;
   onGenerateH3: () => void;
-  videoState?: { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number };
+  videoState?: RandomVideoState;
   videoClarity: number; videoSegments: number; videoRoutes: number;
   onVideoClarityChange: (v: number) => void;
   onVideoSegmentsChange: (v: number) => void;
@@ -6219,7 +6448,18 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
 }) {
   // 灯箱状态：预览大图
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [copiedTaskKey, setCopiedTaskKey] = useState<string | null>(null);
   const finalVideoRef = useRef<HTMLVideoElement>(null);
+  const platformTaskIds = videoState?.taskIds?.length
+    ? videoState.taskIds
+    : (videoState?.taskId ? [videoState.taskId] : []);
+  const copyPlatformTaskIds = (ids: string[], key: string) => {
+    void copyTextToClipboard(ids.join('\n')).then((ok) => {
+      if (!ok) return;
+      setCopiedTaskKey(key);
+      window.setTimeout(() => setCopiedTaskKey((cur) => (cur === key ? null : cur)), 1600);
+    });
+  };
   // A card is "generating" until the LLM has produced at least one chunk
   // for it. With the streaming backend, prompt stays "" for ~0.5-2s after
   // the user clicks "抽卡", so we render an explicit loading affordance
@@ -6626,6 +6866,51 @@ function RandomResultCard({ index, result, isExpanded, isCopied, tagsVisible, r1
                       )}
                     </div>
                   </div>
+                  {(videoState?.loading || platformTaskIds.length > 0) && (
+                    <div className="mb-2 rounded-lg border border-border bg-bg-elevated px-2.5 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-text-tertiary">任务 ID</span>
+                        {platformTaskIds.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              copyPlatformTaskIds(platformTaskIds, '__all__');
+                            }}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-bg-hover hover:text-text-primary transition-colors"
+                          >
+                            {copiedTaskKey === '__all__' ? <Check size={10} /> : <Copy size={10} />}
+                            {copiedTaskKey === '__all__' ? '已复制' : '复制全部'}
+                          </button>
+                        ) : null}
+                      </div>
+                      {platformTaskIds.length > 0 ? (
+                        <div className="mt-1 space-y-1">
+                          {platformTaskIds.map((tid, ti) => (
+                            <div key={tid} className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-bg-primary/50 px-2 py-1">
+                              <span className="min-w-0 break-all font-mono text-[11px] leading-tight text-text-primary select-all">
+                                {platformTaskIds.length > 1 ? <span className="mr-1 text-text-tertiary">#{ti + 1}</span> : null}{tid}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyPlatformTaskIds([tid], tid);
+                                }}
+                                className="shrink-0 rounded p-1 text-text-tertiary hover:bg-bg-hover hover:text-text-primary transition-colors"
+                                title="复制任务 ID"
+                                aria-label={`复制任务 ID ${tid}`}
+                              >
+                                {copiedTaskKey === tid ? <Check size={11} /> : <Copy size={11} />}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-[11px] text-text-tertiary">提交中，等待 RunningHub 返回平台任务 ID…</div>
+                      )}
+                    </div>
+                  )}
                   <div className="rounded-xl overflow-hidden border border-border bg-black min-h-[260px] flex flex-col">
                     {videoState?.url ? (
                       <>
@@ -6762,6 +7047,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   imageModel: PromptImageModel;
   setImageModel: (v: PromptImageModel) => void;
 }) {
+  // 生视频模型设置：与下方「一键出片」面板共享同一份（localStorage + 跨实例同步）。
+  const { settings: videoSettings } = useVideoModelSettings();
   const savedStoryboard = getStoryboardSession();
   const [plot, setPlot] = useState(savedStoryboard?.plot || '');
   const [panelCount, setPanelCount] = useState(() => {
@@ -7052,6 +7339,11 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         setPanelH3Prompts({});
         setPanelH3ShotMap({});
         setPanelVideoPrompts({});
+        // 重新生成同一主题时 key 不变（theme-N-panel-M），必须清掉上一轮视频资产，
+        // 否则新分镜还挂着旧视频；已完成的视频已在 reset 时归档到历史。
+        if (themeKey !== undefined && themeKey !== null) {
+          resetPanelVideoAssets((k) => k.startsWith(`theme-${themeKey}-`));
+        }
         autoH3TriggeredRef.current.clear();
         if (themeKey !== undefined) {
           setThemeOutlineStates((prev) => ({
@@ -7067,6 +7359,11 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           }));
         }
         setCurrentHistoryId(historyId);
+        // 多主题并行时，只要有一个主题的大纲完成，就直接进入它的分镜页，
+        // 让用户实时看到生图状态，无需再手动点「加载分镜」。
+        if (themeKey !== undefined && themeKey !== null) {
+          enterThemePanelsRef.current?.(themeKey);
+        }
         saveStoryboardSession({
           plot: res.theme_title ?? '主题',
           panelCount: panels.length,
@@ -7168,6 +7465,25 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           if (!(taskId in prev)) return prev;
           const { [taskId]: _drop, ...rest } = prev;
           return rest;
+        });
+        // 任务在后端已不存在（例如后端重启，内存任务表被清空）。
+        // 之前只删轮询队列，主题卡片的 generating 永远为 true，界面就一直卡在
+        // “生成中... 4 分 30 秒”转圈。这里必须同时清掉 generating 并给出原因，
+        // 让用户能直接重试。
+        setThemeTaskProgress(null);
+        setLoading(false);
+        setOutlineProgress(null);
+        setThemeOutlineStates((prev) => {
+          const next: Record<number, any> = { ...prev };
+          let changed = false;
+          for (const k of Object.keys(next)) {
+            const state = next[Number(k)];
+            if (state?.generating) {
+              next[Number(k)] = { ...state, generating: false, error: '生成任务已中断（后端重启或任务丢失），请重试' };
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
         });
         return true;
       }
@@ -7570,6 +7886,14 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   /** 跟踪哪些分镜已经自动触发了 H3 生成（避免用户编辑后再被覆盖或重复调用 LLM）
    * key 格式：${sbHistoryId}_${idx} */
   const autoH3TriggeredRef = useRef<Set<string>>(new Set());
+  /** 最新 UI 状态镜像：异步大纲回调里读取，避免闭包拿到旧值 */
+  const storyStepRef = useRef<'themes' | 'outline' | 'panels'>(storyStep);
+  const activeThemeTabRef = useRef<number | null>(activeThemeTab);
+  const themeOutlineStatesRef = useRef(themeOutlineStates);
+  const enterThemePanelsRef = useRef<((themeId: number) => void) | null>(null);
+  useEffect(() => { storyStepRef.current = storyStep; }, [storyStep]);
+  useEffect(() => { activeThemeTabRef.current = activeThemeTab; }, [activeThemeTab]);
+  useEffect(() => { themeOutlineStatesRef.current = themeOutlineStates; }, [themeOutlineStates]);
   /** 一键出图开关的最新值（供异步回调读取，避免闭包拿到旧值） */
   const autoImageEnabledRef = useRef(false);
   useEffect(() => { autoImageEnabledRef.current = autoImageEnabled; }, [autoImageEnabled]);
@@ -7906,6 +8230,12 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const [videoGenLoading, setVideoGenLoading] = useState<Record<string, boolean>>({});
   const [panelVideoUrls, setPanelVideoUrls] = useState<Record<string, string>>({});
   const [panelVideoTaskIds, setPanelVideoTaskIds] = useState<Record<string, string>>({});
+  // 已提交、等待视频落地的分镜（按钮显示“生视频中”，直到拿到视频或失败）。
+  const [videoInFlight, setVideoInFlight] = useState<Record<string, boolean>>({});
+  // 后台自动找回中的分镜（只用于展示，不禁用「生成视频」按钮）。
+  const [videoRecovering, setVideoRecovering] = useState<Record<string, boolean>>({});
+  // 每次提交/找回递增：旧找回任务的结果不能覆盖新一轮生成。
+  const panelVideoAttemptRef = useRef<Record<string, number>>({});
   const [panelSubmittedVideoPrompts, setPanelSubmittedVideoPrompts] = useState<Record<string, string>>({});
   const videoTaskIdsRef = useRef<Record<string, string>>({});
   // 正在按 taskId 找回视频的分镜 key（防止重复轮询）。
@@ -7919,6 +8249,56 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewPrompt, setPreviewPrompt] = useState<string>('');
   const [showPreview, setShowPreview] = useState(false);
+
+  /** 归档并清空一批分镜的视频/图片资产（新一轮主题开始时调用）。
+   *
+   * 视频/任务 ID/选中图都按 panelKey 存在内存和 localStorage 里，
+   * 新主题复用同一个 key（单主题 `panel-N`、重新生成同一主题 `theme-N-panel-N`）
+   * 时，上一轮的视频会一直挂在卡片上。已完成的视频先写进视频历史，再清掉，
+   * 保证历史记录里仍可找回。
+   */
+  const resetPanelVideoAssets = useCallback((match: (key: string) => boolean) => {
+    const drop = <T,>(m: Record<string, T>): Record<string, T> => {
+      const next = { ...m };
+      for (const k of Object.keys(next)) if (match(k)) delete next[k];
+      return next;
+    };
+    setPanelVideoUrls((prev) => {
+      // 归档到视频历史，避免清空后彻底找不回。
+      try {
+        const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
+        for (const [k, url] of Object.entries(prev)) {
+          if (!match(k) || !url) continue;
+          if (records.some((r: { images?: string[] }) => (r.images || []).includes(url))) continue;
+          records.unshift({
+            id: `panel-video-${k}-${Date.now()}`,
+            prompt: panelSubmittedVideoPrompts[k] || '',
+            images: [url],
+            coins: null,
+            taskId: panelVideoTaskIds[k] || '',
+            nodeInfoList: [],
+            createdAt: Date.now(),
+          });
+        }
+        localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 200)));
+      } catch {}
+      return drop(prev);
+    });
+    setPanelVideoTaskIds(drop);
+    setVideoInFlight(drop);
+    setVideoRecovering(drop);
+    setVideoGenLoading(drop);
+    setPanelSubmittedVideoPrompts(drop);
+    setSelectedPanelImages(drop);
+    for (const k of Object.keys(videoTaskIdsRef.current)) if (match(k)) delete videoTaskIdsRef.current[k];
+    for (const k of Object.keys(panelVideoAttemptRef.current)) if (match(k)) delete panelVideoAttemptRef.current[k];
+    for (const k of Array.from(panelVideoRecoveringRef.current)) if (match(k)) panelVideoRecoveringRef.current.delete(k);
+    const store = readPanelVideoStore();
+    for (const k of Object.keys(store.pending)) if (match(k)) delete store.pending[k];
+    for (const k of Object.keys(store.done)) if (match(k)) delete store.done[k];
+    writePanelVideoStore(store);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelSubmittedVideoPrompts, panelVideoTaskIds]);
 
   // Persist storyboard state
   // Bug fix: 现在持久化 panelVideoPrompts / panelH3Prompts / panelH3CommonParts / panelH3ShotMap，
@@ -7981,6 +8361,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       setOutlineScenes([]);
       setThemeOutlineStates({});
       setPanelVideoPrompts({});
+      // 新一轮主题：上一轮的分镜视频资产全部归档并清除。
+      resetPanelVideoAssets(() => true);
       onSuccess(`生成了 ${res.themes.length} 个主题，请选择`);
     } catch (err) {
       onError(err instanceof Error ? err.message : '主题生成失败');
@@ -8003,6 +8385,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       setOutlineScenes([]);
       setThemeOutlineStates({});
       setPanelVideoPrompts({});
+      resetPanelVideoAssets(() => true);
     } catch (err) {
       onError(err instanceof Error ? err.message : '主题库加载失败');
     } finally {
@@ -8058,6 +8441,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         },
       }));
       onSuccess(`「${theme.title}」的大纲已生成`);
+      enterThemePanels(theme.id);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : `「${theme.title}」分镜生成失败`;
       setThemeOutlineStates((prev) => ({
@@ -8114,6 +8498,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       setPanelH3Prompts({});
       setPanelH3ShotMap({});
       setPanelVideoPrompts({});
+      // 上一轮的分镜视频/任务 ID/选中图也不能留：已完成的视频已归档到历史记录。
+      resetPanelVideoAssets((k) => (activeThemeTab !== null ? k.startsWith(`theme-${activeThemeTab}-`) : k.startsWith('panel-')));
       autoH3TriggeredRef.current.clear();
       saveStoryboardSession({
         plot: selectedTheme.title, panelCount, panels: res.storyboard, expandedPanel: null,
@@ -8166,6 +8552,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         },
       }));
       onSuccess(`「${theme.title}」的大纲已生成`);
+      enterThemePanels(theme.id);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : `「${theme.title}」分镜生成失败`;
       setThemeOutlineStates((prev) => ({
@@ -8206,6 +8593,19 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   // genStates wholesale (only fill in the keys that belong to this
   // theme), and let the render path show a "generating" UI for in-flight
   // themes instead of hiding the panel area.
+  // 大纲完成后自动进入该主题的分镜生图页（多主题并行时，第一个完成的主题直接打开）。
+  // 若用户已经停留在某个已完成主题的分镜页，则不抢焦点，避免被打断。
+  const enterThemePanels = useCallback((themeId: number) => {
+    const alreadyViewingPanels = storyStepRef.current === 'panels'
+      && activeThemeTabRef.current !== null
+      && !!themeOutlineStatesRef.current[activeThemeTabRef.current]?.panels?.length;
+    if (alreadyViewingPanels) return;
+    setActiveThemeTab(themeId);
+    setStoryStep('panels');
+    setExpandedPanel(null);
+  }, []);
+  useEffect(() => { enterThemePanelsRef.current = enterThemePanels; }, [enterThemePanels]);
+
   const handleViewThemePanels = (themeId: number) => {
     const state = themeOutlineStates[themeId];
     setActiveThemeTab(themeId);
@@ -8315,6 +8715,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     setPanelH3Prompts({});
     setPanelH3CommonParts({});
     setPanelH3ShotMap({});
+    resetPanelVideoAssets(() => true);
     autoH3TriggeredRef.current.clear();
     setStoryStep('themes');
     setGenStates({});
@@ -8480,6 +8881,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     setOutlineScenes([]);
     setSelectedThemes([]);
     setThemeOutlineStates({});
+    // 加载历史主题：上一轮分镜的视频资产不能继续挂在新分镜上（已完成视频会归档到历史）。
+    resetPanelVideoAssets(() => true);
     // 关键：重置 activeThemeTab，退出多主题 tab 模式，使 activePanels 回退到顶层 panels 状态
     setActiveThemeTab(null);
     setCurrentHistoryId(item.id);
@@ -8609,9 +9012,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       }
     }
     try {
-      const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
       const anchorPrompt = selectedGirlfriend
-        ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+        ? buildDigitalHumanAnchor(selectedGirlfriend)
         : '';
       const colorSafePrompt = applyThemeWardrobeAnchor(prompt, activeWardrobe, activePanels[panelIdx]?.scene_description || '');
       const finalPrompt = withQualityBoost(anchorPrompt ? `${anchorPrompt}\n\n${colorSafePrompt}` : colorSafePrompt);
@@ -8831,96 +9233,119 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     }
   }, []);
 
+  // 单格视频提交到道台后端后的轮询：拿到视频就回填并落盘，失败则清理。
+  // 网络异常时直接退出，保留 pending，等 online / 刷新后的找回逻辑接续。
+  const pollPanelVideoTask = useCallback((panelKey: string, taskId: string, attempt: number) => {
+    void (async () => {
+      for (let i = 0; i < 720; i++) {
+        await new Promise(r => setTimeout(r, 5000));
+        // 新一轮提交或找回已接管：不要覆盖。
+        if ((panelVideoAttemptRef.current[panelKey] || 0) !== attempt) return;
+        let data;
+        try {
+          data = await pollDaotaiTask(apiKey, taskId);
+        } catch {
+          return;
+        }
+        // 对齐 RunningHub 后台任务 ID：平台返回真实 ID 后同步到前端与落盘记录。
+        if (data.taskId && data.taskId !== taskId) {
+          taskId = data.taskId;
+          videoTaskIdsRef.current[panelKey] = taskId;
+          setPanelVideoTaskIds(prev => ({ ...prev, [panelKey]: taskId! }));
+          const rec = readPanelVideoStore().pending[panelKey];
+          if (rec) setPanelVideoPending(panelKey, { ...rec, taskId });
+        }
+        if (data.status === 'SUCCESS') {
+          const url = data.video_url || data.output?.video_url || data.url;
+          if (url) {
+            setPanelVideoUrls(prev => ({ ...prev, [panelKey]: url }));
+            setPanelVideoDone(panelKey, url);
+            setVideoInFlight(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
+            setPanelVideoPending(panelKey, null);
+            return;
+          }
+          // 假成功：继续轮询，pending 保留给找回逻辑。
+          continue;
+        }
+        if (data.status === 'FAILED') {
+          setVideoInFlight(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
+          setPanelVideoPending(panelKey, null);
+          onError(data.message || '视频生成失败');
+          return;
+        }
+      }
+    })();
+  }, [apiKey, onError]);
+
   // Handle direct video generation from storyboard panel.
-  // Receives the already-computed `videoPrompt` (which was derived in the
-  // StoryboardMode render using BOTH image_prompt and scene_description via
-  // extractVideoPromptFromImagePrompt). We just pass it through.
+  // 使用与下方「一键出片」完全相同的生视频模型设置（VideoModelSettings），
+  // 不再写死 MiniMax H3 节点列表：设置里选的是 Pika/Chain 时也必须用对应模型。
   const handleDirectGenerateVideo = useCallback(async (panelKey: string, imageUrl: string, videoPrompt: string) => {
+    if (!videoPrompt || !videoPrompt.trim()) {
+      onError('动画提示词为空，请等待 H3 自动生成完成或手动填写');
+      return;
+    }
+    // 新一轮提交：让上一轮的找回结果失效，避免旧视频覆盖新任务。
+    panelVideoAttemptRef.current[panelKey] = (panelVideoAttemptRef.current[panelKey] || 0) + 1;
     setVideoGenLoading(prev => ({ ...prev, [panelKey]: true }));
     try {
-      let imagePath = imageUrl;
+      let firstFrameUrl = imageUrl;
       if (imageUrl.startsWith('data:') || imageUrl.startsWith('blob:')) {
         try {
           const res = await fetch(imageUrl);
           const blob = await res.blob();
           const file = new File([blob], `storyboard_${Date.now()}.jpg`, { type: 'image/jpeg' });
           const { imagePath: uploadedPath } = await uploadImage(apiKey, file);
-          imagePath = uploadedPath;
+          firstFrameUrl = uploadedPath;
         } catch {
           onError('图片上传失败，请重试');
           setVideoGenLoading(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
           return;
         }
       }
+      if (firstFrameUrl.startsWith('/')) {
+        firstFrameUrl = getBackendUrl().replace(/\/$/, '') + firstFrameUrl;
+      }
 
-      // videoPrompt is now sourced from panelVideoPrompts[idx] directly.
-      // It is set either by:
-      //   - User manually editing the animation prompt textarea, or
-      //   - The auto-H3 trigger that runs after image generation succeeds.
-      // No legacy dual-input fallback here (extractVideoPromptFromImagePrompt).
       const finalVideoPrompt = videoPrompt;
-      if (!finalVideoPrompt) {
-        onError('动画提示词为空，请等待 H3 自动生成完成或手动填写');
-        setVideoGenLoading(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
-        return;
-      }
+      // 与「一键出片」共用同一份设置：模型、时长、清晰度、段数、并发等。
+      const res = await submitDaotaiVideo(apiKey, finalVideoPrompt, {
+        firstFrameUrl,
+        media: [{ type: 'first_frame', url: firstFrameUrl }],
+        workflow_id: videoSettings.workflowId,
+        target_segs: videoSettings.targetSegs,
+        no_llm: true,
+        use_bridge: false,
+        duration: videoSettings.duration,
+        resolution: videoSettings.resolution,
+        aspect_ratio: videoSettings.aspectRatio,
+        shots_per_seg: videoSettings.shotsPerSeg,
+        loop_routes: videoSettings.loopRoutes,
+      });
 
-      // Build node list for MiniMax H3 video generation (WORKFLOW.MINIMAX_H3 = 2084661265636839425)
-      const nodes = [
-        { nodeId: '238', fieldName: 'value', fieldValue: '0.5', description: '强度' },
-        { nodeId: '185', fieldName: 'value', fieldValue: '15', description: '时长' },
-        { nodeId: '182', fieldName: 'select', fieldValue: '1', description: '风格模式' },
-        { nodeId: '127', fieldName: 'value', fieldValue: 'false', description: '自动提示词' },
-        { nodeId: '38', fieldName: 'prompt', fieldValue: finalVideoPrompt, description: '提示词' },
-        { nodeId: '19', fieldName: 'unet_name', fieldValue: 'DasiwaMinimaxH3_dasiwaREF2VAHybridV1.safetensors', description: '视频模型' },
-        { nodeId: '111', fieldName: 'lora_name', fieldValue: 'SmoothMixAnimationStyle_High.safetensors', description: 'LoRA模型' },
-        { nodeId: '111', fieldName: 'strength_model', fieldValue: '1.0', description: 'LoRA权重' },
-        // 参考图1（只用第一张图）
-        { nodeId: '50', fieldName: 'image', fieldValue: imagePath, description: '参考图1' },
-      ];
-
-      // Notify VideoTaskList via localStorage so it shows the task.
-      // CRITICAL: imagePreview here is only used by VideoTaskList for a
-      // 48×48 thumbnail. Stashing the raw 1-2 MB data: URL would blow the
-      // ~5 MB localStorage budget in just 3-4 tasks. Downscale to a tiny
-      // JPEG first; the visual difference at thumbnail size is invisible.
-      const taskId = `storyboard-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const thumbnailForStorage = await makeThumbnailForStorage(imageUrl);
-      const taskData = {
-        id: taskId,
-        prompt: finalVideoPrompt,
-        imagePreview: thumbnailForStorage,
-        nodeInfoList: nodes,
-        processed: false,
-      };
-      try {
-        localStorage.setItem('nsfwxo_video_task_submit', JSON.stringify(taskData));
-        window.dispatchEvent(new StorageEvent('storage', { key: 'nsfwxo_video_task_submit', newValue: JSON.stringify(taskData) }));
-      } catch (storageErr) {
-        // Quota can still trip even with thumbnails if other app code has
-        // already filled localStorage. Log and continue — the task itself
-        // is submitted below via taskManager, so the user still gets video.
-        console.warn('[handleDirectGenerateVideo] localStorage notify failed (non-fatal):', storageErr);
-      }
-
-      const _vid = await taskManager.addTask('img2vid', nodes, finalVideoPrompt, WORKFLOW.MINIMAX_H3);
+      const _vid = res.taskId;
       videoTaskIdsRef.current[panelKey] = _vid;
       setPanelVideoTaskIds((prev) => ({ ...prev, [panelKey]: _vid }));
       // 持久化：刷新/切页后继续轮询，也能按 taskId 找回视频。
       setPanelVideoPending(panelKey, { taskId: _vid, prompt: finalVideoPrompt, startedAt: Date.now() });
+      // 已提交：按钮进入“生视频中”，由轮询在拿到视频/失败后清除。
+      setVideoInFlight(prev => ({ ...prev, [panelKey]: true }));
+      setVideoGenLoading(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
+      pollPanelVideoTask(panelKey, _vid, panelVideoAttemptRef.current[panelKey] || 0);
       onSuccess('视频生成任务已提交');
     } catch (err) {
       onError(err instanceof Error ? err.message : '视频生成失败');
       setVideoGenLoading(prev => { const next = { ...prev }; delete next[panelKey]; return next; });
     }
-  }, [apiKey, taskManager, onError, onSuccess, r18Mode]);
+  }, [apiKey, onError, onSuccess, videoSettings, pollPanelVideoTask]);
 
   // 生视频状态保持到任务真正完成，并回填预览；同时把结果落盘，刷新后可找回。
   useEffect(() => {
     const ids = videoTaskIdsRef.current;
     for (const key of Object.keys(ids)) {
       const tid = ids[key];
-      const t = taskManager.tasks.find((x) => x.id === tid);
+      // tid 可能已被替换成平台真实 ID：本地任务表里用 id 或 taskId 都能匹配。
+      const t = taskManager.tasks.find((x) => x.id === tid || x.taskId === tid);
       if (!t) continue;
       // 对齐 RunningHub 后台任务 ID：任务拿到平台真实 ID 后，前端记录的
       // taskId 同步替换，保证显示、历史、找回的 ID 与后台一致。
@@ -8939,24 +9364,29 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           // 后台成功但没拿到视频地址：保留 pending，并立即按 taskId 自动找回。
           console.warn('[panel-video] task finished without video url, start recovery:', tid);
           if (!panelVideoRecoveringRef.current.has(key)) {
+            const attempt = panelVideoAttemptRef.current[key] || 0;
             panelVideoRecoveringRef.current.add(key);
+            setVideoRecovering((prev) => ({ ...prev, [key]: true }));
             void (async () => {
               try {
                 const url = await recoverTaskVideo(apiKey, tid);
-                if (url) {
+                if (url && (panelVideoAttemptRef.current[key] || 0) === attempt) {
                   setPanelVideoUrls((prev) => ({ ...prev, [key]: url }));
                   setPanelVideoDone(key, url);
                 }
               } finally {
                 panelVideoRecoveringRef.current.delete(key);
+                setVideoRecovering((prev) => { const next = { ...prev }; delete next[key]; return next; });
               }
             })();
           }
         }
         setVideoGenLoading((prev) => { const next = { ...prev }; delete next[key]; return next; });
+        setVideoInFlight((prev) => { const next = { ...prev }; delete next[key]; return next; });
         delete ids[key];
       } else if (t.status === 'FAILED') {
         setVideoGenLoading((prev) => { const next = { ...prev }; delete next[key]; return next; });
+        setVideoInFlight((prev) => { const next = { ...prev }; delete next[key]; return next; });
         setPanelVideoPending(key, null);
         delete ids[key];
       }
@@ -8965,42 +9395,81 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
 
   // 视频找回 + 任务续跑：页面刷新 / 网络断开 / ws 丢消息后，
   // 按持久化的 taskId 继续轮询，直到拿到视频；后台已成功的直接显示。
+  //
+  // 重要：找回只应在「页面重载 / 断线」后接续已有任务时自动执行，
+  // 不能在新提交的任务上一直显示「找回中」。
+  //   - 新提交：卡片显示“生视频中”，由 videoTaskIdsRef 轮询；
+  //   - 重载后：由本函数从本地落盘记录里接续。
+  const startPanelVideoRecovery = useCallback((panelKey: string, rawTaskId: string) => {
+    if (!rawTaskId || !apiKey) return;
+    if (panelVideoRecoveringRef.current.has(panelKey)) return;
+    panelVideoRecoveringRef.current.add(panelKey);
+    // 记住 taskId：刷新后 videoTaskIdsRef 是空的，不补回来状态就无法续跑。
+    videoTaskIdsRef.current[panelKey] = rawTaskId;
+    setPanelVideoTaskIds((prev) => (prev[panelKey] === rawTaskId ? prev : { ...prev, [panelKey]: rawTaskId }));
+    // 找回时不显示“生成视频”按钮，改为“找回中…”，但不禁用其它操作。
+    setVideoRecovering((prev) => ({ ...prev, [panelKey]: true }));
+    setVideoInFlight((prev) => ({ ...prev, [panelKey]: true }));
+    const attempt = panelVideoAttemptRef.current[panelKey] || 0;
+    void (async () => {
+      try {
+        const url = await recoverTaskVideo(apiKey, rawTaskId, {
+          maxAttempts: 150,
+          onProgress: ({ status, message }) => {
+            console.debug('[panel-video] recover', panelKey, rawTaskId, status, message);
+          },
+        });
+        if (url && (panelVideoAttemptRef.current[panelKey] || 0) === attempt) {
+          setPanelVideoUrls((prev) => ({ ...prev, [panelKey]: url }));
+          setPanelVideoDone(panelKey, url);
+          setVideoInFlight((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
+        }
+      } catch (err) {
+        console.warn('[panel-video] recovery failed:', panelKey, err);
+      } finally {
+        setVideoRecovering((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
+        // 没落地时不无限显示“生视频中”：按钮恢复可点，pending 保留给下次接续。
+        if (!readPanelVideoStore().done[panelKey]) {
+          setVideoInFlight((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
+        }
+        panelVideoRecoveringRef.current.delete(panelKey);
+        // 没落地时保留 pending：下次刷新/回到页面会继续自动找回（任务 ID 也不丢）。
+      }
+    })();
+  }, [apiKey]);
+
+  // 只在挂载时（页面刷新 / 重新进入）接续一次本地落盘的任务，
+  // 不再对每次渲染或切换 tab 都触发找回。
+  const panelRecoveryBootRef = useRef(false);
   useEffect(() => {
-    if (!apiKey) return;
+    if (!apiKey || panelRecoveryBootRef.current) return;
+    panelRecoveryBootRef.current = true;
     const store = readPanelVideoStore();
-    // 1) 已完成但内存里没有的，直接回填显示。
-    const missingDone = Object.entries(store.done).filter(([k, url]) => url && !panelVideoUrls[k]);
-    if (missingDone.length) {
-      setPanelVideoUrls((prev) => {
-        const next = { ...prev };
-        for (const [k, url] of missingDone) if (!next[k]) next[k] = url;
-        return next;
-      });
-    }
-    // 2) 进行中的任务：恢复 loading 并继续找回。
+    setPanelVideoUrls((prev) => {
+      const next = { ...prev };
+      for (const [k, url] of Object.entries(store.done)) if (url && !next[k]) next[k] = url;
+      return next;
+    });
     for (const [panelKey, rec] of Object.entries(store.pending)) {
       if (!rec?.taskId) continue;
-      if (panelVideoRecoveringRef.current.has(panelKey)) continue;
-      panelVideoRecoveringRef.current.add(panelKey);
-      setVideoGenLoading((prev) => ({ ...prev, [panelKey]: true }));
-      setPanelVideoTaskIds((prev) => (prev[panelKey] === rec.taskId ? prev : { ...prev, [panelKey]: rec.taskId }));
-      void (async () => {
-        try {
-          const url = await recoverTaskVideo(apiKey, rec.taskId, { maxAttempts: 150 });
-          if (url) {
-            setPanelVideoUrls((prev) => ({ ...prev, [panelKey]: url }));
-            setPanelVideoDone(panelKey, url);
-          }
-        } catch (err) {
-          console.warn('[panel-video] recovery failed:', panelKey, err);
-        } finally {
-          setVideoGenLoading((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
-          panelVideoRecoveringRef.current.delete(panelKey);
-        }
-      })();
+      startPanelVideoRecovery(panelKey, rec.taskId);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apiKey]);
+  }, [apiKey, startPanelVideoRecovery]);
+
+  // 网络恢复（online）/ 页面重新可见时，若仍有未落地的任务则继续接续。
+  useEffect(() => {
+    if (!apiKey) return;
+    const resume = () => {
+      const store = readPanelVideoStore();
+      for (const [panelKey, rec] of Object.entries(store.pending)) {
+        if (!rec?.taskId) continue;
+        if (panelVideoRecoveringRef.current.has(panelKey)) continue;
+        startPanelVideoRecovery(panelKey, rec.taskId);
+      }
+    };
+    window.addEventListener('online', resume);
+    return () => window.removeEventListener('online', resume);
+  }, [apiKey, startPanelVideoRecovery]);
 
   // 手动找回：按该格已提交的 taskId 重新扫描本地落库 + 后端产物。
   const handleRecoverPanelVideo = useCallback((panelKey: string) => {
@@ -9008,24 +9477,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       || readPanelVideoStore().pending[panelKey]?.taskId;
     if (!taskId) { onError('没有可找回的任务 ID'); return; }
     if (panelVideoRecoveringRef.current.has(panelKey)) return;
-    panelVideoRecoveringRef.current.add(panelKey);
-    setVideoGenLoading((prev) => ({ ...prev, [panelKey]: true }));
-    void (async () => {
-      try {
-        const url = await recoverTaskVideo(apiKey, taskId);
-        if (url) {
-          setPanelVideoUrls((prev) => ({ ...prev, [panelKey]: url }));
-          setPanelVideoDone(panelKey, url);
-          onSuccess('已找回该分镜的视频');
-        } else {
-          onError('暂未找到该任务的视频，后台可能仍在生成');
-        }
-      } finally {
-        setVideoGenLoading((prev) => { const next = { ...prev }; delete next[panelKey]; return next; });
-        panelVideoRecoveringRef.current.delete(panelKey);
-      }
-    })();
-  }, [apiKey, panelVideoTaskIds, onError, onSuccess]);
+    startPanelVideoRecovery(panelKey, taskId);
+  }, [panelVideoTaskIds, startPanelVideoRecovery, onError]);
 
   // ── H3 提示词引擎 ─────────────────────────────────────────────────────────
   /** 单个分镜：生成 H3 视频提示词（仅生成 [Shot N] 提示词，共享部分按需缓存）
@@ -9807,9 +10260,8 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       const panelStoryboardInfo = { historyId: hid, panelIdx };
       const panelNum = panel.panel_number || (i + 1);
       return async () => {
-        const charId = (selectedGirlfriend?.id || '').toUpperCase().slice(0, 4);
         const anchorPrompt = selectedGirlfriend
-          ? `【严格锁定】严格锁定图中${selectedGirlfriend.gender === 'male' ? '22岁男性' : '22岁女性'}（ID:${charId}），完全保留原有面部特征，五官轮廓、脸型、眼睛、鼻子、嘴唇、发型、肤色、身材比例完全不变，不做任何面部修改，动作流畅不僵硬。超高清8K，写实细节，皮肤质感细腻，无畸变、无模糊、无穿模。`
+          ? buildDigitalHumanAnchor(selectedGirlfriend)
           : '';
         const colorSafePanelPrompt = applyThemeWardrobeAnchor(panel.image_prompt, wardrobe, panel.scene_description || '');
         const finalPrompt = withQualityBoost(sanitizePromptForClip(
@@ -10109,6 +10561,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                     { label: '体液', cat: 'fluid' },
                     { label: '颜射', cat: 'facial' },
                     { label: '交通', cat: 'transport' },
+                    { label: '强制凌辱', cat: '强制凌辱' },
                   ].map(({ label, cat }) => (
                     <button
                       key={cat}
@@ -10967,7 +11420,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                 videoPrompt={videoPrompt}
                 hasGeneratedImages={hasGenerated}
                 onPreviewImage={handlePreviewImage}
-                videoGenLoading={videoGenLoading[selKey]}
+                videoGenLoading={!!videoGenLoading[selKey]}
+                videoInFlight={!!videoInFlight[selKey]}
+                videoRecovering={!!videoRecovering[selKey]}
                 videoUrl={panelVideoUrls[selKey]}
                 videoTaskId={panelVideoTaskIds[selKey]}
                 submittedVideoPrompt={panelSubmittedVideoPrompts[selKey]}
@@ -11010,7 +11465,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
               h3Prompts={activePanels.map((_, i) => panelH3Prompts[`${sbHistoryId || 'solo'}_${i}`])}
               apiKey={apiKey}
               themeTitle={activeThemeInfo?.title || plot}
-              themeKey={activeThemeInfo?.title || sbHistoryId || 'default'}
+              themeKey={`${activeThemeInfo?.title || sbHistoryId || 'default'}#${sbHistoryId || 'solo'}`}
               onPanelVideoUrls={(urls) => {
                 const mapped: Record<string, string> = {};
                 Object.entries(urls).forEach(([idx, url]) => {
@@ -11404,7 +11859,7 @@ function FavoritesList({ favorites, r18Mode, onRemove, onClear }: {
   );
 }
 
-function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoUrl, videoTaskId, submittedVideoPrompt, onDirectGenerateVideo, onRecoverVideo, themeTitle, panelThemeBrief, themeWardrobe, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
+function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onToggle, onCopyPanel, genState, onGenerateImage, onFavorited, onDownload, taskManager, digitalHumanMode, selectedGirlfriend, selectedImageIndex, onSelectImage, onGenerateVideo, videoPrompt, hasGeneratedImages, onPreviewImage, videoGenLoading, videoInFlight, videoRecovering, videoUrl, videoTaskId, submittedVideoPrompt, onDirectGenerateVideo, onRecoverVideo, themeTitle, panelThemeBrief, themeWardrobe, onRegenerateVideoPrompt, promptEditLoading, onVideoPromptChange, historyId, panelH3Prompt, panelH3Duration, panelH3Loading, onGeneratePanelH3, onGotoLongVideoWithH3, onGotoLongVideoV2, onImagePromptChange, onRegenerateImagePrompt, imagePromptRegenLoading, onPanelH3PromptChange, panelH3ConstraintEnabled, onTogglePanelH3Constraint }: {
   panel: { panel_number: number; scene_description: string; image_prompt: string };
   idx: number; isExpanded: boolean; r18Mode: boolean; copiedPanel: number | null;
   onToggle: () => void; onCopyPanel: () => void;
@@ -11421,6 +11876,10 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
   hasGeneratedImages?: boolean;
   onPreviewImage?: (images: string[], currentIndex: number, prompt?: string) => void;
   videoGenLoading?: boolean;
+  /** 视频已提交、等待落地（按钮显示“生视频中”） */
+  videoInFlight?: boolean;
+  /** 后台自动找回视频中（不阻塞重新生成） */
+  videoRecovering?: boolean;
   videoUrl?: string;
   videoTaskId?: string;
   submittedVideoPrompt?: string;
@@ -11608,14 +12067,15 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-medium text-text-tertiary">对应视频预览</span>
                 <div className="flex items-center gap-2">
-                  {videoTaskId && !videoGenLoading && !videoUrl && (
+                  {videoTaskId && !videoUrl && !videoInFlight && (
                     <button
                       type="button"
                       onClick={onRecoverVideo}
-                      className="text-[10px] text-amber-600 hover:text-amber-800 flex items-center gap-0.5 font-medium"
+                      disabled={!!videoRecovering}
+                      className="text-[10px] text-amber-600 hover:text-amber-800 disabled:text-text-tertiary flex items-center gap-0.5 font-medium"
                       title="按任务 ID 重新扫描后台已生成的视频"
                     >
-                      <RefreshCw size={10} /> 找回视频
+                      <RefreshCw size={10} className={videoRecovering ? 'animate-spin' : ''} /> {videoRecovering ? '找回中…' : '找回视频'}
                     </button>
                   )}
                   {videoUrl && <a href={videoUrl} target="_blank" rel="noreferrer" className="text-[10px] text-purple-600 hover:underline">打开原视频</a>}
@@ -11629,10 +12089,18 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                 )}
                 {videoGenLoading ? (
                   <div className="h-36 rounded-xl border-2 border-dashed border-purple-300 bg-purple-50/40 flex items-center justify-center gap-2 text-xs text-purple-600">
-                    <Loader2 size={15} className="animate-spin" /> 视频生成中…
+                    <Loader2 size={15} className="animate-spin" /> 正在提交视频任务…
                   </div>
                 ) : videoUrl ? (
                   <video src={videoUrl} controls playsInline className="w-full max-h-96 rounded-lg bg-black object-contain" />
+                ) : videoRecovering ? (
+                  <div className="h-36 rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/40 flex items-center justify-center gap-2 text-xs text-amber-600">
+                    <Loader2 size={15} className="animate-spin" /> 正在按任务 ID 找回视频…
+                  </div>
+                ) : videoInFlight ? (
+                  <div className="h-36 rounded-xl border-2 border-dashed border-purple-300 bg-purple-50/40 flex items-center justify-center gap-2 text-xs text-purple-600">
+                    <Loader2 size={15} className="animate-spin" /> 生视频中…
+                  </div>
                 ) : (
                   <div className="h-36 rounded-xl border-2 border-dashed border-border flex flex-col items-center justify-center gap-2 text-xs text-text-tertiary">
                     <span>该分镜视频尚未生成</span>
@@ -11814,14 +12282,16 @@ function StoryboardPanelCard({ panel, idx, isExpanded, r18Mode, copiedPanel, onT
                         });
                         onDirectGenerateVideo?.(imageToUse, promptForVideo);
                       }}
-                      disabled={videoGenLoading}
+                      disabled={videoGenLoading || videoInFlight}
                       className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-                        videoGenLoading
+                        videoGenLoading || videoInFlight
                           ? 'bg-purple-100 text-purple-400 cursor-not-allowed'
                           : 'bg-purple-500 text-white hover:bg-purple-600'
                       }`}
                     >
-                      {videoGenLoading ? <><Loader2 size={11} className="animate-spin" /> 生成中</> : <><Video size={11} />图生视频</>}
+                      {videoGenLoading ? <><Loader2 size={11} className="animate-spin" /> 提交中…</>
+                        : videoInFlight ? <><Loader2 size={11} className="animate-spin" /> 生视频中…</>
+                        : <><Video size={11} />图生视频</>}
                     </button>
                   )}
                   {/* H3 提示词引擎按钮 */}

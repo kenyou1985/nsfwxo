@@ -9,7 +9,7 @@ import { buildUnifiedTxt2ImgOptions } from './utils/txt2imgDefaults';
 import { useYunwuKey } from './hooks/useYunwuKey';
 import { useBackendUrl } from './hooks/useBackendUrl';
 import { useToast } from './hooks/useToast';
-import { useTaskManager, loadPersistedTasks, clearPersistedTasks, type PersistedTaskEntry } from './hooks/useTaskManager';
+import { useTaskManager, loadPersistedTasks, unpersistTask, type PersistedTaskEntry } from './hooks/useTaskManager';
 import { saveTaskToHistory, type HistoryRecord } from './services/historyService';
 import { migrateLegacyStorageData } from './services/storage';
 import { migrateLegacyImageCache } from './services/imageCacheService';
@@ -169,7 +169,9 @@ function App() {
     const staleEntries = entries.filter((e) => !e.taskId || e.timestamp <= cutoff);
 
     if (staleEntries.length > 0) {
-      clearPersistedTasks();
+      // 只删过期/无 taskId 的条目。之前是 clearPersistedTasks() 整表清空，
+      // 一个过期条目就会把同时还在跑的有效任务一起抹掉，刷新后任务全丢。
+      for (const e of staleEntries) unpersistTask(e.id);
     }
 
     if (validEntries.length > 0) {

@@ -24,6 +24,8 @@ backend/rh_h3_web/wf_json_local/*
 !backend/rh_h3_web/wf_json_local/2110330160000516098.json
 backend/rh_h3_web/rh_state.json
 backend/app/services/daotai_runtime/rh_state.json
+# prompt 异步任务表落盘（重启恢复用，运行时数据）
+backend/data/prompt_tasks.json
 backend/app/services/daotai_runtime/image/
 backend/app/services/daotai_runtime/refs/
 backend/app/services/daotai_runtime/videos/

@@ -186,8 +186,8 @@ class StoryboardScriptResponse(BaseModel):
 class ExtractImageDnaRequest(BaseModel):
     """从参考图提取"图片DNA"：人物类型、场景、服装信息
 
-    由 Gemini-3.8-flash 完成视觉分析，不经过 Grok。
-    提取结果供后续 Grok-4.6 生成 H3 提示词时作为锚点。
+    由 Grok-4.7 完成视觉分析（失败兜底 Grok-4.6）。
+    提取结果供后续生成 H3 提示词时作为锚点。
     """
     # max_length 放到 50_000_000 (50MB) 以兼容移动端原图 base64 data URL。
     # 普通 2-5MB JPEG 经 base64 编码后约 2.7-6.7MB ≈ 2.7M-6.7M 字符，

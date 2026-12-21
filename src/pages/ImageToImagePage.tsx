@@ -1813,12 +1813,12 @@ export function ImageToImagePage({
               <div className="flex items-center gap-2">
                 <Sparkles size={14} className="text-pink-500" />
                 <span className="text-sm font-semibold text-text-primary">DNA 自动提取</span>
-                <span className="text-[10px] text-text-tertiary hidden sm:inline">· Gemini-3.8-flash</span>
+                <span className="text-[10px] text-text-tertiary hidden sm:inline">· Grok-4.7</span>
               </div>
               <p className="text-[10px] text-text-tertiary mt-1 leading-relaxed">
                 {multiRefDnaAutoExtract
                   ? '✅ 已开启：上传参考图后自动提取人物/场景/服装信息'
-                  : '💡 开启后首张参考图上传完成时自动提取 DNA（需要联网调用 Gemini 视觉模型）'}
+                  : '💡 开启后首张参考图上传完成时自动提取 DNA（需要联网调用 Grok 视觉模型）'}
               </p>
             </div>
             <button

@@ -2310,7 +2310,7 @@ const RAW_GRID_TEMPLATES: GridTemplate[] = [
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 强制凌辱（10个）
+  // 强制凌辱（20个：原 10 个 + 新增 10 个主题）
   // ═══════════════════════════════════════════════════════════════════════════
   {
     id: 'human_furniture',
@@ -2502,6 +2502,197 @@ const RAW_GRID_TEMPLATES: GridTemplate[] = [
       { panel_number: 9, scene_description: '【第9镜 · 近景·同时射精】两名男性分别射在两名女性脸上，主女性哭得最厉害', image_prompt: 'Vertical close-up, both men ejaculating on both women faces simultaneously, main woman crying the most, cinematic photorealistic' },
     ]
   },
+  // ── 新增主题 t533–t542 对应模板 ──
+  {
+    id: "drugged_garage_abduction",
+    title: "Drugged Garage Abduction",
+    titleZh: "地下车库迷药掳走",
+    category: "强制凌辱",
+    description: "成年女白领在地下车库被迷药捂晕后掳进改装面包车，囚禁在隔音地下室，醒来后遭强奸与持续凌辱，被暴徒当成泄欲玩物反复侵犯",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the underground parking garage, dim emergency lighting, parked van, bare concrete wall, steel bed in a soundproof basement, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·地下车库埋伏】成年女白领穿OL套裙走向停车位，成年男性从立柱阴影后闪出，用浸满迷药的手帕捂住她的口鼻", image_prompt: "Vertical wide shot, adult East Asian businesswoman in an office skirt suit walking toward a sedan in an underground parking structure, adult man in a dark hoodie stepping from behind a concrete pillar and pressing a drugged cloth over her nose and mouth, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·迷晕掳走】女白领瘫软昏迷，男性架住她的双臂把她拖向改装面包车，左右张望后塞进后厢", image_prompt: "Vertical medium shot, the drugged adult woman limp and unconscious, the adult man gripping her under the arms and dragging her toward a modified van, glancing around before shoving her into the rear cargo hold, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·隔音地下室醒来】女白领在铁床上惊醒，发现双手被胶带反绑，男性站在床边脱下外套", image_prompt: "Vertical medium shot, the adult woman waking in alarm on an iron bed in a soundproof basement, wrists bound behind her back with tape, the adult man standing beside the bed taking off his jacket, dim bare bulb, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 近景·强制口交】男性按住女白领的后脑，把勃起的阴茎塞进她嘴里，她含泪干呕挣扎", image_prompt: "Vertical close-up, the adult man forcing his erect penis into the bound adult woman's mouth, his hand pressing the back of her head, tears on her cheeks as she gags and struggles, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·铁床强奸】男性把女白领仰面压在铁床上，强行分开她的双腿，将阴茎插入她的阴道", image_prompt: "Vertical medium shot, the adult man pinning the adult woman on her back on the iron bed, forcing her thighs apart and inserting his erect penis into her vagina, explicit intercourse, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·面包车后厢按压后入】男性把女白领带回面包车后厢，按着她的后背从身后插入", image_prompt: "Vertical medium shot inside a van cargo hold, the adult man bending the adult woman forward and penetrating her from behind, one hand holding her hip, explicit rear-entry intercourse, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·殴打凌辱】男性抽打女白领的臀部，抓住她的头发，继续从后方抽插", image_prompt: "Vertical close-up, the adult man spanking the adult woman's buttocks and pulling her hair as he keeps thrusting into her from behind, her humiliated expression visible, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·轮换施暴】另一名成年男性加入，两人轮流压住女白领，把阴茎塞进她的嘴里和阴道", image_prompt: "Vertical medium shot, a second adult man joining in, two adult men taking turns holding the bound adult woman down and forcing their erect penises into her mouth and vagina, explicit group assault, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·泄欲收尾】女白领满身精液瘫在铁床上，男性提好裤子锁上地下室铁门，把她继续囚禁", image_prompt: "Vertical wide shot, the adult woman covered in semen lying exhausted on the iron bed, the adult man zipping up his pants and locking the basement cell door behind him, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "private_club_gangbang_night",
+    title: "Private Club Gangbang Night",
+    titleZh: "私人会所轮奸之夜",
+    category: "强制凌辱",
+    description: "成年女公关被下药迷晕后锁进私人会所包间，三名债主轮流上床轮奸，用皮带抽打、殴打逼供并拍摄视频凌辱，逼迫她主动求饶配合",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the private membership club VIP room, dim red mood lighting, circular leather sofa, large leather bed, locked iron door, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 中景·包间下药】成年女公关穿黑色晚礼服坐在会所皮质沙发上，男性趁她转身把白色粉末倒进她的香槟", image_prompt: "Vertical medium shot, adult East Asian hostess in a black evening gown seated on a leather sofa in a private club VIP room, adult man in a suit pouring white powder into her champagne while her head is turned, red mood lighting, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 远景·迷晕锁门】女公关昏迷软倒在沙发上，男性从她身上摸出手机，反锁包间铁门，另外两名男性走进来", image_prompt: "Vertical wide shot, the adult woman unconscious and slumped on the leather sofa, the adult man taking her phone and locking the iron door of the VIP room, two other adult men stepping inside, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 近景·皮带抽打逼供】女公关被冷水泼醒，男性抽出皮带抽在她的大腿上，逼她交代债务，她痛得发抖", image_prompt: "Vertical close-up, the adult woman waking after water is splashed on her, the adult man cracking a leather belt across her thighs and demanding answers, her body trembling in pain, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·按在沙发轮奸】三名债主把女公关按在皮质沙发上，一人分开她的双腿插入阴道，另一人把阴茎塞进她嘴里", image_prompt: "Vertical medium shot, three adult men holding the adult woman down on the leather sofa, one thrusting his erect penis into her vagina while another forces his penis into her mouth, explicit group rape, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·大床轮流插入】女公关被拖到包间大床上，两名男性轮流压在她身上抽插，第三人在旁举着手机拍摄", image_prompt: "Vertical medium shot on the large leather bed, two adult men taking turns mounting and thrusting into the adult woman, a third adult man holding a phone to record her humiliation, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 近景·强迫口交轮换】男性抓着女公关的头发把她按跪在床边，强迫她依次含住三根阴茎，她被迫张嘴迎合", image_prompt: "Vertical close-up beside the bed, the adult man gripping the adult woman's hair and forcing her to her knees to take three erect penises into her mouth in turn, tears in her eyes, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 中景·殴打凌辱】女公关被皮带抽得满身红痕，男性抓着她的头发逼她抬头看镜头，她哭着求饶", image_prompt: "Vertical medium shot, the adult woman marked with red welts from the belt, the adult man pulling her hair to make her face the recording phone as she cries and begs, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 近景·被迫求饶配合】女公关被按在沙发上从后方插入，男性把手机凑近她的脸，逼她对着视频求饶并承认自愿配合", image_prompt: "Vertical close-up, the adult man penetrating the adult woman from behind on the sofa while holding a phone close to her face, forcing her to beg and claim she will cooperate, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·轮奸收尾】三名男性先后射精在女公关的脸上、胸口和沙发上，她满身精液瘫软在大床上", image_prompt: "Vertical wide shot, three adult men finishing and ejaculating across the adult woman's face, chest and the sofa, semen dripping from her body as she lies exhausted on the large bed, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "abandoned_warehouse_captivity_training",
+    title: "Abandoned Warehouse Captivity Training",
+    titleZh: "废弃仓库拘禁调教",
+    category: "强制凌辱",
+    description: "成年女记者暗访时被犯罪团伙抓住并关进废弃仓库，用铁链拘禁、殴打逼问后遭多人轮奸，被扒光调教成团伙的泄欲工具",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the derelict warehouse, cool moonlight, wooden crate, iron cage, old iron bed, rusted iron chains, single bare bulb, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·暗访被识破】成年女记者穿风衣在废弃仓库暗访，被两名成年男性从货架后扑倒抓住，录音笔摔在地上", image_prompt: "Vertical wide shot, adult East Asian female reporter in a trench coat sneaking through a derelict warehouse, two adult men lunging from behind stacked shelves and tackling her, a voice recorder falling to the concrete, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·铁链拘禁】女记者被拖进铁笼旁，双手高举锁上铁链吊在横梁下，风衣被扯掉丢在地上", image_prompt: "Vertical medium shot, the adult woman dragged beside an iron cage, her wrists chained overhead to a steel beam, her trench coat torn off and dropped, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 近景·殴打逼问】男性用拳头击打女记者的腹部逼问幕后主使，她痛得弯下腰，泪水混着冷汗", image_prompt: "Vertical close-up, the adult man punching the adult woman in the stomach while interrogating her, she doubles over in pain with tears and cold sweat on her face, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·扒光口交】女记者被撕开白衬衫和内衣，男性按住她的头，把阴茎塞进她嘴里", image_prompt: "Vertical medium shot, the adult woman's white shirt and bra torn open exposing her breasts, the adult man pushing her head down and forcing his erect penis into her mouth, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·铁链吊缚后入】女记者被铁链吊着双臂弯下腰，男性站在身后扶着她的腰从后方插入", image_prompt: "Vertical medium shot, the adult woman bent forward with her arms chained overhead, the adult man standing behind her gripping her waist and thrusting his erect penis into her vagina from behind, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·跪趴轮奸】女记者被按趴在旧铁床上，两名男性一前一后同时侵犯她的嘴和阴道", image_prompt: "Vertical medium shot, the adult woman forced onto her hands and knees on the old iron bed, two adult men penetrating her mouth and vagina at the same time, explicit group rape, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·仰面压制强奸】男性把女记者翻过来仰面压在铁床上，抓住她的手腕，强行插入并抽打她的脸", image_prompt: "Vertical close-up, the adult man flipping the adult woman onto her back on the iron bed, pinning her wrists and forcing his penis into her while slapping her face, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·强迫摆姿势拍摄】女记者被铁链吊起摆成羞辱姿势，男性抓着她的头发逼她对镜头说出羞辱自己的话", image_prompt: "Vertical medium shot, the chained adult woman posed in a humiliating stance, the adult man gripping her hair and forcing her to speak degrading words for a recording phone, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·泄欲工具收尾】女记者被射得满脸和胸口都是精液，铁链仍锁着，团伙成员围着她抽烟", image_prompt: "Vertical wide shot, the adult woman covered in semen with chains still locked around her wrists, several adult men standing around her smoking, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "ride_hailing_drugged_hijack",
+    title: "Ride-Hailing Sedan Drugged Hijack",
+    titleZh: "网约车迷昏劫持",
+    category: "强制凌辱",
+    description: "成年女乘客夜晚叫车被司机用迷药迷昏，醒来时已被拘禁在郊区民房地窖，双手反绑遭强奸与殴打，被威胁不听话就活埋",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the suburban farmhouse cellar, dim single lamp, parked sedan, wooden chair, dusty iron bed, cornfield at night, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 中景·网约车迷药】成年女乘客穿短裙套装坐在网约车后座，男司机回头递来一瓶掺了迷药的水，她喝下后头晕", image_prompt: "Vertical medium shot inside a sedan rear cabin, adult East Asian woman in a skirt suit taking a water bottle from the adult male driver, she has already drunk from it and her eyelids grow heavy, night city lights outside, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 远景·迷昏劫持】女乘客歪倒在后座昏迷，司机把车停在郊区民房前，把她扛进屋内", image_prompt: "Vertical wide shot, the adult woman slumped unconscious in the sedan back seat, the adult man lifting her over his shoulder outside a rural farmhouse at night, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·地窖反绑醒来】女乘客在地窖的铁床上惊醒，发现双手被绳子反绑在身后，男司机站在旁边拿着铁锹", image_prompt: "Vertical medium shot, the adult woman waking on a dusty iron bed in a farmhouse cellar, wrists tied behind her back, the adult man standing beside her holding a shovel, single dim lamp, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 近景·反绑跪姿口交】男性拽着女乘客的头发把她按跪，掏出勃起的阴茎强迫她含住", image_prompt: "Vertical close-up, the adult man pulling the bound adult woman's hair and forcing her onto her knees, shoving his erect penis into her mouth, she chokes with tears, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·地窖强奸】男性把反绑的女乘客压在地窖草席上，撩起她的裙子，强行插入阴道", image_prompt: "Vertical medium shot, the adult man pressing the bound adult woman onto a straw mat in the cellar, hiking up her skirt and forcing his erect penis into her vagina, explicit rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·墙面按压后入】男性把女乘客拉起来按在潮湿墙面，从身后插入并掐住她的后颈", image_prompt: "Vertical medium shot, the adult man pulling the adult woman up and pressing her against the damp clay wall, thrusting into her from behind while gripping the back of her neck, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·殴打威胁活埋】女乘客挣扎哭喊，男性扇了她两巴掌，拿起铁锹在她脸旁比划威胁要活埋她", image_prompt: "Vertical close-up, the adult woman crying and struggling, the adult man slapping her twice and holding the shovel blade beside her face as a threat, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·侧卧抬腿强奸】女乘客被反绑侧卧在草席上，男性抬起她的一条腿，从侧面插入", image_prompt: "Vertical medium shot, the bound adult woman lying on her side on the straw mat, the adult man lifting one of her legs and penetrating her vagina from the side, explicit rape, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·地窖囚禁收尾】女乘客满身精液蜷缩在草席上，双手仍被反绑，男性提着灯锁上地窖木门", image_prompt: "Vertical wide shot, the adult woman curled on the straw mat covered in semen with her wrists still bound, the adult man carrying a lamp and locking the cellar door, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "elite_banquet_drugged_humiliation",
+    title: "Elite Banquet Drugged Humiliation",
+    titleZh: "权贵酒局迷醉轮辱",
+    category: "强制凌辱",
+    description: "成年女实习生被上司骗去权贵酒局，酒里下药迷晕后关进别墅客房，遭多名宾客轮奸、殴打与羞辱，还被按在酒桌下强迫口交",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the luxury estate banquet hall, warm chandelier light, circular leather sofa, upholstered guest bed, long banquet table, locked guest room, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 中景·酒局下药】成年女实习生穿OL套裙坐在酒桌旁，男上司趁她敬酒时把药粉弹进她的红酒杯", image_prompt: "Vertical medium shot, adult East Asian intern in an office skirt suit seated at a long banquet table, adult male boss in a suit dropping powder into her wine glass while she raises it, chandelier above, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 远景·迷晕架走】女实习生伏在桌上昏迷，两名成年男性架起她的胳膊把她拖进别墅客房，反锁房门", image_prompt: "Vertical wide shot, the adult woman unconscious over the banquet table, two adult men lifting her under the arms and dragging her into a locked guest room, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·酒桌下强制口交】女实习生被拖回宴客厅，按在酒桌下跪着，男性掀起桌布把阴茎塞进她嘴里", image_prompt: "Vertical medium shot beneath the banquet table, the adult woman forced to kneel between adult men's legs, one man lifting the tablecloth and pushing his erect penis into her mouth, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·沙发轮奸】女实习生被拖到皮质沙发上，两名宾客一左一右按住她，轮流插入她的阴道", image_prompt: "Vertical medium shot, the adult woman pinned on the circular leather sofa by two guests, adult men taking turns thrusting their erect penises into her vagina, explicit group rape, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·床沿后入】女实习生被按在客房床沿弯下腰，男性站在身后掀起裙子从后方插入", image_prompt: "Vertical medium shot at the edge of the guest bed, the adult woman bent forward and her skirt lifted, the adult man standing behind her thrusting into her vagina from behind, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 近景·殴打羞辱】宾客扇女实习生的脸并扯住她的头发逼她抬头，把酒泼在她赤裸的胸口", image_prompt: "Vertical close-up, a guest slapping the adult woman's face and yanking her hair back while another pours wine over her bare chest, her expression humiliated and tearful, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 中景·多人轮流侵犯】女实习生被按趴在床上，三名男性轮流压在她身后，阴茎在她阴道里进出，另有人用手机拍摄", image_prompt: "Vertical medium shot, the adult woman forced onto her stomach on the bed while three adult men take turns mounting her from behind, explicit multiple penetration, another man recording with a phone, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 近景·强迫求饶】男性把女实习生按在床上抽插，掐着她的下巴逼她对着镜头求饶并答应顺从", image_prompt: "Vertical close-up, the adult man thrusting into the adult woman while gripping her chin and forcing her to beg for mercy and promise obedience toward the recording phone, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·轮辱收尾】女实习生满身精液瘫在客房大床上，几名宾客整理西装离开，门重新上锁", image_prompt: "Vertical wide shot, the adult woman lying spent and covered in semen on the guest bed, several adult men in suits leaving the room and locking the door, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "debt_collector_private_punishment",
+    title: "Debt Collector Private Punishment",
+    titleZh: "人妻债主私刑凌辱",
+    category: "强制凌辱",
+    description: "成年已婚女性因丈夫欠债被债主拖进地下钱庄，遭殴打、扒光与强奸，被拘禁在办公室里连续凌辱，并被逼打电话向丈夫隐瞒真相",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the underground lending den, dim hanging lamp, leather sofa, heavy wooden bed, ledgers, locked iron door, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·拖进地下钱庄】成年已婚女性穿居家连衣裙被两名壮汉拖进地下钱庄，债主坐在皮沙发上翻着账本", image_prompt: "Vertical wide shot, adult married East Asian woman in a casual dress dragged into an underground lending den by two thugs, adult male creditor sitting on a leather sofa flipping through ledgers, dim lamp, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·殴打扒光】债主把账本摔在她脸上，壮汉扇打她的脸并撕开她的连衣裙，逼她为丈夫的债务负责", image_prompt: "Vertical medium shot, the creditor throwing a ledger at the adult woman's face, thugs slapping her and ripping open her dress to strip her, her face flushed from the blows, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·大班桌前强奸】已婚女性被债主按在宽大的木桌前，上身赤裸，债主解开裤链从身后插入她", image_prompt: "Vertical medium shot, the adult woman bent over a heavy wooden table with her upper body bare, the creditor standing behind her with his penis inserted into her vagina, explicit rape, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 近景·跪地口交】债主坐在真皮沙发上，抓着已婚女性的头发把她的脸按向自己勃起的阴茎，逼她含住", image_prompt: "Vertical close-up, the creditor seated on the leather sofa gripping the adult woman's hair and pressing her face toward his erect penis, forcing her to take it into her mouth, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·沙发后入】已婚女性双手扶着沙发靠背弯腰，债主从后方插入，另一名壮汉在旁抽打她的臀部", image_prompt: "Vertical medium shot, the adult woman bent forward gripping the back of the leather sofa, the creditor penetrating her from behind while a thug spanks her buttocks, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·拘禁室轮奸】已婚女性被拖进拘禁室的木床上，两名男性一前一后同时侵犯她的阴道和嘴", image_prompt: "Vertical medium shot, the adult woman forced onto a heavy wooden bed in the detention room, two adult men penetrating her vagina and mouth at the same time, explicit group rape, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·皮带抽打凌辱】债主用皮带抽打已婚女性的大腿和臀部，抓着她的头发逼她抬头认错", image_prompt: "Vertical close-up, the creditor whipping the adult woman's thighs and buttocks with a belt while pulling her hair back and forcing her to apologize, red welts on her skin, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·逼打电话隐瞒】已婚女性赤裸着被按在床上，债主把手机贴在她耳边，逼她向丈夫谎称自己在外地加班", image_prompt: "Vertical medium shot, the naked adult woman pinned on the bed, the creditor holding a phone to her ear and forcing her to tell her husband she is working late out of town, explicit coercion, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·连续凌辱收尾】已婚女性满身精液和伤痕瘫在木床上，债主坐在沙发上数钱，铁门从外面上锁", image_prompt: "Vertical wide shot, the adult woman covered in semen and welts lying on the wooden bed, the creditor counting cash on the leather sofa, the iron door locked, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "abandoned_sanatorium_confinement",
+    title: "Abandoned Sanatorium Confinement",
+    titleZh: "荒废疗养院禁锢",
+    category: "强制凌辱",
+    description: "成年女护工在荒废疗养院被变态院长和保安合伙迷晕，锁进带铁栏的病房，剥光后遭强奸、殴打与精神凌辱，被束缚带绑住轮奸",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the abandoned sanatorium, cool green fluorescent light, iron-barred isolation ward, restraint bed, padded examination bench, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 中景·疗养院迷晕】成年女护工穿护士制服推着药车走过荒废疗养院走廊，院长从背后用沾药毛巾捂住她的口鼻", image_prompt: "Vertical medium shot, adult East Asian nurse in a nurse uniform pushing a medicine cart down an abandoned sanatorium corridor, adult male director stepping behind her and covering her nose and mouth with a drugged cloth, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 远景·锁进铁栏病房】女护工昏迷后被保安扛进铁栏隔离病房，双手被束缚带绑在病床两侧", image_prompt: "Vertical wide shot, the unconscious adult nurse carried by the security guard into an iron-barred isolation ward, her wrists strapped to both sides of a restraint bed with leather straps, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·病床强奸】女护工醒来发现制服被剥光，院长压在她身上，把阴茎插入她的阴道", image_prompt: "Vertical medium shot, the adult nurse waking naked on the restraint bed, the adult director lying on top of her and forcing his erect penis into her vagina, explicit rape, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·束缚床后入】女护工被翻转趴在束缚床上，手脚绑住，院长站在床边从后方插入", image_prompt: "Vertical medium shot, the adult woman flipped onto her front on the restraint bed with wrists and ankles strapped, the director standing behind her thrusting into her vagina from behind, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 近景·跪姿压头口交】保安解开女护工脚上的束缚带，把她按跪在地上，压着她的后脑逼她口交", image_prompt: "Vertical close-up, the security guard unbinding the adult woman's ankles and forcing her to kneel, pressing the back of her head down onto his erect penis, she gags with tears, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·束缚带轮奸】女护工再次被绑在束缚床上，院长和保安一前一后同时侵犯她的嘴和阴道", image_prompt: "Vertical medium shot, the adult woman strapped to the restraint bed again while two adult men penetrate her mouth and vagina at the same time, explicit group rape, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·殴打与精神凌辱】院长扇女护工耳光，拿着镜子逼她看自己满身精液的样子，骂她是疗养院的泄欲工具", image_prompt: "Vertical close-up, the director slapping the adult nurse and holding a small mirror before her face, forcing her to look at her semen-streaked body while degrading her, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·检查床轮奸】女护工被拖到软垫检查床上，几名男性围着她轮流插入，束缚带勒红她的手腕", image_prompt: "Vertical medium shot, the adult woman dragged onto the padded examination bench, several adult men taking turns penetrating her, red marks on her wrists from the straps, explicit group rape, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·禁锢收尾】女护工被绑在病床上满身精液，铁栏门重新锁上，院长在门外隔着玻璃冷笑", image_prompt: "Vertical wide shot, the adult nurse bound to the restraint bed covered in semen, the iron-barred ward door locked again, the director smirking behind the glass, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "back_alley_dragged_assault",
+    title: "Back Alley Dragged Assault",
+    titleZh: "后巷拖拽强暴",
+    category: "强制凌辱",
+    description: "成年女白领深夜下班被蒙面暴徒跟踪，拖进酒吧后巷按在墙上殴打并扒光强奸，随后被拖上车带走拘禁，在车厢里继续凌辱",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the bar back alley, neon glow light, brick wall, discarded leather couch, parked van, wet asphalt, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·深夜尾随】成年女白领穿通勤装深夜走过酒吧街，戴黑色面罩的男性隔着一段距离跟在后面", image_prompt: "Vertical wide shot, adult East Asian office worker in a commuter suit walking past bars late at night, an adult man in a black mask following her at a distance under neon signs, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·拖进后巷按墙殴打】女白领察觉后想跑，被男性从后面抓住头发拖进后巷，按在砖墙上朝她腹部挥拳", image_prompt: "Vertical medium shot, the adult woman trying to run before the adult man grabs her hair and drags her into the bar back alley, pinning her against the brick wall and punching her in the stomach, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 近景·扯开衣服】男性撕开女白领的白衬衫和短裙，扯掉她的内衣，把她的双手反剪在背后", image_prompt: "Vertical close-up, the adult man ripping open the adult woman's white blouse and skirt, tearing off her bra and pulling her arms behind her back, her breasts exposed, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·按跪强制口交】男性把女白领按跪在湿漉漉的巷弄地面，拉下裤链把阴茎塞进她嘴里", image_prompt: "Vertical medium shot, the adult man forcing the adult woman to her knees on the wet alley pavement and shoving his erect penis into her mouth, her eyes red with tears, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·墙面按压后入】女白领被按在砖墙上，男性从身后掀起短裙，将阴茎插入她的阴道", image_prompt: "Vertical medium shot, the adult woman pressed against the brick wall, the adult man lifting her skirt from behind and forcing his erect penis into her vagina, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 中景·垃圾箱旁强奸】男性把女白领拖到垃圾箱角落，按在一张废弃皮沙发上半跪着从后方侵犯，另一只手掐住她的脖子", image_prompt: "Vertical medium shot, the adult man dragging the adult woman to the dumpster corner and bending her over a discarded leather couch, penetrating her from behind while his other hand grips her throat, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 近景·殴打扒光凌辱】女白领被扇得嘴角流血，男性把她的内裤塞进她嘴里，继续在她身后抽插", image_prompt: "Vertical close-up, the adult woman's lip bleeding from a slap, the adult man stuffing her panties into her mouth as he continues thrusting into her from behind, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·拖上面包车后厢】男性把赤裸的女白领拖进停在巷口的面包车后厢，按在车厢底板上从后方继续强奸", image_prompt: "Vertical medium shot in a van cargo hold, the naked adult woman dragged inside and pinned down while the adult man thrusts into her from behind, van doors closing, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·车厢拘禁收尾】面包车驶离后巷，女白领赤裸蜷缩在车厢里，满身精液和瘀伤，男性坐在旁边看守", image_prompt: "Vertical wide shot inside the moving van, the naked adult woman curled up covered in semen and bruises, the adult man sitting guard beside her, neon light flashing through the window, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "dungeon_chains_gangrape",
+    title: "Dungeon Chains Gangrape",
+    titleZh: "地牢铁链轮奸",
+    category: "强制凌辱",
+    description: "成年女模特被金主胁迫骗到私人庄园地下地牢，手脚锁上铁链拘禁，遭殴打逼服后轮奸，被迫摆出各种姿势供人拍摄凌辱",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the underground stone-walled dungeon, warm torchlight, wooden crate, iron restraint rack, straw-covered bed, iron chains, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·被骗进地牢】成年女模特穿晚礼裙走进庄园地下石室，铁门在身后重重关上，金主从阴影里走出来", image_prompt: "Vertical wide shot, adult East Asian model in an evening dress stepping into an underground stone-walled dungeon, the iron door slamming shut behind her, an adult man in a suit stepping from the shadows, torchlight, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·铁链吊缚】保安扒掉女模特的晚礼裙，把她的双手举高锁在铁链上吊起，蕾丝内衣也被撕破", image_prompt: "Vertical medium shot, the guard stripping off the model's evening dress, locking her wrists into iron chains overhead, her lace bra torn, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 中景·殴打逼服】金主用皮鞭抽打女模特的背部和臀部，逼她跪下认错，她咬着嘴唇忍痛流泪", image_prompt: "Vertical medium shot, the creditor whipping the adult model's back and buttocks with a leather crop, forcing her to kneel and submit, her lips bitten and tears on her cheeks, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·铁链吊缚后入】女模特双臂被铁链吊着弯下腰，金主站在身后将阴茎插入她的阴道，铁链随抽插叮当作响", image_prompt: "Vertical medium shot, the adult model bent forward with her wrists chained overhead, the adult man standing behind her thrusting his erect penis into her vagina, iron chains swaying, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·跪趴轮奸】女模特被按跪在草席上，一名男性从身后插入，另一名抓着她的头发把阴茎塞进她嘴里", image_prompt: "Vertical medium shot, the adult model on her hands and knees on the straw-covered bed, one adult man thrusting into her from behind while another forces his penis into her mouth, explicit group rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 近景·侧卧抬腿强奸】女模特被锁在草席床上侧卧，男性抬起她的一条腿，从侧面插入", image_prompt: "Vertical close-up, the adult model lying on her side on the straw-covered bed, one ankle chained, the adult man lifting one leg and penetrating her vagina from the side, explicit rape, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 中景·强迫摆姿势供拍摄】金主强迫女模特摆出羞辱姿势，抓着铁链让她无法合拢双腿，旁边的人举着手机拍摄", image_prompt: "Vertical medium shot, the adult man forcing the chained model into a humiliating pose with her legs held open by the chains, another man holding a phone to record her, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 中景·多人轮流侵犯】几名男性围着草席床轮流压上女模特，一人在她体内抽插，另一人把阴茎递到她嘴边", image_prompt: "Vertical medium shot, several adult men taking turns mounting the adult model on the straw-covered bed, one thrusting into her vagina and another pressing his penis to her lips, explicit group rape, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·轮奸收尾】女模特满身精液瘫在草席床上，手脚仍锁着铁链，金主站在铁栅外点烟", image_prompt: "Vertical wide shot, the adult model covered in semen lying exhausted on the straw-covered bed with the iron chains still locked around her limbs, the adult man lighting a cigarette outside the iron bars, cinematic photorealistic" },
+    ]
+  },
+  {
+    id: "interrogation_room_violent_gang_humiliation",
+    title: "Interrogation Room Violent Gang Humiliation",
+    titleZh: "审讯室暴力轮辱",
+    category: "强制凌辱",
+    description: "成年女侦探潜入犯罪集团被识破，关进私设审讯室拘禁，遭殴打逼供、强奸与多人轮奸，被威胁不开口就卖去黑市，受尽凌辱",
+    basePrompt: "cinematic storyboard grid in strict 9:16 vertical aspect ratio, 9 panels arranged in 3×3 grid, consistent adult East Asian woman, late twenties, delicate natural facial features, soft face contour, clear eyes, realistic skin texture, subtle skin pores, anatomically correct human body, adult man with defined abs and strong arms, keep character faces and body proportions unchanged throughout all panels, in the private interrogation room, dim overhead lamp light, metal chair, steel bed, one-way observation glass, concealed basement lockup, cinematic movie storyboard, photorealistic, 8k, shallow depth of field",
+    panels: [
+      { panel_number: 1, scene_description: "【第1镜 · 远景·潜入被识破】成年女侦探穿侦探风衣潜入私设审讯室，身后铁门突然关上，几名男性从隔间冲出将她按倒", image_prompt: "Vertical wide shot, adult East Asian female detective in a trench coat entering a private interrogation room, the heavy iron door slamming shut behind her, several adult men rushing from behind the observation glass and pinning her down, cinematic photorealistic" },
+      { panel_number: 2, scene_description: "【第2镜 · 中景·绑上审讯椅】女侦探被剥掉风衣和衬衫袖子，反绑在金属审讯椅上，双脚也被绑在椅腿上", image_prompt: "Vertical medium shot, the adult detective's trench coat and shirt torn away, bound to a metal interrogation chair with ropes, her ankles tied to the chair legs, her bra visible, cinematic photorealistic" },
+      { panel_number: 3, scene_description: "【第3镜 · 近景·殴打逼供】男性揪着女侦探的头发逼问她幕后主使，一拳砸在她脸上，她嘴角渗血", image_prompt: "Vertical close-up, the adult man yanking the detective's hair and demanding to know who sent her, hitting her in the face with his fist, blood at the corner of her mouth, cinematic photorealistic" },
+      { panel_number: 4, scene_description: "【第4镜 · 中景·铁床强奸】女侦探被从审讯椅拖到铁床上，双手反绑，男性压在她身上强行将阴茎插入阴道", image_prompt: "Vertical medium shot, the adult detective dragged from the chair onto the steel bed with her hands tied behind her back, the adult man pressing her down and forcing his erect penis into her vagina, explicit rape, cinematic photorealistic" },
+      { panel_number: 5, scene_description: "【第5镜 · 中景·桌边后入】女侦探被按在金属桌边弯腰，男性站在身后掀起她的裙子，从后方插入", image_prompt: "Vertical medium shot, the adult detective bent over the edge of a steel table, the adult man lifting her skirt and thrusting into her vagina from behind, explicit rear-entry rape, cinematic photorealistic" },
+      { panel_number: 6, scene_description: "【第6镜 · 近景·轮奸跪姿口交】两名男性把女侦探按跪在地，一人从身后抽插，另一人抓着她的头发把阴茎塞进她嘴里", image_prompt: "Vertical close-up, two adult men forcing the adult detective onto her knees, one thrusting into her from behind while the other grips her hair and shoves his penis into her mouth, explicit group rape, cinematic photorealistic" },
+      { panel_number: 7, scene_description: "【第7镜 · 中景·隔间凌辱】女侦探被拖到单向玻璃隔间内，一名男性从后面侵犯她，逼她看着玻璃上自己的倒影", image_prompt: "Vertical medium shot inside the observation-glass compartment, the adult man penetrating the adult detective from behind and forcing her to look at her reflection in the glass, cinematic photorealistic" },
+      { panel_number: 8, scene_description: "【第8镜 · 近景·威胁卖去黑市】男性掐着女侦探的下巴，把手机屏幕上的黑市交易页面给她看，同时继续在她体内抽插", image_prompt: "Vertical close-up, the adult man gripping the detective's chin and showing her a black-market listing on a phone while continuing to thrust into her, her eyes wide with fear, cinematic photorealistic" },
+      { panel_number: 9, scene_description: "【第9镜 · 远景·暴力轮辱收尾】女侦探满身精液和伤痕瘫在铁床上，双手仍被反绑，几名男性在单向玻璃外举酒庆贺", image_prompt: "Vertical wide shot, the adult detective covered in semen and bruises lying on the steel bed with her wrists still bound, several adult men outside the observation glass raising glasses, cinematic photorealistic" },
+    ]
+  },
 ];
 
 
@@ -2543,6 +2734,7 @@ const extractSceneProps = (t: GridTemplate): [string, string] => {
 // 只按本主题的场景文本匹配「道具/活动」，不为某个主题写专用分支。
 // 前两格是正常剧情（拍照、问租、交谈…），台词贴合主题、与情色无关。
 const TOPIC_SCRIPT: Array<{ re: RegExp; zhAction: string; enAction: string; zhLine: string; enLine: string }> = [
+  { re: /迷药|迷晕|下药|掳走|劫持|私人会所轮奸|轮奸之夜|废弃仓库拘禁|网约车|权贵酒局|酒局|人妻债主|债主私刑|荒废疗养院|疗养院|后巷拖拽|后巷|地牢铁链|地牢|审讯室暴力|暴力轮辱/i, zhAction: '成年男性把成年女性堵在角落，抬手挡住她的去路，眼神冷硬', enAction: 'the adult man corners the adult woman and blocks her path with a cold, hard stare', zhLine: '别出声，今天没人会来救你。', enLine: 'Stay quiet. Nobody is coming to save you today.' },
   { re: /camera|photograph|photo shoot|lens|flash|softbox|tripod|backdrop|studio|拍摄|拍照|相机|镜头|闪光|摄影/i, zhAction: '男人举着相机调整角度和灯光，女人按他的指示摆姿势', enAction: 'the man raises the camera and adjusts the angle and lighting while the woman poses as he directs', zhLine: '看镜头，肩膀放松一点。', enLine: 'Look at the lens, relax your shoulders.' },
   { re: /\brent\b|\blandlord\b|\btenant\b|\blease\b|\bdeposit\b|房租|房东|房客|租金|押金/i, zhAction: '男人拿着钥匙和账单站在门口，女人开门请他进来谈', enAction: 'the man stands at the doorway holding keys and a bill while the woman opens the door and lets him in to talk', zhLine: '这个月的房租，怎么说？', enLine: 'About this month\'s rent, what do you say?' },
   { re: /office|desk|boss|secretary|interview|work|办公室|老板|秘书|面试|工作/i, zhAction: '男人坐在办公桌后翻看文件，女人站在桌前汇报', enAction: 'the man sits behind the desk reviewing documents while the woman stands before it giving a report', zhLine: '把材料放到桌上。', enLine: 'Put the papers on the desk.' },
@@ -2570,7 +2762,6 @@ const normalizePresetGridTemplate = (t: GridTemplate): GridTemplate => {
   const actionZh = script?.zhAction || '两人在同一场景里正常交谈、走动';
   const actionEn = script?.enAction || 'both talk and move naturally through the same setting';
   const lineZh = script?.zhLine || '';
-  const lineEn = script?.enLine || '';
   const panel = (i: number, zhLabel: string, zh: string, en: string) => {
     const target = t.panels[i];
     if (!target) return;
@@ -2588,11 +2779,12 @@ const normalizePresetGridTemplate = (t: GridTemplate): GridTemplate => {
   const whereZh = locationZh ? `在${locationZh}` : '在同一场景';
   const whereEn = locationEn ? `in the ${locationEn}` : 'in the same setting';
   const sayZh = lineZh ? `，说：“${lineZh}”` : '';
-  const sayEn = lineEn ? `; he says "${lineEn}"` : '';
+  // 英文图片提示词里不再放台词引语：英文引语会被 H3 当成台词，男声就说英文了。
+  // 台词只走中文 scene_description → 最终进 <d>，默认中文。
   if (twoWomen) {
     panel(0, '出场建立', `两名成年女性${whereZh}见面，${actionZh}，衣着完整`, `Two adult women meet ${whereEn}; ${actionEn}; fully clothed.`);
   } else if (withMan) {
-    panel(0, '出场建立', `成年女性与成年男性${whereZh}见面，${actionZh}${sayZh}，衣着完整`, `The adult woman and adult man meet ${whereEn}; ${actionEn}${sayEn}; both fully clothed.`);
+    panel(0, '出场建立', `成年女性与成年男性${whereZh}见面，${actionZh}${sayZh}，衣着完整`, `The adult woman and adult man meet ${whereEn}; ${actionEn}; both fully clothed.`);
   } else {
     panel(0, '出场建立', `成年女性独自${whereZh}，${actionZh}，衣着完整`, `The adult woman is alone ${whereEn}; ${actionEn}; fully clothed.`);
   }
@@ -2602,7 +2794,7 @@ const normalizePresetGridTemplate = (t: GridTemplate): GridTemplate => {
     ? `成年男性向前一步，两人距离拉近${sayZh}，女人抬头看他，气氛开始变化，衣着完整`
     : '两人站得很近低声交谈，一人伸手理了理对方的头发，气氛开始变化，衣着完整',
   withMan
-    ? `The adult man steps forward and closes the distance${sayEn}; the woman looks up at him as the mood shifts; both fully clothed.`
+    ? `The adult man steps forward and closes the distance; the woman looks up at him as the mood shifts; both fully clothed.`
     : 'The two stand close, speaking in low voices; one tucks a strand of hair behind the other\'s ear as the mood shifts; both fully clothed.');
 
   // 第4格：冲突/试探，手抓住手腕，衣服仍在。

@@ -142,9 +142,9 @@ def register_garment_nouns(
         ) + r")"
     )
     _EN_NOUN_RE = re.compile(
-        r"(?P<noun>" + "|".join(
+        r"(?<![A-Za-z-])(?P<noun>" + "|".join(
             re.escape(n) for n in sorted(_EN_GARMENT_REGISTRY, key=len, reverse=True)
-        ) + r")",
+        ) + r")(?![A-Za-z])",
         re.IGNORECASE,
     )
 
@@ -360,10 +360,12 @@ _ZH_NOUN_RE = re.compile(
         re.escape(n) for n in sorted(_ZH_GARMENT_REGISTRY, key=len, reverse=True)
     ) + r")"
 )
+# 英文词表必须按整词匹配：否则 'collar' 会命中 'collarbone'（删完剩下 "woman'bone"），
+# 'suit' 会命中 'catsuit'。前后排除字母与连字符，让 'sailor-collar' 这类复合词保持完整。
 _EN_NOUN_RE = re.compile(
-    r"(?P<noun>" + "|".join(
+    r"(?<![A-Za-z-])(?P<noun>" + "|".join(
         re.escape(n) for n in sorted(_EN_GARMENT_REGISTRY, key=len, reverse=True)
-    ) + r")",
+    ) + r")(?![A-Za-z])",
     re.IGNORECASE,
 )
 _HAS_CJK = re.compile(r"[\u4e00-\u9fff]")

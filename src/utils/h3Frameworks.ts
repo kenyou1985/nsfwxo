@@ -49,7 +49,7 @@ export function detectFramework(theme: string, hasMan: boolean): H3Framework {
   if (!hasMan) return 'solo';
   // 只把明确的胁迫/非自愿语义判为 coercive；口交、舔、蹲下、抱住等普通性行为不能误判，
   // 否则会被强制“前几镜穿衣”，与插入镜头冲突。
-  if (/(尾随|跟踪|胁迫|强迫|不情愿|强奸|强暴|迷奸|威胁|骚扰|猥亵|痴汉|凌辱|按在|拖进|锁喉|扒光|rape|coerc|stalk|choke|drag|grope|assault|under her skirt|against her will|forces|forced|public violation)/i.test(t)) return 'coercive';
+  if (/(尾随|跟踪|胁迫|强迫|不情愿|强奸|强暴|迷奸|迷药|下药|迷醉|昏迷|无力|绑架|拘禁|禁锢|捆绑|轮奸|轮辱|威胁|骚扰|猥亵|痴汉|凌辱|按在|拖进|锁喉|扒光|rape|coerc|stalk|choke|drag|grope|assault|under her skirt|against her will|forces|forced|drugged|chloroform|unconscious|limp|abduct|kidnap|held down|pinned|restrain|restrained|tied up|non-consensual|public violation)/i.test(t)) return 'coercive';
   return 'consensual';
 }
 
@@ -529,5 +529,4 @@ export function ensureCoerciveArc(shots: string[], context = '', targetShots = 1
   }
   return [...head, ...tail].slice(0, Math.min(12, targetShots));
 }
-
 

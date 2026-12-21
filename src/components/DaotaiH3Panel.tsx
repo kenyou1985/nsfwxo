@@ -396,8 +396,21 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
 
   // ── 提交（det16）：挂载到顶部 VideoTaskList，由全局任务列表轮询 ──────────
   const runSubmit = useCallback(
-    async (trimmedPrompt: string, refList: DaotaiRefImage[]) => {
-      const segs = targetSegs.trim();
+    async (
+      trimmedPrompt: string,
+      refList: DaotaiRefImage[],
+      themeDuration?: 15 | 30 | 60 | 120 | 180,
+    ) => {
+      // 主题预设库的 15/30/60/120/180 秒是成片总时长；提交时换算成每路目标段数，
+      // 避免 120/180 秒提示词仍被 det16 默认 4 段（60 秒）压扁。
+      const _themeSegDuration = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
+      const _themeSegs = themeDuration
+        ? Math.max(
+            activeWorkflowId === '2110330160000516098' ? 2 : 1,
+            Math.min(16, Math.ceil(themeDuration / _themeSegDuration)),
+          )
+        : null;
+      const segs = _themeSegs !== null ? String(_themeSegs) : targetSegs.trim();
       if (segs && (Number(segs) < 1 || Number(segs) > 16)) {
         onError('目标段数需在 1-16 之间');
         return;
@@ -410,9 +423,11 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       try {
         // 智能分段：每段分镜数 = ceil(总镜数 / 目标段数)；手动 >1 时尊重手动值。
         const _shotCount = (trimmedPrompt.match(/\[Shot\s+\d+\]/g) || []).length;
-        const _segs = Math.max(1, Number(targetSegs) || 4);
+        const _segs = Math.max(1, Number(segs) || 4);
         const _autoPerSeg = Math.max(1, Math.ceil(_shotCount / _segs));
-        const _perSeg = shotsPerSeg > 1 ? shotsPerSeg : _autoPerSeg;
+        const _perSeg = themeDuration
+          ? _autoPerSeg
+          : (shotsPerSeg > 1 ? shotsPerSeg : _autoPerSeg);
         const body: Record<string, unknown> = {
           prompt: trimmedPrompt,
           media: refList.map((r) => ({ type: 'reference_image', url: r.url })),
@@ -421,7 +436,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
           resolution,
           aspect_ratio: aspectRatio,
           shots_per_seg: _perSeg,
-          loop_routes: loopRoutes,
+          loop_routes: themeDuration ? 1 : loopRoutes,
           instance: 'plus',
         };
         if (segs) body.target_segs = Number(segs);
@@ -433,7 +448,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         setSubmitting(false);
       }
     },
-    [targetSegs, duration, resolution, aspectRatio, shotsPerSeg, loopRoutes, taskListRef, onError],
+    [activeWorkflowId, targetSegs, duration, resolution, aspectRatio, shotsPerSeg, loopRoutes, taskListRef, onError],
   );
 
   const handleSubmit = useCallback(() => {
@@ -475,12 +490,13 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         return;
       }
       if (submitting) return;
-      // 主题库支持 15/30/60/120/180s，det16 按段数（≤16）自动切分，时长仅用于提示词节奏
+      // 主题库支持 15/30/60/120/180s：提示词采用对应镜头数，提交时也按当前工作流
+      // 的每段时长换算 target_segs（det16 每段 15s，15s 档受两段拼接口限制最低 30s）。
       const d: 15 | 30 | 60 | 120 | 180 = themeDuration;
       for (let i = 0; i < themes.length; i++) {
         const promptText = (await import('../data/themeLibrary')).主题转视频提示词(themes[i], d);
         onSuccess(`主题「${themes[i].title}」开始生成（${i + 1}/${themes.length}）`);
-        await runSubmit(promptText, refList);
+        await runSubmit(promptText, refList, d);
         // det16 任务逐个提交，避免同一时刻并发过多
         if (i < themes.length - 1) await new Promise((r) => setTimeout(r, 600));
       }
@@ -775,7 +791,16 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         </h3>
         <React.Suspense fallback={<div className="text-xs text-text-tertiary py-2">主题库加载中…</div>}>
         <ThemeLibraryPanel
-          on应用提示词={(p) => setPrompt(p)}
+          on应用提示词={(p, d) => {
+            setPrompt(p);
+            if (d) {
+              const segSec = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
+              const minSegs = activeWorkflowId === '2110330160000516098' ? 2 : 1;
+              setTargetSegs(String(Math.max(minSegs, Math.min(16, Math.ceil(d / segSec)))));
+              setLoopRoutes(1);
+              setShotsPerSeg(1);
+            }
+          }}
           on批量生成={handleThemeGenerate}
           multiRefMode={false}
         />

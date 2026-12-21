@@ -2,6 +2,12 @@ import {
   SCENE_POOL,
   SHOOTING_ANGLES,
   POSE_LIBRARY,
+  DB_BODY_TAGS,
+  DB_FACE_TAGS,
+  DB_HAIR_TAGS,
+  DB_CLOTHING_TAGS,
+  DB_ACTION_TAGS,
+  DB_CUM_TAGS,
 } from '../data/storyboardPool';
 import { IMAGE_POSE_PRESETS } from '../data/presetPoses';
 import type { ScenePool, ShootingAngle, PoseEntry } from '../data/storyboardPool';
@@ -171,11 +177,39 @@ function pickRandom<T>(arr: T[], seed: number): T {
   return arr[idx < 0 ? 0 : idx];
 }
 
+/**
+ * Whether a pose can be read inside a given framing.
+ *
+ * A face-only extreme close-up cannot show "straddling the man, legs spread" —
+ * the generated image then shows a face that contradicts the pose text. Poses
+ * whose text depends on the lower body are therefore only paired with mid /
+ * full framings; tight framings get poses that read from the waist up.
+ */
+const LOWER_BODY_POSE_RE = /\b(legs?|thighs?|knees?|feet|foot|straddl|all fours|kneel|lying|on back|bent over|hips? raised|spread|squat|crawl|riding|mounted|lap|lotus|bounc\w*|grind\w*|penetrat\w*|thrust\w*|insert\w*|cowgirl|missionary|doggy|spoon\w*|prone)\b/i;
+
+function poseFitsFraming(posePrompt: string, framing: NonNullable<ShootingAngle['framing']>): boolean {
+  if (framing === 'face' || framing === 'upper') return !LOWER_BODY_POSE_RE.test(posePrompt);
+  return true;
+}
+
+/**
+ * Neutral pose for tight framings when every shuffled pose depends on the
+ * lower body. Better a plain upper-body pose than a face close-up of
+ * "straddling, legs spread", which the model cannot render coherently.
+ */
+const UPPER_BODY_FALLBACK_POSE: PoseEntry = {
+  id: 'upper_body_fallback',
+  name: 'Upper Body Intimate',
+  nameZh: '上半身特写姿态',
+  prompt: 'upper body visible, shoulders relaxed, intimate expression, looking toward the viewer',
+  r18: true,
+};
+
 function buildCharacterAnchor(girlfriend: GirlfriendPreset | null): string {
   if (!girlfriend) return '';
-  const charName = girlfriend.nameZh || girlfriend.name;
+  // 英文锚定：生图模型只读英文；中文名在这里会把中文带进最终提示词。
   const charId = girlfriend.id.toUpperCase().slice(0, 4);
-  return `Strictly preserve the exact identity, character, and features of ${charName} (ID:${charId}) from the reference image. Do not alter the character at all.`;
+  return `Strictly preserve the exact identity, character, and features of the referenced character (ID:${charId}) from the reference image. Do not alter the character at all.`;
 }
 
 // ─── Layered prompt builder ──────────────────────────────────────────────────────
@@ -219,7 +253,9 @@ function buildClothingLayer(state: ClothingState, panelIdx: number, seed: number
 
   switch (state) {
     case 'nude':
-      return ['fully naked', 'no clothes', 'completely nude body'];
+      // 正向描述即可：MOSS 对正向 token 响应最好，'no clothes' 这类否定词
+      // 写在正向提示词里反而容易被理解成「有衣服」。
+      return ['fully naked', 'bare skin', 'completely nude body'];
     case 'lingerie':
       return [
         ['silk lingerie set', 'lace bra and panties', 'garter belt with stockings'],
@@ -260,6 +296,8 @@ function buildR18StyleLayer(
   smIntensity: number,
   panelSeed: number,
   clothingState: ClothingState,
+  posePrompt: string = '',
+  angleFraming: NonNullable<ShootingAngle['framing']> = 'full',
 ): string[] {
   const isLatePanel = panelIdx >= Math.floor(panelCount * 0.5);
   const progress = panelIdx / Math.max(panelCount - 1, 1);
@@ -270,6 +308,29 @@ function buildR18StyleLayer(
   tags.push('erotic atmosphere, sensual, seductive expression');
   tags.push('realistic body, natural skin texture, skin pores visible');
   tags.push('ultra realistic, 8K, perfect anatomy, cinematic composition');
+
+  // Danbooru-style descriptive tags (MOSS/diffusion models respond best to
+  // short comma-separated tags), picked deterministically per panel so a
+  // regenerated sheet with the same panel index stays coherent.
+  const pick = <T,>(pool: T[], salt: number): T => pool[(panelSeed + salt) % pool.length];
+  // Framing tag must follow the camera angle, not a random draw: a random
+  // 'close-up' on a full-body angle (or 'full body' on a face close-up) is the
+  // other half of the angle/pose mismatch.
+  const framingTag = angleFraming === 'face'
+    ? 'extreme close-up, face only'
+    : angleFraming === 'upper'
+      ? 'close-up, upper body'
+      : angleFraming === 'mid'
+        ? 'cowboy shot, from mid-thigh up'
+        : 'full body';
+  tags.push(framingTag);
+  if (clothingState === 'nude') {
+    tags.push(pick(DB_BODY_TAGS, 11), pick(DB_BODY_TAGS, 23));
+  } else {
+    tags.push(pick(DB_CLOTHING_TAGS, 5));
+  }
+  tags.push(pick(DB_HAIR_TAGS, 13));
+  tags.push(pick(DB_FACE_TAGS, 17));
 
   // Body fluid/oil — not for nude state (already nude), good for lingerie/costume
   if (clothingState !== 'nude') {
@@ -283,11 +344,42 @@ function buildR18StyleLayer(
     tags.push('sensual mood, suggestive pose');
   }
 
-  // Late panels — explicit content
+  // Action tags matched to the pose so they never contradict it
+  // (e.g. a "from behind" pose never gets "missionary").
+  const poseText = posePrompt.toLowerCase();
+  const matched: string[] = [];
+  const ACTION_HINTS: [RegExp, string[]][] = [
+    [/doggy|all fours|from behind|presented|hips raised|bent over/, ['doggystyle', 'from behind']],
+    [/cowgirl|straddl|riding|throne|amazon/, ['cowgirl position', 'riding']],
+    [/reverse cowgirl|facing away/, ['reverse cowgirl']],
+    [/missionary|legs raised|legs on shoulders|on back/, ['missionary', 'on back']],
+    [/spoon|side by side|side lying/, ['spooning']],
+    [/standing|lifted|suspended|wall/, ['standing sex']],
+    [/oral|69|blowjob|mouth/, ['fellatio']],
+    [/lotus|fused|face to face|wrapped/, ['grinding']],
+  ];
+  for (const [re, acts] of ACTION_HINTS) {
+    if (re.test(poseText)) { matched.push(...acts); break; }
+  }
+  if (isLatePanel) {
+    tags.push(...(matched.length ? matched : ['sex', 'hetero']));
+    tags.push('thrusting');
+  } else if (matched.length) {
+    tags.push(matched[0]);
+  }
+
+  // Climax / fluid tags on the final panels
+  if (progress >= 0.75) {
+    tags.push(pick(DB_CUM_TAGS, 29), pick(DB_CUM_TAGS, 41));
+  }
+
+  // Late panels — explicit content. Camera wording is NOT added here: the
+  // panel's own shooting angle is the single source of truth for framing
+  // (a hard-coded "extreme close-up, POV shot" on a full-body angle was
+  // directly contradicting the stated angle).
   if (isLatePanel) {
     tags.push('ass visible, thighs spread, cleavage visible');
     tags.push('wet pussy, glistening arousal');
-    tags.push('extreme close-up, POV shot');
     if (progress >= 0.8) {
       tags.push('hardcore, explicit sexual content');
     }
@@ -341,9 +433,12 @@ export function generateStoryboard(
   const scene = pickRandom(availableScenes, seed);
   const angles = shuffleWithSeed(SHOOTING_ANGLES, seed + 1);
 
+  // 注意运算符优先级：只有「非 R18 且 SM=0」时才过滤掉 R18 姿势，
+  // 之前写成 !r18 && !smIntensity ? ... : true 在 smIntensity>0 时会把
+  // R18 姿势漏进全年龄分镜。
   const basePosePool = poseMode
     ? MERGED_POSE_POOL
-    : POSE_LIBRARY.filter((p) => !r18 && !smIntensity ? !p.r18 : true);
+    : (r18 || smIntensity > 0 ? POSE_LIBRARY : POSE_LIBRARY.filter((p) => !p.r18));
 
   const shuffledPoses = shuffleWithSeed(basePosePool, seed + 2);
 
@@ -352,7 +447,13 @@ export function generateStoryboard(
 
   for (let i = 0; i < panelCount; i++) {
     const angle = angles[i % angles.length];
-    const pose = shuffledPoses[i % shuffledPoses.length];
+    const framing = angle.framing ?? 'full';
+    // 按取景能力挑姿势：大特写不能配「骑乘、张开腿」这类下半身动作，
+    // 否则角度说一种、姿态说另一种，生成的图两边都对不上。
+    const availablePoses = shuffledPoses.filter((p) => poseFitsFraming(p.prompt, framing));
+    const pose = availablePoses.length
+      ? availablePoses[i % availablePoses.length]
+      : UPPER_BODY_FALLBACK_POSE;
     const panelSeed = seed + i * 137 + angle.id.length * 3;
 
     const panelNum = i + 1;
@@ -387,7 +488,7 @@ export function generateStoryboard(
 
     // Layer 8: R18 style tags (controlled, non-contradicting)
     const layer8 = isPanelR18
-      ? buildR18StyleLayer(i, panelCount, smIntensity, panelSeed, clothingState)
+      ? buildR18StyleLayer(i, panelCount, smIntensity, panelSeed, clothingState, pose.prompt, framing)
       : [];
 
     // Compose — layers are joined with commas within themselves, layers joined with commas

@@ -34,10 +34,16 @@ export function extractVideoPromptFromImagePrompt(
   const combined = `${sceneDescription}\n${imagePrompt}`.toLowerCase();
   const parts: string[] = [];
 
-  // Subject / identity.
+  // Subject / identity. 先判断人数：同一段提示词里既有 1girl 又有男性时
+  // 是情侣，不能只取第一个命中的关键词就判成「一个男人」。
+  const hasGirl = /1girl|solo.*girl|one.*girl|one.*woman|女性|女人|女子|女主|女孩/i.test(combined);
+  const hasBoy = /1boy|solo.*boy|one.*man|one.*boy|男性|男人|男子|男主|男孩/i.test(combined);
   const identity =
     first(combined, [
       [/2girl|two.*girl|two.*woman|女同|两位女性/i, 'two adult women'],
+    ]) ||
+    (hasGirl && hasBoy ? 'an adult couple' : '') ||
+    first(combined, [
       [/couple|lovers|情侣/i, 'an adult couple'],
       [/1boy|solo.*boy|one.*man|one.*boy|男性|男人|男子|男主|男孩/i, 'an adult man'],
       [/1girl|solo.*girl|one.*girl|one.*woman|女性|女人|女子|女主|女孩/i, 'an adult woman'],
@@ -81,6 +87,41 @@ export function extractVideoPromptFromImagePrompt(
   ]);
   if (outfit) parts.push(outfit);
 
+  // 地点词既用于判定环境，也从动作匹配文本里剔除：「房车内部…小厨房区」只是地点，
+  // 不能被当成「在厨房做饭」的动作。
+  const LOCATION_PATTERNS: Array<[RegExp, string]> = [
+    [/办公室|写字楼/i, 'in a modern office'],
+    [/卧室/i, 'in a bedroom'],
+    [/酒店/i, 'in a hotel room'],
+    [/浴室|淋浴/i, 'in a bathroom'],
+    [/泳池/i, 'beside a pool'],
+    [/海滩|沙滩/i, 'on a beach'],
+    [/厨房/i, 'in a kitchen'],
+    [/健身/i, 'in a gym'],
+    [/电梯/i, 'inside an elevator'],
+    [/房车/i, 'inside a camper van'],
+    [/车内|轿车|车厢|地铁/i, 'inside a vehicle'],
+    [/摄影棚|直播间/i, 'in a studio'],
+    [/图书馆/i, 'in a library'],
+    [/审讯室|监狱/i, 'in an interrogation room'],
+    [/桑拿/i, 'in a sauna'],
+    [/画室/i, 'in an art studio'],
+    [/病房|医院/i, 'in a hospital room'],
+    [/书店/i, 'in a bookstore'],
+    [/道场/i, 'in a dojo'],
+    [/花店/i, 'in a flower shop'],
+    [/工地/i, 'on a construction site'],
+    [/酒窖/i, 'in a wine cellar'],
+    [/试衣间/i, 'in a fitting room'],
+    [/画廊/i, 'in an art gallery'],
+    [/木屋/i, 'in a snowy cabin'],
+    [/会议室|会客室/i, 'in a meeting room'],
+  ];
+  const envMatches = LOCATION_PATTERNS.filter(([re]) => re.test(combined));
+  const env = envMatches[0]?.[1];
+  let actionText = combined;
+  for (const [re] of envMatches) actionText = actionText.replace(new RegExp(re.source, 'gi'), ' ');
+
   // Main action, with a small English vocabulary for the common themes.
   const actionPairs: Array<[RegExp, string]> = [
     [/doggystyle|doggy|后入|背后/i, 'moves into a rear-entry position'],
@@ -103,7 +144,7 @@ export function extractVideoPromptFromImagePrompt(
     [/masturbat|自慰/i, 'touches themself intimately'],
     [/yoga|瑜伽/i, 'flows through yoga poses'],
     [/massage|按摩/i, 'gives a slow massage'],
-    [/cook|chef|厨房|烹饪/i, 'prepares food at the counter'],
+    [/cook|chef|烹饪/i, 'prepares food at the counter'],
     [/type|打字/i, 'types on a keyboard'],
     [/walk|走进|走向/i, 'walks through the space'],
     [/turn|转头|转身/i, 'turns slowly'],
@@ -112,26 +153,12 @@ export function extractVideoPromptFromImagePrompt(
   ];
   const actions: string[] = [];
   for (const [re, label] of actionPairs) {
-    if (re.test(combined) && !actions.includes(label)) actions.push(label);
+    if (re.test(actionText) && !actions.includes(label)) actions.push(label);
     if (actions.length >= (r18Mode ? 3 : 2)) break;
   }
   if (!actions.length) actions.push('moves naturally with subtle changes in posture and expression');
   parts.push(actions.join(', then '));
 
-  // Environment / lighting.
-  const env = first(combined, [
-    [/office|办公室|写字楼/i, 'in a modern office'],
-    [/bedroom|卧室/i, 'in a bedroom'],
-    [/hotel|酒店/i, 'in a hotel room'],
-    [/bathroom|浴室/i, 'in a bathroom'],
-    [/pool|泳池/i, 'beside a pool'],
-    [/beach|海滩/i, 'on a beach'],
-    [/kitchen|厨房/i, 'in a kitchen'],
-    [/gym|健身/i, 'in a gym'],
-    [/elevator|电梯/i, 'inside an elevator'],
-    [/car|车内|轿车/i, 'inside a car'],
-    [/studio|摄影棚|直播间/i, 'in a studio'],
-  ]);
   if (env) parts.push(env);
   const light = first(combined, [
     [/neon|霓虹/i, 'under neon light'],

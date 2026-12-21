@@ -255,7 +255,36 @@ async def submit_video(request: Request):
     return {'taskId': job.id, 'task_id': job.id}
 
 
-def _query_scan_run_dir(request: Request, tid: str, run_dir: str):
+def _platform_task_state(tid: str, api_key: str):
+    """直接问平台这个任务现在是什么状态：返回 (status_str, error_message)。
+
+    没有内存 Job 时（容器重启 / 进程重启），旧逻辑只看 run_dir 里有没有 mp4，
+    平台任务已经报错就永远返回 PROCESSING，前端一直显示“生成中”。
+    这里读 /proxy/<key>/history/<tid> 的 status 字段，把失败如实带出去。
+    """
+    if not tid or not api_key:
+        return (None, '')
+    try:
+        import http.client
+        conn = http.client.HTTPSConnection(rh.HOST, timeout=15)
+        conn.request('GET', '/proxy/%s/history/%s' % (api_key, tid))
+        j = json.loads(conn.getresponse().read().decode() or '{}')
+        ent = (j or {}).get(tid) or next(iter((j or {}).values()), {}) or {}
+        st = ((ent.get('status') or {}).get('status_str') or '').lower()
+        msg = ''
+        for m in ((ent.get('status') or {}).get('messages') or []):
+            if isinstance(m, list) and len(m) > 1 and m[0] == 'execution_error':
+                d = m[1] or {}
+                msg = '%s on node %s: %s' % (d.get('exception_type') or 'error',
+                                            d.get('node_name') or '?',
+                                            (d.get('exception_message') or '')[:200])
+                break
+        return (st or None, msg)
+    except Exception:
+        return (None, '')
+
+
+def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str = ''):
     """容器重启兜底：内存 Job 丢失时，扫描 run_dir 把已落盘的最终视频（>1MB）返回。
 
     优先按文件名顺序找：
@@ -294,6 +323,23 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str):
                 _prio = 3
             cands.append((_prio, _sz, _fn))
         if not cands:
+            # 没有落盘视频时不要无条件报 PROCESSING：平台任务已失败就必须报失败，
+            # 否则前端会一直转圈（用户看到的“后端已完成，前端还显示生成中”）。
+            _ptids = [tid]
+            try:
+                with open(os.path.join(run_dir, 'platform_task_ids.txt'), 'r', encoding='utf-8') as _tf:
+                    _ptids += [x.strip() for x in _tf.read().split() if x.strip()]
+            except Exception:
+                pass
+            _st, _emsg = None, ''
+            for _pid in dict.fromkeys(_ptids):
+                _st, _emsg = _platform_task_state(_pid, api_key)
+                if _st in ('error', 'success'):
+                    break
+            if _st == 'error':
+                return {'status': 'FAILED', 'taskId': tid,
+                        'message': '视频任务在平台执行失败' + ('：' + _emsg if _emsg else '')
+                                   + '（run_dir 无有效产物）'}
             return {'status': 'PROCESSING', 'taskId': tid,
                     'message': '容器重启后无内存 Job，run_dir 暂无视频（>1MB）—— 等待平台重提交或工作流未完成'}
         cands.sort()   # 优先级 + 同优先级取大
@@ -348,7 +394,7 @@ async def query_task(request: Request):
         # 但 _save_state 持久化的 run_dir 让我们能从磁盘恢复。
         _run_dir = ent.get('run_dir') if isinstance(ent, dict) else None
         if _run_dir and os.path.isdir(_run_dir):
-            return _query_scan_run_dir(request, tid, _run_dir)
+            return _query_scan_run_dir(request, tid, _run_dir, ent.get('api_key') or '')
         return {'status': 'FAILED', 'message': 'job lost（容器已重启且 run_dir 也不在了）'}
     snap = rh.job_snapshot(job)
     stt = snap.get('status')

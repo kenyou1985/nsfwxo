@@ -22,6 +22,12 @@ export interface DaotaiImgConfig {
   ratio: string;
   batch: number;
   refs: string[];
+  /**
+   * 提交给模型的提示词（可选）。任务列表/分镜匹配仍用 task.prompt 原文显示，
+   * 只有真正发给模型时才用它。MOSS 走这个字段：Krea2 风格的 [ANCHOR] 和
+   * "no nudity" 安全宣言会与露骨场景打架。
+   */
+  promptOverride?: string;
 }
 
 export interface TaskResult {
@@ -153,10 +159,5 @@ export interface QueuedTask {
   panelNumber?: number;
   /** 导演台 (daotai) 图片任务专用：调用 /api/daotai/image 所需的参数
    * （与 RunningHub 工作流无关，submitTask 会路由到 nsfwxo 后端 daotai 路由） */
-  daotaiConfig?: {
-    model: 'krea2' | 'krea2-muse' | 'qwen-image-2.1' | 'moss';
-    ratio: string;
-    batch: number;
-    refs: string[];
-  };
+  daotaiConfig?: DaotaiImgConfig;
 }

@@ -517,6 +517,8 @@ async def call_llm(
     content_parts: List[dict],
     temperature: float = 0.3,
     max_tokens: int = 2048,
+    timeout: float = 60.0,
+    max_retries: Optional[int] = None,
 ) -> str:
     """
     Call any model via OpenLux API (api.openlux.ai)，支持多模态内容输入（如图片+文字）。
@@ -539,7 +541,7 @@ async def call_llm(
     client = AsyncOpenAI(
         api_key=api_key,
         base_url=OPENLUX_BASE_URL,
-        timeout=60.0,
+        timeout=timeout,
     )
 
     messages = [
@@ -550,8 +552,9 @@ async def call_llm(
         },
     ]
 
+    _attempts = max_retries if max_retries is not None else _attempts
     last_error: Optional[Exception] = None
-    for retry in range(MAX_RETRIES):
+    for retry in range(_attempts):
         try:
             response = await client.chat.completions.create(
                 model=model_name,
@@ -566,8 +569,8 @@ async def call_llm(
             )
 
             if _is_refusal(result_text or ""):
-                if retry < MAX_RETRIES - 1:
-                    logger.warning(f"[call_llm] {model_name} returned refusal, retry {retry+1}/{MAX_RETRIES}")
+                if retry < _attempts - 1:
+                    logger.warning(f"[call_llm] {model_name} returned refusal, retry {retry+1}/{_attempts}")
                     await asyncio.sleep(_RETRY_BASE_DELAY)
                     continue
                 raise OpenLuxAPIError(f"模型拒绝了请求: {result_text[:200]}")
@@ -577,9 +580,9 @@ async def call_llm(
         except AuthenticationError as e:
             raise OpenLuxAuthError(f"无效的 OpenLux API Key (401): {str(e)}")
         except RateLimitError as e:
-            if retry < MAX_RETRIES - 1:
+            if retry < _attempts - 1:
                 wait_sec = (retry + 1) * 3
-                logger.warning(f"[call_llm] rate limit on {model_name}, retry {retry+1}/{MAX_RETRIES}, waiting {wait_sec}s")
+                logger.warning(f"[call_llm] rate limit on {model_name}, retry {retry+1}/{_attempts}, waiting {wait_sec}s")
                 await asyncio.sleep(wait_sec)
                 continue
             raise OpenLuxRateLimitError(f"OpenLux 请求频率超限 (429): {str(e)}")
@@ -587,13 +590,13 @@ async def call_llm(
             error_text = str(e).lower()
             if "timeout" in error_text or "timed out" in error_text:
                 last_error = OpenLuxTimeoutError(f"OpenLux 请求超时（60秒）: {e}")
-                if retry < MAX_RETRIES - 1:
+                if retry < _attempts - 1:
                     await asyncio.sleep((retry + 1) * _RETRY_BASE_DELAY)
                     continue
                 raise last_error
             last_error = OpenLuxAPIError(f"LLM 调用失败: {str(e)}")
-            if retry < MAX_RETRIES - 1:
-                logger.warning(f"[call_llm] unexpected error on {model_name}: {e}, retry {retry+1}/{MAX_RETRIES}")
+            if retry < _attempts - 1:
+                logger.warning(f"[call_llm] unexpected error on {model_name}: {e}, retry {retry+1}/{_attempts}")
                 await asyncio.sleep(_RETRY_BASE_DELAY)
                 continue
             raise last_error

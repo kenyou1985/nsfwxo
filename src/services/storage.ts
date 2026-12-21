@@ -278,6 +278,10 @@ export interface RandomHistoryItem {
     videoUrl?: string;
     /** 生成的分段视频 URL 列表 */
     videoUrls?: string[];
+    /** 主任务 ID（优先显示 RunningHub 平台任务 ID，而不是内部 job.id） */
+    videoTaskId?: string;
+    /** 本次视频提交在 RunningHub 平台生成的全部任务 ID */
+    videoTaskIds?: string[];
   }[];
   timestamp: number;
 }
@@ -461,7 +465,7 @@ export function addRandomHistory(item: Omit<RandomHistoryItem, 'id' | 'timestamp
 export function updateRandomHistoryResult(
   historyId: string,
   prompt: string,
-  patch: Partial<Pick<RandomHistoryItem['results'][number], 'images' | 'h3Prompt' | 'videoUrl' | 'videoUrls'>>,
+  patch: Partial<Pick<RandomHistoryItem['results'][number], 'images' | 'h3Prompt' | 'videoUrl' | 'videoUrls' | 'videoTaskId' | 'videoTaskIds'>>,
 ): boolean {
   const history = getRandomHistory();
   const target = history.find((h) => h.id === historyId);
@@ -470,7 +474,7 @@ export function updateRandomHistoryResult(
   const promptNorm = (prompt || '').trim();
   for (const r of target.results || []) {
     if ((r.prompt || '').trim() !== promptNorm) continue;
-    for (const key of ['images', 'h3Prompt', 'videoUrl', 'videoUrls'] as const) {
+    for (const key of ['images', 'h3Prompt', 'videoUrl', 'videoUrls', 'videoTaskId', 'videoTaskIds'] as const) {
       const value = patch[key];
       if (value === undefined) continue;
       if (JSON.stringify((r as any)[key]) !== JSON.stringify(value)) {
@@ -1233,4 +1237,3 @@ export function saveGridSession(session: GridSession): void {
 export function clearGridSession(): void {
   clearSession(GRID_SESSION_KEY);
 }
-

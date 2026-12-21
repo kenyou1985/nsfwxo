@@ -37,6 +37,8 @@ export interface DaotaiPollResponse {
   videos?: string[];
   segments?: Array<{ index: number | string; url: string; file?: string; status?: string }>;
   taskId?: string;
+  /** RunningHub 平台真实任务 ID 列表（多段/多路任务会有多个；与平台后台一致） */
+  platform_task_ids?: string[];
   output?: {
     images?: string[];
     thumbs?: string[];

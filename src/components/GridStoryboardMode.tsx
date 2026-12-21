@@ -57,6 +57,52 @@ type GridSize = 4 | 6 | 9 | 12;
  *  12 panels  → 3 cols × 4 rows (3×4)
  *  other → square-root balanced layout (still cols ≤ rows).
  */
+// 自增高度文本框：内容完整显示，不出现滚动条（分镜描述必须一眼看全）。
+function autoGrowTextarea(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + 2}px`;
+  el.style.overflow = 'hidden';
+}
+
+// 图片带加载骨架：大图解码前先占位，避免整块白屏干等。
+// `decode()` 让解码在后台完成再淡入，不会阻塞主线程。
+function GridImage({
+  src, alt, className, style, onClick,
+}: {
+  src: string; alt: string; className?: string; style?: React.CSSProperties; onClick?: () => void;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => { setLoaded(false); setFailed(false); }, [src]);
+  // 骨架没有内容时高度会塌成 0：给一个最小高度，保证占位可见、不跳动。
+  const skeletonStyle: React.CSSProperties = { minHeight: 160, ...style };
+  return (
+    <>
+      {!loaded && !failed && (
+        <div className={`${className || ''} animate-pulse bg-gradient-to-br from-violet-100/70 via-slate-100 to-violet-50`} style={skeletonStyle} />
+      )}
+      {failed ? (
+        <div className={`${className || ''} flex items-center justify-center bg-bg-elevated`} style={style} onClick={onClick}>
+          <Grid3X3 size={20} className="text-text-tertiary/50" />
+        </div>
+      ) : (
+        <img
+          src={src}
+          alt={alt}
+          className={`${className || ''} ${loaded ? '' : 'hidden'}`}
+          style={style}
+          onClick={onClick}
+          loading="lazy"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
+          onError={() => setFailed(true)}
+        />
+      )}
+    </>
+  );
+}
+
 const friendlyVideoError = (message?: string): string => {
   const raw = String(message || '').trim();
   if (!raw || /^(load failed|failed to fetch|networkerror|network request failed)$/i.test(raw)) {
@@ -489,7 +535,16 @@ function enforceEarlyPanelWardrobe(
     if (wardrobe.woman === 'clothed') state.woman = 'clothed';
     if (wardrobe.man === 'clothed') state.man = 'clothed';
   }
-  if (state.undressed) return out;
+  if (state.undressed) {
+    // 脱衣后不回穿：把已经发生的脱衣状态正向延续到后续格子。后续格子通常只写
+    // 体位和动作，模型会按默认服装重新穿好（第 12 镜又穿回衣服的根因）。
+    const carried: string[] = [];
+    if (state.woman === 'nude') carried.push('the adult woman stays bare, her removed clothing left aside');
+    else carried.push('the adult woman keeps the same undress state as the previous tile');
+    if (state.man === 'nude') carried.push('the adult man stays bare, his removed clothing left aside');
+    else carried.push('the adult man keeps the same undress state as the previous tile');
+    return `${out} Wardrobe continuity: ${carried.join('; ')}.`;
+  }
 
   const hasWoman = /\b(?:woman|women|she|her|female|girl)\b|女人|女性|女子|她|女孩|<Picture\s*1>/i.test(out);
   const hasMan = /\b(?:man|men|he|his|him|male|guy)\b|男人|男性|男子|他|壮硕男性/i.test(out);
@@ -572,7 +627,6 @@ export function buildFullGridPromptDetailed(
     const filled = autoFillPanelContent(i + 1, prevText, nextText);
     promptPanels.push({ panel_number: i + 1, scene_description: filled, image_prompt: filled });
   }
-
   const rawPrompts = panels.slice(0, panelTotal).map((p) => (p.image_prompt || p.scene_description || '').trim());
   const firstLabel = rawPrompts[0]?.match(/Panel\s*\d+(?:\s*\(\s*row\s*\d+\s*,\s*column\s*\d+\s*\))?\s*[:：]/i);
   let basePart = firstLabel && firstLabel.index !== undefined
@@ -1026,29 +1080,13 @@ export function GridStoryboardMode({
   const [gridTasks, setGridTasks] = useState<Array<{ taskId: string; themeTitle: string; status: string; progress?: string; panels?: GridPanel[]; startTime?: number; gridSize?: GridSize }>>([]);
   const gridPollIntervalsRef = useRef<ReturnType<typeof setInterval>[]>([]);
 
-  // Completed themes - user can click to load any of them.
-  // Persist the whole theme pool so switching pages / returning does not lose
-  // the stable themeTitle -> video-state mapping.
-  const [completedThemes, setCompletedThemes] = useState<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>(() => {
-    try {
-      const raw = localStorage.getItem('nsfwxo_grid_themes');
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter((t: any) => t && typeof t.themeTitle === 'string' && Array.isArray(t.panels));
-    } catch { return []; }
-  });
+  // 九宫格分镜每次进入都从「选主题」首页开始。
+  // 上次生成的主题只保留在「历史记录」里，由用户主动点击后恢复；
+  // 不能再从 localStorage 自动灌入当前工作池，否则页面会直接跳回
+  // 上一次的「编辑分镜 / 查看分镜」。
+  const [completedThemes, setCompletedThemes] = useState<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>([]);
   const completedThemesRef = useRef<Array<{ themeTitle: string; panels: GridPanel[]; gridSize: GridSize }>>(completedThemes);
   useEffect(() => { completedThemesRef.current = completedThemes; }, [completedThemes]);
-  // 只在本次会话内持久化主题池：历史主题不再被恢复到新会话。
-  // 只持久化已经有大纲的主题，避免刚点“生成”时的空壳覆盖上一轮可用数据。
-  useEffect(() => {
-    try {
-      const ready = completedThemes.filter((t) => t.panels.length > 0);
-      if (ready.length === 0) return;
-      localStorage.setItem('nsfwxo_grid_themes', JSON.stringify(ready));
-    } catch {}
-  }, [completedThemes]);
   const [activeThemeIdx, setActiveThemeIdx] = useState<number>(0);
   // 轮询回调里拿到的 activeThemeIdx 可能是旧闭包值，用 ref 保证判断最新。
   const activeThemeIdxRef = useRef(activeThemeIdx);
@@ -1336,6 +1374,18 @@ export function GridStoryboardMode({
     }
   }, [clearThemeVideoAssets]);
 
+  // 冷启动时统一图片缓存（IndexedDB → 内存）是异步同步的，`getCachedStoryboardPanelImages`
+  // 在同步完成前解析 hash 引用只会拿到空数组。之前挂载恢复立即读取，刷新后就
+  // “图片不见了”。这里显式等同步完成再恢复。
+  const [cacheReady, setCacheReady] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    _ensureSync()
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setCacheReady(true); });
+    return () => { cancelled = true; };
+  }, []);
+
   // Hydrate persisted crop frames from IndexedDB after the unified cache has
   // loaded on a cold page. Keep the cached image data in memory only; the
   // localStorage video map stays small and stores stable URLs/metadata.
@@ -1364,7 +1414,54 @@ export function GridStoryboardMode({
       setCachedFramesMap(nextMap);
     })();
     return () => { cancelled = true; };
-  }, []);
+  }, [cacheReady]);
+
+  // 冷启动图片恢复：等 IndexedDB 同步完成后，把每个主题的九宫格图片 / 逐格图片
+  // 从本地缓存回填到按主题索引的 map。刷新或切页返回都不会再丢图。
+  const hydratedImagesRef = useRef(false);
+  useEffect(() => {
+    if (!cacheReady) return;
+    if (hydratedImagesRef.current) return;
+    hydratedImagesRef.current = true;
+    let cancelled = false;
+    (async () => {
+      const titleMap = (() => {
+        try {
+          const raw = localStorage.getItem(HISTORY_ID_MAP_KEY);
+          return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+        } catch { return {} as Record<string, string>; }
+      })();
+      const history = getGridHistory();
+      const nextGrid: Record<number, string[]> = {};
+      const nextRedrawn: Record<number, Record<number, string[]>> = {};
+      completedThemesRef.current.forEach((theme, idx) => {
+        if (!theme?.panels?.length) return;
+        const hid = currentHistoryIdMap[idx] || titleMap[theme.themeTitle];
+        const item = (hid ? history.find((h) => h.id === hid) : undefined) || history.find((h) => h.plot === theme.themeTitle);
+        if (!item) return;
+        const gridImgs = getCachedStoryboardPanelImages(item.id, 0);
+        if (gridImgs.length > 0) nextGrid[idx] = gridImgs.slice(0, 2);
+        const perPanel: Record<number, string[]> = {};
+        theme.panels.forEach((_, i) => {
+          const imgs = getCachedStoryboardPanelImages(item.id, i);
+          if (imgs.length > 0) perPanel[i] = imgs;
+        });
+        if (Object.keys(perPanel).length > 0) nextRedrawn[idx] = perPanel;
+      });
+      if (cancelled) return;
+      if (Object.keys(nextGrid).length > 0) {
+        setGridImagesMap((prev) => ({ ...nextGrid, ...prev }));
+      }
+      if (Object.keys(nextRedrawn).length > 0) {
+        setRedrawnPanelImagesMap((prev) => {
+          const merged = { ...nextRedrawn };
+          for (const [k, v] of Object.entries(prev)) merged[Number(k)] = { ...merged[Number(k)], ...v };
+          return merged;
+        });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [cacheReady]);
 
   // Favorites
   const [favorites, setFavorites] = useState(() => getFavorites());
@@ -1397,96 +1494,21 @@ export function GridStoryboardMode({
   useEffect(() => { onSuccessRef.current = onSuccess; }, [onSuccess]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
 
-  // Restore session on mount. If a persisted theme pool exists, return to the
-  // last viewed theme instead of wiping everything back to the theme picker.
+  // 每次进入九宫格分镜都固定在「选主题」首页，绝不自动恢复到上次生成的
+  // 编辑/查看步骤。上次结果仍可从右上角「历史记录」主动载入。
   useEffect(() => {
     isGeneratingRef.current = false;
-    // 刷新恢复：把主题名 → historyId 的映射读回来，让后台已完成任务的图片
-    // 能重新归位到对应主题（多主题并行刷新不丢失）。
-    try {
-      const raw = localStorage.getItem(HISTORY_ID_MAP_KEY);
-      if (raw) {
-        const map = JSON.parse(raw) as Record<string, string>;
-        const restored: Record<number, string | null> = {};
-        completedThemesRef.current.forEach((t, idx) => {
-          const hid = map[t.themeTitle];
-          if (hid) restored[idx] = hid;
-        });
-        if (Object.keys(restored).length) setCurrentHistoryIdMap((prev) => ({ ...restored, ...prev }));
-      }
-    } catch {}
-    // Rebuild history entries for themes that have persisted video state but
-    // no matching history row (older versions only wrote history during image
-    // generation, so these themes had no entry to click).
-    try {
-      const existing = getGridHistory();
-      const titles = new Set(existing.map((h) => h.plot));
-      let added = false;
-      // First reflect persisted themes that have no history row at all.
-      completedThemesRef.current.forEach((theme) => {
-        if (titles.has(theme.themeTitle)) return;
-        addGridHistory({
-          plot: theme.themeTitle,
-          grid_size: theme.panels.length,
-          r18: r18Mode,
-          panels: theme.panels,
-        });
-        titles.add(theme.themeTitle);
-        added = true;
-      });
-      // Also recover themes whose only surviving state is a video task map.
-      Object.entries(gridVideoMap).forEach(([key, st]) => {
-        if (/^\d+$/.test(key) || !st?.children?.length || titles.has(key)) return;
-        const theme = completedThemesRef.current.find((t) => t.themeTitle === key);
-        addGridHistory({
-          plot: key,
-          grid_size: st.children.length,
-          r18: r18Mode,
-          panels: theme?.panels || [],
-        });
-        titles.add(key);
-        added = true;
-      });
-      if (added) setHistory(getGridHistory());
-    } catch {}
-    if (completedThemesRef.current.length > 0) {
-      const saved = (() => { try { return localStorage.getItem('nsfwxo_grid_active_theme') || ''; } catch { return ''; } })();
-      const restoreIdx = completedThemesRef.current.findIndex((t) => t.themeTitle === saved);
-      const idx = restoreIdx >= 0 ? restoreIdx : 0;
-      const theme = completedThemesRef.current[idx];
-      if (theme) {
-        const restoredSize = normalizeGridSize(theme.gridSize || theme.panels.length);
-        const historyItem = getGridHistory().find((h) => h.plot === theme.themeTitle);
-        const cachedImages = historyItem ? getCachedStoryboardPanelImages(historyItem.id, 0) : [];
-        const hasRunningTask = taskManager.tasks.some(
-          (t) => t.storyboardInfo && !['FINISHED', 'FAILED'].includes(t.status),
-        );
-        const hasRunningVideo = Object.values(gridVideoMap).some((v) => v?.status === 'running');
-        // 只有还有进行中的生图/视频任务时才恢复到工作页面。
-        // 已完成的结果留在“历史”里，进入九宫格分镜应停留在“选主题”页，
-        // 不能被上一轮的主题持续拉回（用户反馈的“一直自动加载到旧主题”）。
-        if (!hasRunningTask && !hasRunningVideo) {
-          setStep('themes');
-          setPanels([]);
-          setGridImages([]);
-          return;
-        }
-        setActiveThemeIdx(idx);
-        setPanels(normalizePanelsForGrid(theme.panels, restoredSize));
-        setGridSize(restoredSize);
-        if (cachedImages.length > 0) {
-          setGridImages(cachedImages.slice(0, 2));
-          setGridImagesMap((prev) => ({ ...prev, [idx]: cachedImages.slice(0, 2) }));
-          setCurrentHistoryId(historyItem!.id);
-          setCurrentHistoryIdMap((prev) => ({ ...prev, [idx]: historyItem!.id }));
-        }
-        setStep('view');
-        return;
-      }
-    }
     setStep('themes');
     setPanels([]);
     setGridImages([]);
+    setGridImagesMap({});
+    setActiveThemeIdx(0);
+    setSelectedThemes([]);
+    setSelectedTemplates([]);
+    setCurrentHistoryId(null);
+    setCurrentHistoryIdMap({});
+    setSeparatePanelsHistoryId(null);
+    setSeparatePanelsHistoryMap({});
   }, []);
 
   // Persist session
@@ -1870,6 +1892,13 @@ export function GridStoryboardMode({
 
     completedThemesRef.current = merged;
     setCompletedThemes(merged);
+    // 新一批主题：按索引存的图片/分镜/合成图全部清空，避免旧主题资源串到新主题。
+    setGridImagesMap({});
+    setRedrawnPanelImagesMap({});
+    setCompositeSheetUrlMap({});
+    setGridImages([]);
+    setRedrawnPanelImages({});
+    setCompositeSheetUrl(null);
     // 新一批主题：允许它们自动生图。
     autoSubmittedThemesRef.current = new Set();
     pendingAutoThemesRef.current = new Set(newCompleted.map((t) => t.themeTitle));
@@ -2311,6 +2340,14 @@ export function GridStoryboardMode({
     setPanels([]);
     setGridSize(gridSize);
     setCurrentHistoryId(null);
+    // 新一轮主题池：按索引存的图片/分镜/合成图必须全部清空。
+    // 否则新主题沿用旧索引（0、1…），上一批同索引主题的图片会“串”到新主题上。
+    setGridImagesMap({});
+    setRedrawnPanelImagesMap({});
+    setCompositeSheetUrlMap({});
+    setGridImages([]);
+    setRedrawnPanelImages({});
+    setCompositeSheetUrl(null);
     // 新一轮：允许同名主题重新自动生图。
     autoSubmittedThemesRef.current = new Set();
     pendingAutoThemesRef.current = new Set(selectedThemes.map((t) => t.title));
@@ -2888,8 +2925,9 @@ export function GridStoryboardMode({
     for (const t of taskManager.tasks) {
       if (!t.storyboardInfo || ['FINISHED', 'FAILED'].includes(t.status)) continue;
       const idx = resolveThemeIdx(t.storyboardInfo.historyId);
+      // 只认能归属到当前工作池主题的任务。未知/旧会话的 storyboard 任务
+      // 不能把「选主题」首页强行切到「查看分镜」。
       if (idx >= 0) themeRunning.add(idx);
-      else if (!currentHistoryId) themeRunning.add(activeThemeIdx);
     }
     setIsGeneratingMap((prev) => {
       const next = { ...prev };
@@ -3104,6 +3142,8 @@ export function GridStoryboardMode({
 
   const handleHistoryLoad = async (item: GridHistoryItem) => {
     console.log(`${GRID_LOG_PREFIX} handleHistoryLoad:`, item.plot);
+    // 冷启动时统一缓存可能还没同步完，先等一等，否则从 IndexedDB 里恢复图片会拿到空数组。
+    await _ensureSync().catch(() => {});
     // Guard: if a redraw is in progress, don't overwrite the panel state with stale history data.
     // The redraw API call is still running and will update the panels when it completes.
     // A history row must always be viewable. A stale redraw flag must not
@@ -3212,6 +3252,7 @@ export function GridStoryboardMode({
   // running its final merge step. Auto-merge settled batches until a final
   // video URL exists.
   useEffect(() => {
+    if (step === 'themes' || completedThemesRef.current.length === 0) return;
     const key = gridVideoKey(activeThemeIdx);
     const current = gridVideoMap[key] || gridVideoMap[String(activeThemeIdx)];
     const children = current?.children || [];
@@ -3222,7 +3263,7 @@ export function GridStoryboardMode({
     void mergeDoneGridChildren(activeThemeIdx, children).catch((err) => {
       console.error('[grid-video] auto merge failed:', err);
     });
-  }, [activeThemeIdx, gridVideoMap]);
+  }, [activeThemeIdx, gridVideoMap, step]);
 
   // 函数式更新单格状态：并发轮询/重试/合成都基于最新 state 打补丁，
   // 避免「重试拿旧数组覆盖别的格刚完成的进度」导致首帧/视频错位。
@@ -4343,6 +4384,7 @@ export function GridStoryboardMode({
                   { label: '幻想', cat: 'fantasy' },
                   { label: '职场', cat: 'work' },
                   { label: '交通', cat: 'transport' },
+                  { label: '强制凌辱', cat: '强制凌辱' },
                 ].map(({ label, cat }) => (
                   <button
                     key={cat}
@@ -4742,16 +4784,18 @@ export function GridStoryboardMode({
                   </div>
                   <textarea
                     value={panels[promptPanelIdx]?.scene_description || ''}
-                    onChange={(e) => handleUpdatePanel(promptPanelIdx, 'scene_description', e.target.value)}
+                    onChange={(e) => { handleUpdatePanel(promptPanelIdx, 'scene_description', e.target.value); autoGrowTextarea(e.target); }}
+                    ref={(el) => autoGrowTextarea(el)}
                     rows={2}
-                    className="w-full rounded-md border border-purple-100 bg-white px-2 py-1 text-[10px] text-text-primary resize-none focus:outline-none focus:border-purple-300 focus:ring-1 focus:ring-purple-200"
+                    className="w-full rounded-md border border-purple-100 bg-white px-2 py-1 text-[10px] text-text-primary resize-none overflow-hidden focus:outline-none focus:border-purple-300 focus:ring-1 focus:ring-purple-200"
                     placeholder="描述这个镜头..."
                   />
                   <textarea
                     value={panels[promptPanelIdx]?.image_prompt || ''}
-                    onChange={(e) => handleUpdatePanel(promptPanelIdx, 'image_prompt', e.target.value)}
+                    onChange={(e) => { handleUpdatePanel(promptPanelIdx, 'image_prompt', e.target.value); autoGrowTextarea(e.target); }}
+                    ref={(el) => autoGrowTextarea(el)}
                     rows={3}
-                    className="mt-1 w-full rounded-md border border-purple-100 bg-white px-2 py-1 font-mono text-[9px] text-text-primary resize-none focus:outline-none focus:border-purple-300"
+                    className="mt-1 w-full rounded-md border border-purple-100 bg-white px-2 py-1 font-mono text-[9px] text-text-primary resize-none overflow-hidden focus:outline-none focus:border-purple-300"
                     placeholder="English image prompt..."
                   />
                   {redrawnPanelImages[promptPanelIdx]?.length > 0 && (
@@ -4776,7 +4820,7 @@ export function GridStoryboardMode({
                 </div>
               )}
               <div className="mb-0.5 text-[9px] font-semibold text-violet-700">分镜 {promptPanelIdx + 1} · 视频提示词（首帧 → 3 shot）</div>
-              <textarea readOnly value={gridCellPromptFor(promptPanelIdx, panels.length)} rows={6} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5" />
+              <textarea readOnly ref={(el) => autoGrowTextarea(el)} value={gridCellPromptFor(promptPanelIdx, panels.length)} className="w-full text-[9px] font-mono bg-white border border-violet-200 rounded p-1.5 overflow-hidden resize-none" />
               <p className="mt-1 text-[9px] text-violet-600">第 {promptPanelIdx + 1} 格裁剪首帧 → 提交上面这段 3 shot 提示词；{panels.length} 格共 {panels.length * 3} 个 shot，按格顺序拼接成完整视频。</p>
               {gridVideo.status === 'running' && <p className="text-[9px] text-violet-600 mt-1">九宫格分镜生成中 {gridVideo.children?.filter(c => c.status === 'done').length || 0}/{gridVideo.children?.length || 0}…</p>}
               {gridVideo.status === 'error' && <p className="text-[9px] text-red-500 mt-1">失败：{gridVideo.error}</p>}
@@ -4991,11 +5035,12 @@ export function GridStoryboardMode({
                   className="relative group cursor-pointer"
                   onClick={() => setShowLightbox(true)}
                 >
-                  <img
+                  <GridImage
                     src={heroImage}
                     alt="Grid Storyboard"
                     className="w-full h-auto object-contain"
                     style={{ maxHeight: '72vh' }}
+                    onClick={() => setShowLightbox(true)}
                   />
                   <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors flex items-center justify-center">
                     <div className="opacity-0 group-hover:opacity-100 transition-opacity">
@@ -5045,142 +5090,8 @@ export function GridStoryboardMode({
               )}
             </div>
 
-            {/* Panel descriptions - editable with per-panel redraw */}
-            {panels.length > 0 && (
-              <div className="pt-2 border-t border-border">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[10px] text-text-tertiary font-medium">
-                    {displayLang === 'zh' ? '分镜描述（可编辑 / 可单独重绘）' : 'Panel Descriptions (editable / redrawable)'}
-                  </span>
-                  <span className="text-[9px] text-text-tertiary bg-bg-elevated px-1.5 py-0.5 rounded">
-                    {displayLang === 'zh' ? '✏️ 点击编辑 🔄 重绘' : '✏️ Edit 🔄 Redraw'}
-                  </span>
-                </div>
-                {/* 2 cards per row (was 3) so each textarea shows full sentences
-                    instead of clipping on standard laptop viewports. */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-2 gap-2">
-                  {panels.map((panel, idx) => (
-                    <div
-                      key={panel.panel_number}
-                      className={`rounded-lg p-2.5 border transition-colors ${
-                        redrawPanelIdx === idx
-                          ? 'border-orange-300 bg-orange-50/50'
-                          : 'border-purple-100/60 bg-bg-elevated hover:border-purple-200'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="flex items-center justify-center w-5 h-5 rounded-full bg-purple-500 text-white text-[9px] font-bold">
-                            {panel.panel_number}
-                          </span>
-                          <span className="text-[10px] text-purple-600 font-medium">
-                            {displayLang === 'zh' ? '镜' : 'Panel'}
-                          </span>
-                        </div>
-                        <button
-                          onClick={() => handleRedrawPanel(idx)}
-                          disabled={redrawPanelIdx === idx}
-                          className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] text-orange-500 hover:bg-orange-50 transition-colors disabled:opacity-50"
-                          title={displayLang === 'zh' ? '单独重绘此镜' : 'Redraw this panel'}
-                        >
-                          {redrawPanelIdx === idx ? (
-                            <Loader2 size={9} className="animate-spin" />
-                          ) : (
-                            <RefreshCw size={9} />
-                          )}
-                          <span>{displayLang === 'zh' ? '重绘' : 'Redraw'}</span>
-                        </button>
-                      </div>
-                      <textarea
-                        value={panel.scene_description}
-                        onChange={(e) => handleUpdatePanel(idx, 'scene_description', e.target.value)}
-                        rows={2}
-                        className="w-full px-2 py-1 rounded-md border border-purple-100 bg-white text-[10px] text-text-primary resize-none focus:outline-none focus:border-purple-300 focus:ring-1 focus:ring-purple-200"
-                        placeholder={displayLang === 'zh' ? '描述这个镜头...' : 'Describe this scene...'}
-                      />
-                      {/* Redraw progress indicator (view-mode panel) */}
-                      {redrawPanelIdx === idx && (
-                        <div className="mt-2 rounded-md border border-orange-200 bg-orange-50/70 px-2 py-1.5 flex items-center gap-1.5">
-                          <Loader2 size={11} className="animate-spin text-orange-500 flex-shrink-0" />
-                          <span className="text-[10px] text-orange-600 font-medium">
-                            {displayLang === 'zh' ? '重绘中…' : 'Redrawing…'}
-                          </span>
-                        </div>
-                      )}
-                      {/* Redrawn images preview (view-mode panel) */}
-                      {redrawnPanelImages && redrawnPanelImages[idx] && redrawnPanelImages[idx].length > 0 && (
-                        <div className="mt-2 space-y-1">
-                          <div className="text-[9px] text-text-tertiary font-medium flex items-center gap-1">
-                            <span className="w-1 h-1 rounded-full bg-orange-400" />
-                            {displayLang === 'zh' ? `已生成 ${redrawnPanelImages[idx].length} 张` : `${redrawnPanelImages[idx].length} image(s)`}
-                          </div>
-                          <div className="flex flex-col gap-1">
-                            {redrawnPanelImages[idx].map((imgUrl, imgIdx) => (
-                              <div
-                                key={`view-${idx}-${imgIdx}-${imgUrl.slice(-16)}`}
-                                className="relative group rounded-md overflow-hidden border border-purple-100 bg-bg-elevated"
-                                style={{ aspectRatio: '9 / 16' }}
-                              >
-                                <img
-                                  src={imgUrl}
-                                  alt={`Panel ${panel.panel_number} redraw ${imgIdx + 1}`}
-                                  className="absolute inset-0 w-full h-full object-cover cursor-zoom-in hover:scale-105 transition-transform"
-                                  onClick={() => {
-                                    const all = redrawnPanelImages[idx] || [];
-                                    const i = all.indexOf(imgUrl);
-                                    setLightboxPanelIdx(idx);
-                                    setLightboxImageIdx(i >= 0 ? i : 0);
-                                    setLightboxImageList(all);
-                                    setShowRedrawLightbox(true);
-                                  }}
-                                />
-                                <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
-                                  <button
-                                    onClick={() => {
-                                      const all = redrawnPanelImages[idx] || [];
-                                      const i = all.indexOf(imgUrl);
-                                      setLightboxPanelIdx(idx);
-                                      setLightboxImageIdx(i >= 0 ? i : 0);
-                                      setLightboxImageList(all);
-                                      setShowRedrawLightbox(true);
-                                    }}
-                                    className="w-5 h-5 rounded-full bg-white/90 text-gray-800 hover:bg-white flex items-center justify-center"
-                                    title={displayLang === 'zh' ? '放大' : 'Zoom'}
-                                  >
-                                    <ZoomIn size={9} />
-                                  </button>
-                                  <button
-                                    onClick={() => handleDownload(imgUrl)}
-                                    className="w-5 h-5 rounded-full bg-white/90 text-gray-800 hover:bg-white flex items-center justify-center"
-                                    title={displayLang === 'zh' ? '下载' : 'Download'}
-                                  >
-                                    <Download size={9} />
-                                  </button>
-                                  <button
-                                    onClick={() => {
-                                      handleToggleFavorite(imgUrl, panel.image_prompt);
-                                      setFavorites(getFavorites());
-                                    }}
-                                    className={`w-5 h-5 rounded-full flex items-center justify-center transition-colors ${
-                                      isFavoritedFn(imgUrl)
-                                        ? 'bg-red-500 text-white hover:bg-red-600'
-                                        : 'bg-white/90 text-gray-800 hover:bg-white'
-                                    }`}
-                                    title={displayLang === 'zh' ? '收藏' : 'Favorite'}
-                                  >
-                                    <Heart size={9} fill={isFavoritedFn(imgUrl) ? 'currentColor' : 'none'} />
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+            {/* 分镜描述卡片已并入上方「单格分镜」区（图片提示词 ↔ 视频提示词对齐），
+                这里不再重复渲染一份同样的编辑菜单。 */}
           </div>
         </div>
       )}

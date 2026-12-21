@@ -997,6 +997,9 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
 def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
     """构造开放 API 提交参数。seg_prompt 非空 = 手动分段（覆盖 #127 为该段文本）。"""
     cfg = job.cfg
+    # 段号/分镜区间在函数早期就要用到（v11 段提示词注入的 prior_shots），
+    # 必须先解包，否则后面再赋值会触发 UnboundLocalError。
+    seg_no, shot_lo, shot_hi = rng[0], rng[1], rng[2]
     wfc = VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}
     L = []
     def push(nid, f, v):
@@ -1782,7 +1785,6 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
     h2 = ('A cinematic video of the young woman from <Picture 1> standing alone in a '
           'rain-soaked neon alley at night, slow dolly shot, moody atmosphere, film grain, '
           'shallow depth of field.')
-    seg_no, shot_lo, shot_hi = rng[0], rng[1], rng[2]
     if seg_prompt:
         if job.cfg.get('global_split'):
             # 切分模式（手动重跑）：只注入段文本，500 置空 + 501=false
@@ -2545,8 +2547,16 @@ def _concat_videos(job, paths, out):
             try:
                 _N = int(job.cfg.get('total_segs') or 0)
                 _d = int(job.cfg.get('duration', 15))
+                # 多段链：每段由 #2008 match_tail 去掉重叠帧，净长 = 总帧 - 重叠帧（默认 retain=5）。
+                _chain_overlap = 0
+                if job.wf_json and isinstance(job.wf_json.get('2008'), dict):
+                    _rof = (job.wf_json['2008'].get('inputs') or {}).get('retain_overlap_frames')
+                    try:
+                        _chain_overlap = int(_rof[1]) if isinstance(_rof, list) and len(_rof) > 1 else int(_rof or 0)
+                    except Exception:
+                        _chain_overlap = 0
                 if _N >= 2 and len(paths) == 1:
-                    _sl = h3_frames(_d) / 24.0 - 48 / 24.0
+                    _sl = h3_frames(_d) / 24.0 - (48 + _chain_overlap) / 24.0
                     _seams = [round(k * _sl, 4) for k in range(1, _N) if k * _sl > 0.8]
             except Exception:
                 _seams = None
@@ -2767,7 +2777,7 @@ def _normalize_audio(job, path):
 # ---------- 任务执行 ----------
 
 def _build_chain_plan_light(prompt, cfg, seg_duration=30):
-    text = str(prompt or '')
+    text = _chain_cap_dialogues_text(_chain_cap_two_men_text(str(prompt or '')))
     lines = text.split('\n')
     header, shots, cur = [], [], None
     for ln in lines:
@@ -2910,13 +2920,101 @@ def _chain_split_zone(zone):
     return (lead0 or '').strip(), [b.strip() for b in shots if b.strip()], ''
 
 
+_CHAIN_CAP_MEN_EN_RE = re.compile(
+    r'(?i)\b(?P<num>three|four|five|six|[3-9]\d*)\s+'
+    r'(?P<tail>(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males|guests|creditors|abductors|attackers|'
+    r'collectors|assailants|kidnappers|thugs|gang\s+members))\b')
+_CHAIN_CAP_ORD_EN_RE = re.compile(
+    r'(?i)\b(?P<art>the|a|an)\s+(?:third|fourth|fifth|sixth|[3-9]\d*th)\s+'
+    r'(?P<tail>(?:[a-z-]+\s+){0,3}(?:man|male|creditor|abductor|attacker|collector|assailant|'
+    r'kidnapper|thug|guest|gang\s+member))\b')
+_CHAIN_CAP_MEN_ZH_RE = re.compile(
+    r'(?<!第)(?P<num>三名|三个|四名|四个|五名|五个|六名|六个|数名|多名|几名|一群)'
+    r'(?P<tail>(?:成年)?(?:男人|男性|男子|宾客|债主|打手|劫匪|绑匪|同伙|打手们))')
+_CHAIN_CAP_ORD_ZH_RE = re.compile(
+    r'第(?P<ord>三|四|五|六)(?P<tail>(?:名|个)?(?:成年)?(?:男人|男性|男子|债主|打手|劫匪|绑匪|同伙|宾客))')
+_CHAIN_NEG_BEFORE_RE = re.compile(
+    r'(?i)\b(?:no|not|never|without|none|zero|at\s+most|up\s+to|maximum|max|only|exactly|less\s+than|fewer\s+than)\b|'
+    r'不得|不能|禁止|绝不|不许|不要|不可|只可|只允许|只能|最多|不超过|上限')
+
+
+def _chain_cap_two_men_text(text):
+    """全局硬上限：任何剧本（含轮辱/多人主题）最多出现 2 名成年男性。
+
+    只改写“肯定式”的 3 人及以上表述；带 no/never/不得/最多 等的否定或上限句
+    保持不变，避免把 “never a third man” 改成 “never a second man”。
+    """
+    if not text:
+        return text
+
+    def _negated(src, pos, span=56):
+        pre = src[max(0, pos - span):pos]
+        clause = re.split(r'[.!?;；。\n]', pre)[-1]
+        return bool(_CHAIN_NEG_BEFORE_RE.search(clause))
+
+    def _en_num(m):
+        if _negated(m.string, m.start()):
+            return m.group(0)
+        return 'two ' + m.group('tail')
+
+    def _en_ord(m):
+        if _negated(m.string, m.start()):
+            return m.group(0)
+        return '%s second %s' % (m.group('art'), m.group('tail'))
+
+    def _zh_num(m):
+        if _negated(m.string, m.start()):
+            return m.group(0)
+        return '两名' + m.group('tail')
+
+    def _zh_ord(m):
+        if _negated(m.string, m.start()):
+            return m.group(0)
+        return '第二' + m.group('tail')
+
+    out = _CHAIN_CAP_ORD_EN_RE.sub(_en_ord, text)
+    out = _CHAIN_CAP_MEN_EN_RE.sub(_en_num, out)
+    out = _CHAIN_CAP_ORD_ZH_RE.sub(_zh_ord, out)
+    out = _CHAIN_CAP_MEN_ZH_RE.sub(_zh_num, out)
+    return out
+
+
+_CHAIN_DIALOGUE_TAG_RE = re.compile(
+    r'(?:(\(\s*S\d+\s*\))\s*:\s*)?<d>(.*?)</d>', re.S | re.I)
+
+
+def _chain_cap_dialogues_text(text, seen=None, limit=3):
+    """全局对白预算：整个视频只保留最多 ``limit`` 句互不重复的台词。
+
+    H3 的并行 route 各自生成音频；旧逻辑只在本 route 内去重，不同 route 会重复
+    同一句对白，听感就是回声/双重人声。这里在切 route 之前做全局唯一预算。
+    """
+    seen = seen if seen is not None else set()
+    if not text:
+        return text
+
+    def _repl(m):
+        inner = (m.group(2) or '').strip()
+        norm = re.sub(r'\s+', ' ', re.sub(r'[，。！？,.!?;；:：\"\'“”‘’（）()—\-]', '', inner)).strip().lower()
+        if not norm or norm in seen or len(seen) >= int(limit):
+            return ''
+        seen.add(norm)
+        who = (m.group(1) or '').strip()
+        return ((who + ': ') if who else '') + '<d>' + inner + '</d>'
+
+    out = _CHAIN_DIALOGUE_TAG_RE.sub(_repl, text)
+    out = re.sub(r'[ \t]{2,}', ' ', out)
+    out = re.sub(r'\(\s*S\d+\s*\)\s*:\s*(?=\n|$)', '', out, flags=re.I)
+    return out
+
+
 def _chain_parse_full(text):
     """整段官方六段式提示词 → 可重复继承的信封 dict：
     head=subject_definitions/summary/retention_analysis（detailed_description 之前）；
     lead=detailed_description 内首镜前的开场/风格句；blocks=各分镜块；
     tail=末镜之后的质量/解剖约束；audio=overall_soundscape 到 non_diegetic_music/speaker_mapping 全块。
     structured=False 表示缺少 detailed_description 分区头 → 退回旧 common+段落兜底，旧提示词行为不变。"""
-    text = text or ''
+    text = _chain_cap_two_men_text(text or '')
     # 修复：分镜锚点可能出现在 detailed_description 之前（提示词把 Shot 1 写在头部），
     # 不能让这些 shot 进入每段重复继承的 head（会重复台词）。
     _first_shot = re.search(r'(?m)^\s*\[\s*(?:Shot|SHOT|分镜|镜头)\s*\d+\s*\]', text)
@@ -2928,7 +3026,13 @@ def _chain_parse_full(text):
         _lead, _blocks, _tail = _chain_split_zone(zone)
         _audio = text[_cut:].strip()
         head = re.sub(r'\[Shot\s+(\d+)\]', r'(Shot \1)', head, flags=re.I)
-        return {'structured': True, 'head': head, 'lead': _lead, 'blocks': _blocks, 'tail': _tail, 'audio': _audio}
+        _seen_d = set()
+        return {'structured': True,
+                'head': _chain_cap_dialogues_text(head, _seen_d),
+                'lead': _chain_cap_dialogues_text(_lead, _seen_d),
+                'blocks': [_chain_cap_dialogues_text(b, _seen_d) for b in _blocks],
+                'tail': _chain_cap_dialogues_text(_tail, _seen_d),
+                'audio': _chain_cap_dialogues_text(_audio, _seen_d)}
     head, zone = _extract_desc_zone(text)
     if not zone:
         common, blocks = _chain_parse_common_shots(text)
@@ -2952,8 +3056,13 @@ def _chain_parse_full(text):
     # 不参与锚点切分，统一改圆括号，避免后续锚点正则误命中导致块错位。
     head = re.sub(r'\[Shot\s+(\d+)\]', r'(Shot \1)', head, flags=re.I)
     head = re.sub(r'\[reference\s+generation\]\s*', '', head, flags=re.I)
-    return {'structured': True, 'head': head.strip(), 'lead': lead,
-            'blocks': blocks, 'tail': tail, 'audio': audio}
+    _seen_d = set()
+    return {'structured': True,
+            'head': _chain_cap_dialogues_text(head.strip(), _seen_d),
+            'lead': _chain_cap_dialogues_text(lead, _seen_d),
+            'blocks': [_chain_cap_dialogues_text(b, _seen_d) for b in blocks],
+            'tail': _chain_cap_dialogues_text(tail, _seen_d),
+            'audio': _chain_cap_dialogues_text(audio, _seen_d)}
 
 
 def _chain_clean_shot(text):
@@ -2962,12 +3071,31 @@ def _chain_clean_shot(text):
     if not text:
         return ''
     b = text.replace('她', '<Picture 1>').replace('他', '<Picture 2>')
+    # 声景/配乐/音色行属于段尾声景区，混进分镜正文会被当成又一遍口播。
+    b = re.sub(r'(?m)^\s*(?:overall_soundscape|整体音效|整体声景|soundscape|non_diegetic_music|配乐|'
+               r'背景音乐|speaker_mapping|音色映射)\s*:.*$\n?', '', b)
+    # 每段只生成一个镜头的动作时，[Shot N] 会退化成只有状态句/承接句的空镜：
+    # H3 会在该时间片重复上一镜的画面与声音（听感就是回声/拖尾），直接删掉这个锚点，
+    # 让该段动作并入上一镜连续生成。
+    _blocks = re.split(r'(?m)(?=^\s*\[Shot\s+\d+\])', b)
+    _kept = []
+    for _blk in _blocks:
+        if re.match(r'^\s*\[Shot\s+\d+\]', _blk):
+            _rest = re.sub(r'^\s*\[Shot\s+\d+\]\s*(?:\d{1,2}[:.]\d{2}(?:\.\d+)?)?[ \t]*', '', _blk)
+            _rest = re.sub(r'(?m)^\s*Current state at this shot:[^\n]*\n?', '', _rest)
+            _rest = re.sub(r'The same continuous action carries over[^.]*\.?', '', _rest)
+            _rest = re.sub(r'\[(?:Rig|Wardrobe/Action)[^\]]*\][^\n]*\n?', '', _rest)
+            _has_dialogue = bool(re.search(r'<d>', _rest))
+            if not _has_dialogue and len(re.sub(r'[\s\W\d]+', '', _rest)) < 12:
+                continue
+        _kept.append(_blk)
+    b = ''.join(_kept)
     b = re.sub(r'承接上一镜[^。\n]*[。，,]?', '', b)
     b = re.sub(r'Continuing (?:from )?the[^.]*\.\s*', '', b, flags=re.I)
     b = re.sub(r'Continuing from the previous shot,?\s*', '', b, flags=re.I)
     b = re.sub(r'At\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b, flags=re.I)
     b = re.sub(r'(?<=[，,、（(])\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b)
-    b = re.sub(r'(?m)^\s*(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])\s*\d{1,2}[:.]\d{2}(?:\.\d+)?\s*', r'\1 ', b)
+    b = re.sub(r'(?m)^([ \t]*\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])[ \t]*\d{1,2}[:.]\d{2}(?:\.\d+)?[ \t]*', r'\1 ', b)
     b = re.sub(r'(?m)^\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', b)
     b = b.replace('</d>', '</d>\n')
     out = []
@@ -2975,7 +3103,25 @@ def _chain_clean_shot(text):
         line = line.rstrip()
         line = re.sub(r'^(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])\s*[，,、]?\s*',
                       r'\1 ', line)
+        line = re.sub(r'\bthe the\b', 'the', line, flags=re.I)
+        line = re.sub(r'(\[[^\]]+\])\s+([.,;:])', r'\1', line)
         line = re.sub(r'[ \t]{2,}', ' ', line).strip()
+        # 台词标签不能背对嘴型：<d> 必须在同一行紧跟 (S1)/(S2)，
+        # 单独一行的裸 <d>…</d> 会让 H3 把它当旁白/额外音轨再读一遍。
+        if re.match(r'^<d>', line):
+            _who = 'S1'
+            for _prev in reversed(out):
+                _m = re.search(r'\((S[12])\)\s*:\s*$', _prev)
+                if _m:
+                    _who = _m.group(1)
+                    break
+            line = '(%s): %s' % (_who, line)
+        if out:
+            # </d> 之后断行留下的裸台词续行，挂回上一行而不是新起一行
+            _tail_prev = out[-1]
+            if re.search(r'\((S[12])\)\s*:\s*<d>[^<]*$', _tail_prev) and not re.match(r'^\(S[12]\)', line):
+                out[-1] = _tail_prev.rstrip() + ' ' + line
+                continue
         if line:
             out.append(line)
     return '\n'.join(out)
@@ -3001,45 +3147,148 @@ _CHAIN_PARTIAL_RE = re.compile(
     r'taking off|takes off|removes? (?:the )?(?:coat|dress|shirt|clothes)|'
     r'pulls? (?:off|down)|exposes?|reveal\w* (?:breasts|underwear)|'
     r'skirt (?:lifted|raised)|dress (?:pulled|removed))\b', re.I)
+# 只认“真的发生性接触/裸露性器官”的表述。
+# 单纯提到 penis / genitals / vagina 不算：分镜里常有“no skin of breasts or genitals is shown”
+# 这类否定句，旧正则会把它判成性交，导致第 2 镜就被标成 already nude。
+_CHAIN_NEGATION_RE = re.compile(
+    r"(?i)\b(?:no|not|never|without|nothing|none|neither|nor|zero|"
+    r"don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|wasn'?t|weren'?t|won'?t|wouldn'?t|"
+    r"can'?t|cannot|couldn'?t|shouldn'?t|hasn'?t|haven'?t|hadn'?t)\b")
+
+
+def _chain_pattern_hit(pattern, text):
+    """Return the first non-negated regex match in *text* (or None).
+
+    H3 shot text is full of negative continuity clauses such as
+    "no penetration yet" or "there is no repositioning".  A plain .search()
+    treats those as the action itself, which is how early shots used to be
+    marked as penetration/nude.  Negation is only checked inside the same
+    clause (up to the previous comma/semicolon/sentence boundary) so phrases
+    like "without a pause, he drives into her" still count as positive.
+    """
+    t = text or ''
+    for m in pattern.finditer(t):
+        s = m.start()
+        # 否定词经常统领逗号并列项： “with no undressing, oral sex or penetration yet”。
+        # 因此以句号/分号/换行为界取整句（而不是在逗号处截断），否则 “oral sex or”
+        # 这一小段会丢掉前面的 no，把否定句误判成动作。
+        prefix = t[max(0, s - 240):s]
+        clause = re.split(r'[.!?;\n]', prefix)[-1]
+        # “without (a) pause/delay, he drives into her” 里的 without 不是动作否定。
+        clause = re.sub(
+            r'(?i)\bwithout\s+(?:a|an|any)?\s*(?:pause|delay|hesitation|warning|interruption|break)\b',
+            ' ', clause)
+        clause = re.split(r'(?i)\b(?:but|yet|though|although|whereas)\b', clause)[-1]
+        if _CHAIN_NEGATION_RE.search(clause):
+            continue
+        return m
+    return None
+
+
 _CHAIN_SEX_RE = re.compile(
-    r'\b(?:penis|cock|dick|vagina|pussy|clitoris|genitals?|oral sex|'
-    r'blowjob|fellatio|insert\w*|penetrat\w*|thrust(?:ing)?|fuck\w*|'
-    r'intercourse|cowgirl|missionary|doggy|ejaculat\w*|suck\w*|'
-    r'69)\b', re.I)
+    r'\b(?:oral sex|blowjob|fellatio|deepthroat|insert\w*|penetrat\w*|thrust(?:ing|s)?|'
+    r'fuck\w*|intercourse|cowgirl|reverse[\s-]?cowgirl|missionary|doggy(?:style)?|'
+    r'ejaculat\w*|creampie|69|'
+    r'(?:penis|cock|dick|shaft)\s+(?:in|into|inside|sliding|pushes|enters|buried)|'
+    r'(?:vagina|pussy)\s+(?:around|grips|milks|clenches)|'
+    r'(?:her|his)\s+(?:bare|naked|exposed)\s+(?:penis|cock|pussy|genitals?)|'
+    r'(?:sucks?|sucking|lick(?:s|ing)?)\s+(?:the|his|her)\s+(?:cock|penis|shaft|pussy|clit(?:oris)?)|'
+    r'mouth\s+(?:around|on)\s+(?:the|his)\s+(?:penis|cock|shaft))\b', re.I)
 _CHAIN_INTERCOURSE_RE = re.compile(
-    r'\b(?:insert\w*|penetrat\w*|thrust(?:ing)?|fuck\w*|intercourse|'
+    r'\b(?:penetrat\w*|thrust(?:ing)?|fuck\w*|intercourse|'
     r'cowgirl|missionary|doggy|ejaculat\w*)\b', re.I)
 _CHAIN_ORAL_RE = re.compile(
     r'\b(?:oral(?:\s+sex)?|blowjob|fellatio|deepthroat|deep[\s-]throat|cunnilingus|'
     r'lick(?:s|ing|ed)?\b[^.\n]{0,90}\b(?:pussy|clit(?:oris)?|cock|penis|shaft|balls?)|'
     r'suck(?:s|ing|ed)?\b[^.\n]{0,80}\b(?:clit(?:oris)?|cock|penis|shaft|balls?|nipple)|'
     r'(?:take|takes|taking)\b[^.\n]{0,90}\b(?:into|between)\s+(?:her|his)\s+(?:mouth|lips)|'
-    r'lips?\b[^.\n]{0,60}\b(?:sealed|wrapped|around|slide|down)\b[^.\n]{0,60}\b(?:shaft|cock|penis|head)|'
-    r'mouth\b[^.\n]{0,50}\b(?:on|around)\s+(?:his|her)\s+(?:shaft|cock|penis|pussy|clit)|'
+    r'(?:her|his|the)\s+(?:lips|mouth)\b[^.\n]{0,30}\b(?:sealed|wrapped|clamped|locked|fastened|tight|closed)\s+(?:around|on)\b[^.\n]{0,30}\b(?:shaft|cock|penis|head)|'
+    r'(?:mouth|throat)\b[^.\n]{0,30}\b(?:on|around|full of|stuffed with)\s+(?:his|her|the)\s+(?:shaft|cock|penis|pussy|clit)|'
     r'tongue\b[^.\n]{0,70}\b(?:clit(?:oris)?|pussy|shaft|cock|penis)|'
     r'(?:oral|mouth)\s+(?:finish|ejaculat\w*)|ejaculat\w*\b[^.\n]{0,60}\binto\s+(?:her|his)\s+mouth)\b', re.I)
+_CHAIN_ORAL_EXTRA_RE = re.compile(
+    r'(?i)\b(?:cock|penis|shaft|glans|head)\b[^.\n]{0,40}\b(?:into|inside|past|between|through)\s+(?:her|his)?\s*(?:lips|mouth|throat)\b|'
+    r'\b(?:mouth|throat)\b[^.\n]{0,30}\b(?:around|on|full of|stuffed with)\b[^.\n]{0,20}\b(?:cock|penis|shaft)\b|'
+    r'\b(?:her|his)\s+(?:lips|mouth)\b[^.\n]{0,20}\b(?:sealed|wrapped|clamped|locked|fastened|tight|closed)\s+(?:around|on)\b[^.\n]{0,20}\b(?:cock|penis|shaft|head)\b')
 _CHAIN_PENETRATION_RE = re.compile(
-    r'\b(?:penetrat\w*|insert\w*|thrust(?:ing|s)?|fuck\w*|intercourse|'
-    r'enters?\s+(?:her|him)|drives?\s+into\s+(?:her|him)|rocks?\s+into\s+(?:her|him)|pounds?\s+into\s+(?:her|him)|'
-    r'takes?\s+(?:her|him)\s+from\s+behind|lower\w*\b[^.\n]{0,50}\b(?:onto|on)\s+his\s+(?:shaft|lap)|'
-    r'rides?\s+(?:him|his)|riding\s+him|straddles?\b[^.\n]{0,50}\b(?:his\s+)?(?:lap|shaft|hips)|'
-    r'cowgirl|reverse[\s-]?cowgirl|missionary|doggy(?:style)?|spooning|prone|piledriver|seated[\s-]?edge|wall[\s-]?squat|'
-    r'hips?\s+(?:joined|meets?|meeting|flush|pressing?|rocking)|joined\s+(?:at|where|hips)|'
-    r'buried\b[^.\n]{0,60}\binside|inside\s+(?:her|him)|creampie|ejaculat\w*\s+(?:deep\s+)?inside|deep\s+inside\s+her)\b', re.I)
+    r'\b(?:penetrat\w*|intercourse|creampie|cowgirl|reverse[\s-]?cowgirl|missionary|doggy(?:style)?|'
+    r'spooning|prone[\s-]?bone|piledriver|butterfly position|lotus(?: position)?|sheathed|'
+    r'(?:thrust|fuck|pound|slam|ram|push|shove|plunge|bury|insert|slide|slip|ease)\w*\b[^.\n]{0,45}\b(?:into|inside|deep inside|to the hilt|hilt-deep|balls-deep|up into|down into|back into)\b[^.\n]{0,30}\b(?:her|him)\b(?!\s+(?:throat|mouth|lips|face|tongue|jaw|cheek|hair|eyes))|'
+    r'\bdrives?\s+(?:his\s+)?(?:erect\s+)?(?:cock|penis|shaft|dick|erection|himself)\b[^.\n]{0,30}\b(?:into|inside|deep inside|to the hilt|hilt-deep|balls-deep|up into|down into|back into)\b[^.\n]{0,30}\b(?:her|him)\b|'
+    r'hips?\s+(?:joined|flush|pressing|rocking|meeting|rolling on his lap)|'
+    r'(?:pelvis|groin|hips?)\b[^.\n]{0,20}\b(?:joined|flush|pressed)|'
+    r'buried\b[^.\n]{0,30}\b(?:inside|in her|in him|to the hilt|balls-deep|deep)|'
+    r'takes?\s+(?:her|him)\s+from\s+behind|'
+    r'enters?\s+(?:her|him)\b(?!\s+(?:mouth|throat|lips))|'
+    r'riding\s+(?:him|his)|rides?\s+(?:him|his)|straddles?\b[^.\n]{0,30}\b(?:lap|shaft|hips)|'
+    r'lower\w*\b[^.\n]{0,35}\b(?:onto|on)\s+(?:his|the)\s+(?:shaft|cock|penis|lap)|'
+    r'deep\s+inside\s+(?:her|him)|ejaculat\w*\s+(?:deep\s+)?inside\s+(?:her|him)|'
+    r'(?:penis|cock|dick|shaft)\b[^.\n]{0,30}\b(?:in|into|inside)\s+(?:her|him)\b(?!\s+(?:mouth|throat|lips)))\b', re.I)
+_CHAIN_PEN_TARGET_RE = re.compile(
+    r'(?is)(?:\b(?:vagina|pussy|anus|ass|rectum)\b[^.\n]{0,45}\b(?:insert\w*|penetrat\w*|thrust\w*|slam\w*|pound\w*|driv\w*|buried|sink\w*|slid\w*|inside|into)\b|'
+    r'\b(?:insert\w*|penetrat\w*|thrust\w*|slam\w*|pound\w*|driv\w*|buried|sink\w*|slid\w*)\b[^.\n]{0,45}\b(?:vagina|pussy|anus|ass|rectum)\b|'
+    r'\b(?:cowgirl|reverse[\s-]?cowgirl|missionary|doggy(?:style)?|spooning|prone[\s-]?bone|piledriver|butterfly position|lotus position)\b|'
+    r'\bhips?\s+(?:joined|flush|pressing|rocking|meeting)\b)')
+# 群像/轮辱主题的固定制约提示：旧版把带“多名施暴者”的镜头也写成
+# “Exactly two adults”，与 <Picture 1> + 两名及以上男性的分镜正文冲突，
+# H3 会压成双人互动，画面里只剩一个插入者/一个个姿势。
+_CHAIN_MULTI_MAN_RE = re.compile(
+    r'(?i)(?:\b(?:two|three|four|five|\d+)\s+(?:masked\s+)?'
+    r'(?:men|bodyguards?|guards?|soldiers?|strangers?|attendants?|males?|friends?|brothers?|'
+    r'assailants?|kidnappers?|clients?|partners?)\b|'
+    r'\b(?:another|a\s+second|a\s+third|the\s+other)\s+(?:masked\s+)?(?:man|male|bodyguard|guard|stranger|kidnapper)\b|'
+    r'\bgroup\s+of\s+(?:men|guards|bodyguards|strangers)\b)')
+
+# 非性交打斗：拳/肘/膝/脚等攻击句子里的 “drive ... into ... her/him” 不是插入。
+_CHAIN_STRIKE_RE = re.compile(
+    r'(?i)\b(?:drives?|shoves?|pushes?|slams?|rams?|throws?|swings?|jams?)\s+'
+    r'(?:her|his|their|the)\s+(?:[a-z]+\s+){0,2}(?:elbow|knee|fist|foot|heel|forehead|palm|shoulder|'
+    r'knuckles?|hand|arm|leg)\b(?:\s+(?:into|against|onto|toward)\b[^.,;!\n]{0,60})?')
+
+
+def _chain_has_oral_cue(text):
+    t = text or ''
+    return bool(_chain_pattern_hit(_CHAIN_ORAL_RE, t) or _chain_pattern_hit(_CHAIN_ORAL_EXTRA_RE, t))
+
+
+def _chain_has_multi_man(text):
+    """Negation-aware multi-man detection (ignore 'never add a second man')."""
+    return bool(_chain_pattern_hit(_CHAIN_MULTI_MAN_RE, text or ''))
+
+
 def _chain_action_for_text(text):
     t = text or ''
-    if _CHAIN_PENETRATION_RE.search(t):
+    # 先把非性交拳打脚踢（drive/shove her elbow into his ribs 等）替换掉，
+    # 避免 “drive ... into ... her/him” 被误判成 penetration。
+    t = _CHAIN_STRIKE_RE.sub(' ', t)
+    _oral_cue = _chain_has_oral_cue(t)
+    _pen_target = bool(_chain_pattern_hit(_CHAIN_PEN_TARGET_RE, t))
+    # 口交镜中的 “thrust / into her throat / between her lips” 都是口交动作。
+    # 只有明确的阴道/后庭目标或插入体位，才和口交同时归为插入（允许真实并存镜头）。
+    if _pen_target:
         return 'penetration'
-    if _CHAIN_ORAL_RE.search(t):
+    if _oral_cue and _chain_pattern_hit(_CHAIN_PENETRATION_RE, t):
+        pen_m = _chain_pattern_hit(_CHAIN_PENETRATION_RE, t)
+        span = pen_m.group(0).lower()
+        if not re.search(r'(?:mouth|throat|lips|tongue)', span):
+            return 'penetration'
+    if _chain_pattern_hit(_CHAIN_PENETRATION_RE, t):
+        return 'penetration'
+    if _oral_cue:
         return 'oral'
-    if _CHAIN_SEX_RE.search(t) or _CHAIN_INTIMATE_RE.search(t):
+    if _chain_pattern_hit(_CHAIN_SEX_RE, t) or _chain_pattern_hit(_CHAIN_INTIMATE_RE, t):
         return 'foreplay'
-    if _CHAIN_PARTIAL_RE.search(t) or _CHAIN_FULL_NUDE_RE.search(t):
+    if _chain_pattern_hit(_CHAIN_PARTIAL_RE, t) or _chain_pattern_hit(_CHAIN_FULL_NUDE_RE, t):
         return 'undress'
     return 'none'
+
+
 _CHAIN_INTIMATE_RE = re.compile(
-    r'\b(?:kiss\w*|embracing|hugs? (?:the )?waist|touches? (?:the )?(?:buttocks|breasts)|'
-    r'kneads? (?:their|her|his)?\s*(?:buttocks|breasts)|foreplay)\b', re.I)
+    r'\b(?:kiss\w*|embracing|hugs? (?:the )?waist|touches? (?:the )?(?:buttocks|breasts|nipples?)|'
+    r'kneads? (?:their|her|his)?\s*(?:buttocks|breasts)|foreplay|'
+    r'(?:rubs?|rubbing|circles?|strokes?)\b[^.\n]{0,35}\b(?:clit(?:oris)?|pussy|nipples?|breasts?)|'
+    r'(?:pushes?|slides?|presses?)\b[^.\n]{0,25}\bfingers?\b[^.\n]{0,35}\b(?:between|into|inside|across)\b[^.\n]{0,30}\b(?:thighs|folds|clit(?:oris)?|pussy|vagina)|'
+    r'spreads?\b[^.\n]{0,25}\b(?:wet\s+)?folds)\b', re.I)
 
 
 def _chain_scene_dominant(blocks):
@@ -3069,69 +3318,98 @@ def _chain_align_scene(head, blocks):
     return head
 
 
+def _chain_apply_wardrobe_cues(text, st):
+    """Apply positive full-nude / partial-nude claims to the right subject.
+
+    Pronouns are scoped to the nudity clause itself, not the whole sentence:
+    "the men tear her clothes off until she is completely nude" changes only
+    the woman (the men are the actors of the undressing, not the nude subject).
+    Only when the local clause has no explicit subject do we fall back to the
+    sentence's gender cues.
+    """
+    for sent in re.split(r'(?<=[.!?])\s+|\n+', text or ''):
+        if not sent.strip():
+            continue
+        for kind, pat in (('nude', _CHAIN_FULL_NUDE_RE), ('partial', _CHAIN_PARTIAL_RE)):
+            hit = _chain_pattern_hit(pat, sent)
+            if not hit:
+                continue
+            local = sent[max(0, hit.start() - 72):hit.start()]
+            local = re.split(r'[.;,\u2014\uff0c]|\b(?:until|while|as|before|after|when|with|and|but|then)\b', local, flags=re.I)[-1]
+            local = local + ' ' + sent[hit.start():min(len(sent), hit.end() + 32)]
+            both = bool(re.search(r'\b(?:both|they|their|subjects?|two adults)\b', local, re.I))
+            she = both or bool(re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', local, re.I))
+            he = both or bool(re.search(r'\b(?:he|him|his|man|male|<picture\s*2>)\b', local, re.I))
+            if not (she or he):
+                # No explicit subject in the clause: use sentence-level cues only.
+                both = bool(re.search(r'\b(?:both|they|their|subjects?|two adults)\b', sent, re.I))
+                local2 = sent[max(0, hit.start() - 36):min(len(sent), hit.end() + 36)]
+                she = both or bool(re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', local, re.I))
+                he = both or bool(re.search(r'\b(?:he|him|his|man|male|<picture\s*2>)\b', local, re.I))
+            if kind == 'nude':
+                if she:
+                    st['she'] = 'nude'
+                if he:
+                    st['he'] = 'nude'
+            else:
+                if she and st.get('she') != 'nude':
+                    st['she'] = 'partial'
+                if he and st.get('he') != 'nude':
+                    st['he'] = 'partial'
+            break
+    return st
+
+
 def _chain_state_before(prev_blocks, head):
-    """根据前序分镜的动作顺序推断当前段起始服装/动作状态。
-    不能只看 'fully nude' 字样：脱衣、口交、插入等动作本身就意味着裸体。"""
-    she, he = 'dressed', 'dressed'
-    sexual, intercourse = False, False
-    last_action = 'none'
+    """Infer the wardrobe/action state at the boundary after *prev_blocks*.
+
+    Uses the same `_chain_state_for_shot` state machine as per-shot rendering
+    (old code had a second, looser classifier here and contradicted the
+    per-shot state, causing repeated undressing / wrong "already nude" claims).
+    """
+    plan = _chain_wardrobe_plan(head or '')
+    st = {'she': 'dressed', 'he': 'dressed', 'action': 'none',
+          'oral': False, 'multi_man': False, 'sex': False, 'penetration': False}
     for b in (prev_blocks or []):
-        t = (b or '').lower()
-        is_sex = bool(_CHAIN_SEX_RE.search(t))
-        is_ic = bool(_CHAIN_PENETRATION_RE.search(t)) or bool(_CHAIN_INTERCOURSE_RE.search(t))
-        shot_action = _chain_action_for_text(b)
-        if shot_action in ('penetration', 'oral', 'foreplay'):
-            last_action = shot_action
-        is_partial = bool(_CHAIN_PARTIAL_RE.search(t))
-        is_intimate = bool(_CHAIN_INTIMATE_RE.search(t))
-        if is_sex or (is_partial and is_intimate):
-            # 成人动作/脱衣+亲密动作已出现：两主角至少已脱到可执行该动作的状态。
-            she, he = 'nude', 'nude'
-            sexual = True
-        else:
-            if _CHAIN_FULL_NUDE_RE.search(t):
-                if re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', t):
-                    she = 'nude'
-                if re.search(r'\b(?:he|his|man|male|<picture\s*2>)\b', t):
-                    he = 'nude'
-            if _CHAIN_PARTIAL_RE.search(t):
-                if she != 'nude' and re.search(r'\b(?:she|her|woman|female|<picture\s*1>)\b', t):
-                    she = 'partial'
-                if he != 'nude' and re.search(r'\b(?:he|his|man|male|<picture\s*2>)\b', t):
-                    he = 'partial'
-        if is_ic:
-            sexual = True
-            intercourse = True
-    if sexual:
-        she = 'nude' if she == 'dressed' else she
-        he = 'nude' if he == 'dressed' else he
+        st = _chain_state_for_shot(plan, _chain_shot_number(b), b, st)
+    she, he = st.get('she', 'dressed'), st.get('he', 'dressed')
     has_second = bool(re.search(r'(?m)^\s*<Subject\s+2>', head or '', re.I))
-    any_partial = (she in ('partial', 'nude') or he in ('partial', 'nude'))
-    if sexual:
-        if has_second and she == 'nude' and he == 'nude':
-            s = 'both recurring adult subjects are already fully nude'
-        elif has_second:
-            s = 'Subject 1 is %s; Subject 2 is %s' % (she, he)
-        else:
-            s = 'Subject 1 is %s' % she
-        if last_action == 'penetration' or (last_action == 'none' and intercourse):
-            s += '; sexual penetration is already in progress'
-        elif last_action == 'oral':
-            s += '; an oral act is already in progress; no penetration is happening at this moment'
-        else:
-            s += '; sexual activity is already underway'
-    elif any_partial:
-        # 脱衣/前戏已经开始时，不能因为上一镜没写 "fully nude" 就断言 still dressed。
-        s = ('undressing and foreplay have already begun; do not restore full clothing or reset to the '
-             'opening outfit; continue the exact ending undress level, pose, and action of the previous segment')
+    if she == 'nude' and he == 'nude':
+        s = 'both recurring adult subjects are already fully nude'
+    elif she == 'nude':
+        s = 'the adult woman is already completely nude and must stay nude; the adult man is %s' % he
+    elif has_second and (she in ('partial', 'nude') or he in ('partial', 'nude')):
+        s = 'Subject 1 is %s; Subject 2 is %s' % (she, he)
+    elif she in ('partial', 'nude') or he in ('partial', 'nude'):
+        s = 'Subject 1 is %s' % she
     else:
         s = 'continue the exact ending wardrobe, pose, and action of the previous segment'
+    action = st.get('action') or 'none'
+    if action == 'penetration':
+        s += '; sexual penetration is already in progress'
+    elif action == 'oral':
+        s += '; an oral act is already in progress; no penetration is happening at this moment'
+    elif action == 'foreplay':
+        s += '; foreplay is already in progress; no penetration is happening at this moment'
+    elif she == 'nude' and he != 'nude':
+        s += '; she is already nude after the single strip beat; do not repeat undressing and no penetration is happening yet'
+    elif she == 'partial' or he == 'partial':
+        s += '; undressing and foreplay have already begun; continue the exact ending undress level and pose'
     return s
 
 
-_CHAIN_STAGING_WORDS = re.compile(
-    r'(?i)Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain|'
-    r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装')
+_CHAIN_OUTFIT_CLAUSE_RE = re.compile(
+    r'(?i)\b(?:wearing|dressed\s+in|clad\s+in)\s+[^.;\n]{1,110}')
+
+
+def _chain_neutralize_opening_wardrobe(text):
+    """Remove specific opening-outfit descriptions from global header/lead
+    text reused by later segments/routes. Later clips start from the continuity
+    state; repeating "wearing a khaki jumpsuit" there makes H3 put the clothes
+    back on and re-run the strip beat at the start of the route.
+    """
+    return _CHAIN_OUTFIT_CLAUSE_RE.sub(
+        'wearing only the wardrobe state established by the continuity state below', text or '')
 
 
 def _chain_strip_staged(text):
@@ -3208,26 +3486,41 @@ def _chain_shot_number(block):
 
 
 def _chain_state_for_shot(plan, shot_no, text, prior=None):
-    """按全局排期 + 当前分镜动作，给出该镜头的服装状态和性交状态。"""
+    """Single source of truth for wardrobe / act state of one shot."""
     st = dict(prior or {})
     st.setdefault('she', 'dressed')
     st.setdefault('he', 'dressed')
-    action = _chain_action_for_text(text)
-    if action == 'none':
-        action = (prior or {}).get('action', 'none')
-    sex = bool(_CHAIN_SEX_RE.search(text or '')) or action in ('penetration', 'oral')
+    raw_action = _chain_action_for_text(text)
+    prev_action = (prior or {}).get('action', 'none')
+    # Only carry an explicit penetration/oral block when a reaction/dialogue
+    # beat omits the act; never carry "undress" or a stale fight state.
+    action = raw_action
+    if action == 'none' and prev_action in ('penetration', 'oral'):
+        action = prev_action
+    st['action'] = action
+    st['oral'] = _chain_has_oral_cue(text)
+    sex = action in ('penetration', 'oral') or bool(_chain_pattern_hit(_CHAIN_SEX_RE, text or ''))
     if sex:
         st['she'] = 'nude'
         st['he'] = 'nude'
+    _chain_apply_wardrobe_cues(text, st)
     if shot_no and plan.get('man_nude_from') and shot_no >= plan['man_nude_from']:
         st['he'] = 'nude'
     if shot_no and plan.get('woman_partial_from') and shot_no >= plan['woman_partial_from']:
-        if st['she'] != 'nude':
+        if st.get('she') != 'nude':
             st['she'] = 'partial'
-    st['sex'] = sex
-    st['action'] = action
+    st['sex'] = bool(sex)
     st['penetration'] = action == 'penetration'
+    st['multi_man'] = bool((prior or {}).get('multi_man')) or _chain_has_multi_man(text or '')
     return st
+
+
+_CHAIN_DRESSED_CLAIM_RE = re.compile(
+    r'(?i)\b(?:still (?:fully )?dressed|still wearing (?:the |his |her )?(?:shirt|trousers|pants|jacket|dress|outfit)|'
+    r'(?:shirt|jacket|trousers|pants|dress|bra|thong|swimsuit|skirt) (?:of <Picture \d> )?(?:is |are )?still (?:on|at)|'
+    r'wears? the complete|intact swimsuit)\b')
+_CHAIN_SHEATHED_RE = re.compile(
+    r'\bHis erect penis stays fully sheathed inside her (?:anus|vagina), pelvis flush to pelvis with no visible gap\.', re.I)
 
 
 def _chain_rewrite_clothing_for_state(text, state):
@@ -3238,13 +3531,22 @@ def _chain_rewrite_clothing_for_state(text, state):
         # 常见短句式：a man in camo / the man wearing a jacket
         out = re.sub(r'(?i)\b(?:the\s+)?man\s+(?:in|wearing)\s+(?:a\s+)?[^,.;]*?(?:jacket|shirt|coat|sweater|hoodie|pants|trousers|jeans|shorts|sweatpants)\b',
                      'the completely nude adult man', out)
-    # 修正被模板写错的女性代词（只处理镜内明显指向 Picture 1 的句子）
-    for sent in re.split(r'(?<=[.!?])\s+', out):
-        if '<Picture 1>' in sent and '<Picture 2>' not in sent and not re.search(r'\b(?:man|male|he|his)\b', sent, re.I) is None:
-            # 若句子只有 Picture 1 却出现 his/he，八成就指向了女性主体
-            if re.search(r'\bhis\b', sent, re.I):
-                new = re.sub(r'\bhis\b', 'her', sent, flags=re.I)
-                out = out.replace(sent, new)
+    if state.get('she') == 'nude' or state.get('he') == 'nude':
+        # 已经裸了就不能再写“衬衫还穿着”：矛盾状态会让 H3 重演穿衣/脱衣
+        out = _CHAIN_DRESSED_CLAIM_RE.sub('', out)
+    # 插入主体必须是男性：模板偶发把动作写到女性身上（her erect penis / her cock）。
+    # 只修正 "her + 男性器官" 的物主代词；旧实现把 she/her 后 40 字内的器官一并替换，
+    # 且最后又把含 Picture 1 的句子里的 his 全部改回 her，会形成代词回环并把正确句子改坏。
+    out = re.sub(
+        r'\bher\s+(?:(?:erect|hard|thick|swollen|rigid|veined)\s+)?(penis|cock|shaft)\b',
+        r'his \1', out, flags=re.I)
+    # 同一孔道“拔出又插进同一孔道”是逻辑错误：改成原地回插
+    out = re.sub(r'\bout of the (anus|vagina) and into the \1\b', r'out and back into the \1', out, flags=re.I)
+    out = re.sub(r'\b([ \t]{2,})', ' ', out)
+    # 删掉“still fully dressed”后常留下 ", ." / "，。" 这类悬空标点
+    out = re.sub(r'[,;，；]\s*([.。])', r'\1', out)
+    out = re.sub(r'\s+([,.。；;])', r'\1', out)
+    out = re.sub(r'([.。])\s*([,.。；;])', r'\1', out)
     return out
 
 
@@ -3252,7 +3554,10 @@ def _chain_state_prefix(state, include_clothing=True, include_action=True):
     bits = []
     if include_clothing:
         if state.get('he') == 'nude':
-            bits.append('the adult man is completely nude with no jacket, shirt, pants, or underwear; do not dress him')
+            if state.get('multi_man'):
+                bits.append('both adult men are completely nude with no jacket, shirt, pants, or underwear; do not dress either of them')
+            else:
+                bits.append('the adult man is completely nude with no jacket, shirt, pants, or underwear; do not dress him')
         if state.get('she') == 'nude':
             bits.append('the adult woman is completely nude; do not put her clothes back on')
         elif state.get('she') == 'partial':
@@ -3260,16 +3565,31 @@ def _chain_state_prefix(state, include_clothing=True, include_action=True):
     if include_action:
         action = state.get('action') or ''
         if action == 'penetration':
-            bits.append("sexual penetration is occurring exactly as described in this shot; follow the described position and motion; do not add oral or reset the pose")
+            if state.get('oral'):
+                bits.append("sexual penetration and oral are occurring together exactly as described in this shot; follow the described fixed staging and include both acts; do not drop either act or reset the pose"
+                            + ("; there are exactly two adult men in the frame and never a third" if state.get('multi_man') else ""))
+            else:
+                bits.append("sexual penetration is occurring exactly as described in this shot; follow the described position and motion; keep the locked-off medium-wide full-body framing with no close-up and no camera movement; do not add oral or reset the pose"
+                            + ("; exactly two adult men are present as described and never a third" if state.get('multi_man') else ""))
         elif action == 'oral':
             bits.append("the current act is oral; keep the same mouth and body position; do not add penetration in this shot")
-        elif action == 'foreplay' or state.get('sex'):
+        elif action == 'foreplay':
+            bits.append("foreplay is underway exactly as described in this shot; no penetration is happening in this shot; keep the same undress level and position, and do not skip ahead")
+        elif state.get('sex'):
             bits.append("sexual activity is underway; follow the described action and do not reset the pose")
     return '[Wardrobe/Action] ' + '; '.join(bits) + '.' if bits else ''
 
 
 def _chain_shot_rig_line(state):
+    if state.get('multi_man') and not state.get('sex'):
+        return ('[Rig] Keep the adult woman and exactly two adult men described in this shot and their established poses; '
+                'each person has exactly one head, two arms and two legs; no extra limbs, no third man, no crowd, '
+                'no duplicate bodies, fusion, or clothing changes.')
     if state.get('sex'):
+        if state.get('multi_man'):
+            return ('[Rig] Keep the adult woman and exactly two adult men described in this shot; each person has exactly '
+                    'one head, two arms and two legs; hips and limbs stay naturally aligned at the contact point; '
+                    'no extra limbs, no third man, no extra people, no duplicate bodies, fusion, or morphing.')
         return ('[Rig] Exactly two adults positioned as described in this shot; each person has exactly one head, '
                 'two arms and two legs, hips and limbs stay naturally aligned at the contact point, and weight is '
                 'supported by the surfaces present in the scene; no extra limbs, third body, fusion, or morphing.')
@@ -3277,7 +3597,118 @@ def _chain_shot_rig_line(state):
             'no extra limbs, duplicate bodies, fused bodies, or clothing changes.')
 
 
-def _chain_render_segment(env, seg_blocks):
+_CHAIN_SUMMARY_PLOT_RE = re.compile(
+    r'(?i)\b(?:then|finally|subsequently|afterwards|is used for|climax|aftermath|creampie|'
+    r'finish(?:es)?\b|ending|最后|最终|随后|接着|然后|高潮|收尾)\b')
+
+
+def _chain_scene_only_summary(head_text):
+    """summary 只保留开场可复用的场景/服装句；带全局剧情推进的句子整句丢弃。
+
+    多段链里每段都会继承同一段 summary，若保留“最后是射精/收尾姿势”这类句子，
+    H3 会在段1 就演出结局，并在后续段重复同一段声音（回声/台词重复的主要来源）。
+    """
+    if not head_text:
+        return head_text
+    lines = (head_text or '').splitlines()
+    out, in_summary = [], False
+    _kept = 0
+    for ln in lines:
+        s = (ln or '').strip()
+        if re.match(r'^summary\s*:', s, re.I):
+            in_summary = True
+            out.append(ln)
+            continue
+        if in_summary and re.match(r'^(?:retention_analysis|detailed_description|overall_soundscape|non_diegetic_music|speaker_mapping)\s*:', s, re.I):
+            in_summary = False
+        if not in_summary or not s:
+            out.append(ln)
+            continue
+        # 强制主题的新叙事契约是硬规则，不是“全局剧情剧透”，不能被下面的剧情词裁剪误删。
+        if re.match(r'^(?:CAST CAP|STRICT IRREVERSIBLE ORDER|CAMERA FOR\b|'
+                    r'FIXED (?:MULTI|SINGLE)-MAN STAGING|DIALOGUE)\b', s):
+            out.append(ln)
+            continue
+        # 整句里既有开场场景/服装，又写了后续剧情：先截断到剧情推进词，再决定是否保留。
+        # （旧逻辑只在 _is_setup 时才截断，开场常见写法 “Intimate indoor room … Subjects begin
+        # dressed …, then … ending on a creampie.” 没有 location/wardrobe 字样，整句被丢弃，
+        # summary 直接变空。）
+        _cut = re.split(
+            r'(?<=[.!?])\s+(?:then|finally|subsequently|afterwards)\b|'
+            r'(?<=[,;])\s*(?:and\s+)?(?:then|finally|afterwards|before|until)\b|'
+            r'\s+(?:mainline|ending on|ending with)\b|'
+            r'(?<=[。；;，,])\s*(?:随后|接着|然后|最终|最后|直到)|\s+最后',
+            s, flags=re.I,
+        )
+        if _cut and len(_cut) > 1 and _cut[0].strip():
+            s = _cut[0].strip()
+            ln = ln.replace(ln.strip(), s)
+        _is_setup = bool(re.search(r'(?i)\b(theme location|location|wardrobe|costume|outfit|setting|subjects?|begins?)\b|场景|服装', s))
+        if _CHAIN_SUMMARY_PLOT_RE.search(s) and not _is_setup:
+            continue
+        _kept += 1
+        out.append(ln)
+    if in_summary and not _kept:
+        # 整段都是剧情推进：保留第一句，但在剧情推进词处截断，
+        # 不能把“最后射精/收尾”原样带进段 1（否则 H3 提前演结局并重复配音）。
+        for i, ln in enumerate(out):
+            if re.match(r'^summary\s*:', (ln or '').strip(), re.I):
+                _first = next((x for x in lines[lines.index(ln) + 1:] if (x or '').strip()), '')
+                if _first:
+                    _cut = re.split(
+                        r'(?<=[.!?])\s+(?:then|finally|subsequently|afterwards)\b|'
+                        r'(?<=[。；;])\s*(?:随后|接着|然后|最终|最后)|'
+                        r'\s+ending on\b|\s+最后',
+                        _first, flags=re.I,
+                    )
+                    _keep = (_cut[0] if _cut else _first).strip() or _first.strip()
+                    out.insert(i + 1, _keep)
+                break
+    return '\n'.join(out)
+
+
+def _chain_insert_after_shot_header(text, extra):
+    """把状态/约束行插到 [Shot N] 标题之后、动作正文之前，保持分镜块内顺序正确。"""
+    if not extra:
+        return text
+    m = re.match(r'^\s*(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])[ \t]*\n?', text or '')
+    if not m:
+        return extra + '\n' + (text or '')
+    return m.group(1) + '\n' + extra + '\n' + (text or '')[m.end():]
+
+
+def _chain_compact_shot_lines(shot_lines, index, total, duration):
+    """把一镜压回 H3 原生训练格式：`[Shot N] At mm:ss.mmm, ...` 单行。
+
+    H3 的 ChainPlan 示例里每个 shot.prompt 是一行：镜号 + 相对时间戳 + 动作 +
+    内联 <d> 对白。此前运行时把时间戳全部剥掉，又把每条对白拆成独立行，
+    Shot 块变成多行；实测 30s 段内 H3 会把同一句对白读两遍（回声/回响），
+    且口型与动作对不上。这里在状态约束注入完成后重新合并为单行，
+    并为每镜按段时长均匀分配相对时间戳，让模型按固定时间片只念一遍台词。
+    """
+    if not shot_lines:
+        return shot_lines
+    first = shot_lines[0] or ''
+    m = re.match(r'^\s*(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])', first)
+    if not m:
+        return shot_lines
+    header = m.group(1)
+    first_rest = first[m.end():].strip()
+    parts = [first_rest] + [x.strip() for x in shot_lines[1:] if x and x.strip()]
+    body = ' '.join(parts)
+    body = re.sub(r'\s{2,}', ' ', body).strip()
+    try:
+        total = max(1, int(total or 1))
+        index = max(0, int(index or 0))
+        duration = max(1.0, float(duration or 30))
+    except Exception:
+        total, index, duration = 1, 0, 30.0
+    start = duration * index / total
+    stamp = 'At %02d:%06.3f,' % (int(start // 60), start % 60)
+    return ['%s %s %s' % (header, stamp, body)]
+
+
+def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=30):
     """单段完整六段式提示词行数组。"""
     _all = env.get('blocks') or []
     _start0 = 0
@@ -3288,9 +3719,28 @@ def _chain_render_segment(env, seg_blocks):
             _start0 = 0
     _head_text = _chain_align_scene(env.get('head') or '', _all)
     _lead_text = _chain_align_scene(env.get('lead') or '', _all)
+    if _start0 > 0:
+        # 后续段/后续路是续写 clip：保留场景和人物，但不能把开场服装、
+        # 原始第一帧/开场约束再带进去，否则每路开头会重新穿衣甚至重演脱衣。
+        _head_text = _chain_neutralize_opening_wardrobe(_head_text)
+        _lead_text = _chain_neutralize_opening_wardrobe(_lead_text)
+        _lead_text = re.sub(
+            r'(?im)^\s*\[Opening constraint\][^\n]*$',
+            '[Opening constraint] The first frame begins directly at the established continuity state of this segment; do not restart the original story, dialogue, outfit, or strip beat.',
+            _lead_text)
+    # 段级摘要来自全局 summary，会写“全程/最后”的全局剧情（例如段1就描述最后的射精），
+    # H3 会按它提前生成结局画面并重复配音 → 只留场景与服装开场，剧情交给分镜正文。
+    _head_text = _chain_scene_only_summary(_head_text)
     _head_lines = _chain_lines_from_text(_head_text)
     _plan = _chain_wardrobe_plan(env.get('head') or '')
-    _prior_state = {'she': 'dressed', 'he': 'dressed', 'action': 'none'}
+    # 多人/轮辱主题的识别按整条提示词统一判断：前面某一镜只写 “a bodyguard” 或
+    # 只写家长和“她”，但同一主题后面出现 “another bodyguard / two bodyguards /
+    # another man”，旧逻辑到那一镜才把 rig 从 “Exactly two adults” 切到多人版本，
+    # 之前所有镜头仍会互相矛盾，H3 在局部镜头只敢生成两人单人位。这里一次判定、
+    # 广播到整条路由的状态。
+    _multi_man = _chain_has_multi_man(env.get('head') or '') or any(
+        _chain_has_multi_man(x or '') for x in _all)
+    _prior_state = {'she': 'dressed', 'he': 'dressed', 'action': 'none', 'multi_man': _multi_man}
     if _start0 > 0:
         for _b in _all[:_start0]:
             _prior_state = _chain_state_for_shot(_plan, _chain_shot_number(_b), _b, _prior_state)
@@ -3314,18 +3764,35 @@ def _chain_render_segment(env, seg_blocks):
         elif _first_state.get('he') == 'nude':
             _continuation = ('the adult man is already completely nude with no clothing; the woman is partially undressed; '
                              'continue the foreplay at the same undress level')
+    # 一路的第一段（route_start）在平台侧是全新的 clip，并不存在上一段音频/画面。
+    # 旧逻辑仍写 [segment continuation] / “continues from the previous segment”，
+    # H3 会尝试“延续”一段它没见过的内容，并把同一动作/台词演成两遍。
+    # 第一段只声明“开场即处于这个状态”，只有同一路后续段才使用段间续接口径。
+    _is_route_start = bool(route_start) and _start0 > 0
+    if _is_route_start and _continuation:
+        _continuation = _continuation.replace('is continuing from the previous segment',
+                                               'is already in progress at the opening of this clip')
+        _continuation = _continuation.replace('continues in this segment',
+                                               'is already in progress at the opening of this clip')
     if _continuation:
+        _cont_tag = '[opening state]' if _is_route_start else '[segment continuation]'
+        _cont_intro = ('Start state at the opening of this route: ' if _is_route_start
+                       else 'Start state from the previous segment: ')
+        _cont_tail = ('Begin directly from this exact state; do NOT put clothes back on, '
+                      'do NOT undress again, do NOT reset the scene or pose, and do NOT '
+                      'replay any earlier shot or earlier dialogue.'
+                      if _is_route_start else
+                      'Continue from this exact state; do NOT put clothes back on, '
+                      'do NOT undress again, do NOT reset the scene or pose, and do NOT '
+                      'return to the opening shot.')
+        _cont_text = _cont_tag + ' ' + _cont_intro + _continuation + '. ' + _cont_tail
         _new_head = []
         _inserted = False
         _skip = False
         for _ln in _head_lines:
             if re.match(r'^summary\s*:', _ln, re.I):
                 _new_head.append('summary:')
-                _new_head.append('[segment continuation] Start state from the previous segment: '
-                                 + _continuation
-                                 + '. Continue from this exact state; do NOT put clothes back on, '
-                                   'do NOT undress again, do NOT reset the scene or pose, and do NOT '
-                                   'return to the opening shot.')
+                _new_head.append(_cont_text)
                 _inserted = True
                 _skip = True
                 continue
@@ -3337,11 +3804,7 @@ def _chain_render_segment(env, seg_blocks):
                 _new_head.append(_ln)
         _head_lines = _new_head
         if not _inserted:
-            _head_lines.append('[segment continuation] Start state from the previous segment: '
-                              + _continuation
-                              + '. Continue from this exact state; do NOT put clothes back on, '
-                                'do NOT undress again, do NOT reset the scene or pose, and do NOT '
-                                'return to the opening shot.')
+            _head_lines.append(_cont_text)
     if not _continuation:
         # 即使第一段也不把整片“Shots 1–3 dressed / from Shot 4 nude”的排期带进当前段，避免和本段镜头冲突。
         _head_lines = [x for x in _head_lines if not re.search(
@@ -3360,17 +3823,34 @@ def _chain_render_segment(env, seg_blocks):
     _prev_st = dict(_prior_state)
     for _bi, b in enumerate(seg_blocks):
         _no = _chain_shot_number(b) or _first_no
+        _entering = dict(_prior_state)
         _st = _chain_state_for_shot(_plan, _no, b, _prior_state)
-        _bb = _chain_rewrite_clothing_for_state(b, _st)
+        # 正文里自带的 [Shot N] 状态句/续段状态句由本段统一状态前缀取代；
+        # 保留它们会出现“已插入却写着 still dressed”“后续镜仍说 first frame”这类自相矛盾，
+        # H3 会把矛盾状态演成两遍动作（画面/声音重复）。
+        _bb = re.sub(r'(?m)^\s*(?:Current state at this shot|当前状态)[^\n]*\n?', '', b)
+        # 服装说明必须描述这一镜“开始”时的状态：本镜自己的脱衣不能提前写成已全裸，
+        # 否则 H3 会在脱衣镜里直接裸体，下一镜又重演一次脱衣。
+        _st_claim = dict(_st)
+        _st_claim['she'] = _entering.get('she', 'dressed')
+        _st_claim['he'] = _entering.get('he', 'dressed')
+        _bb = _chain_rewrite_clothing_for_state(_bb, _st_claim)
         _first_in_seg = (_bi == 0)
-        _clothes_changed = (_st.get('she') != _prev_st.get('she') or _st.get('he') != _prev_st.get('he'))
-        _action_changed = (_st.get('action') != _prev_st.get('action'))
+        _clothes_changed = (_st['she'] != _entering.get('she') or _st['he'] != _entering.get('he'))
+        _action_changed = (
+            _st.get('action') != _entering.get('action')
+            or bool(_st.get('oral')) != bool(_entering.get('oral'))
+        )
         if _first_in_seg or _action_changed:
-            _bb += '\n' + _chain_shot_rig_line(_st)
-        _pref = _chain_state_prefix(_st, include_clothing=(_first_in_seg or _clothes_changed), include_action=(_first_in_seg or _action_changed))
+            _bb = _chain_insert_after_shot_header(_bb, _chain_shot_rig_line(_st))
+        _pref = _chain_state_prefix(_st_claim, include_clothing=(_first_in_seg or bool(_clothes_changed)),
+                                    include_action=(_first_in_seg or _action_changed))
         if _pref:
-            _bb = _pref + '\n' + _bb
-        lines += _chain_lines_from_text(_chain_clean_shot(_bb))
+            _bb = _chain_insert_after_shot_header(_bb, _pref)
+        _shot_lines = _chain_lines_from_text(_chain_clean_shot(_bb))
+        # 统一压回 H3 原生的“一镜一行 + 相对时间戳”格式（见 _chain_compact_shot_lines 注释）。
+        _shot_lines = _chain_compact_shot_lines(_shot_lines, _bi, len(seg_blocks), segment_duration)
+        lines += _shot_lines
         _prior_state = _st
         _prev_st = _st
         _prev_text = b
@@ -3378,11 +3858,102 @@ def _chain_render_segment(env, seg_blocks):
     if _start0 > 0:
         _rig = ('[Rig/continuity] Keep the same adult subject(s) and exact identity; one pair of arms '
                 'and legs per person; no extra limbs, duplicate bodies, fused bodies, or morphing. '
-                'Do not add clothing or reset the pose established by the previous shot.')
+                + ('Do not add clothing or reset the pose established at the opening of this route.'
+                   if _is_route_start else
+                   'Do not add clothing or reset the pose established by the previous shot.'))
         if not any('one pair of arms' in x.lower() for x in lines):
-            lines.append(_rig)
-    lines += _chain_lines_from_text(env.get('audio') or '')
+            # 连续性约束属于分镜正文，必须排在声景区之前，否则会被 H3 当进声景里的第二段口播。
+            _rig_at = next((i for i, x in enumerate(lines)
+                            if re.match(r'^(?:overall_soundscape|整体音效|soundscape|non_diegetic_music|speaker_mapping|音色映射)\s*[:：]', x, re.I)), None)
+            if _rig_at is None:
+                lines.append(_rig)
+            else:
+                lines.insert(_rig_at, _rig)
+    lines += _chain_lines_from_text(_chain_audio_block(env.get('audio') or ''))
     return lines
+
+
+_CHAIN_AUDIO_LINE_MUSIC_RE = re.compile(r'^(?:non_diegetic_music|配乐|背景音乐)\s*[:：]', re.I)
+_CHAIN_SPEAKER_HEAD_RE = re.compile(r'^(?:speaker_mapping|音色映射)\s*[:：]', re.I)
+
+
+_CHAIN_AUDIO_SECTION_RE = re.compile(
+    r'^(overall_soundscape|整体音效|整体声景|soundscape|non_diegetic_music|配乐|背景音乐|speaker_mapping|音色映射)\s*[:：]\s*(.*)$', re.I)
+
+
+def _chain_audio_block(audio):
+    """把声景区解析成真正的块结构，再按块去重并归一。
+
+    旧实现只按“带冒号的单行”去重：overall_soundscape: 后面的正文行没有
+    标签，遇到重复的声景块会全部原样拼进同一个音轨；同时又在 header 里
+    追加一条语音规则，和正文的语音规则叠成两套。这里改为：
+      - 以标签行起头收集一个完整 section（标题行 + 后续正文行）；
+      - 同名 section 只保留第一份非空块（不是逐行去重）；
+      - 正文合并成一条规范化的 soundscape，去掉完全重复的句子；
+      - 配乐固定 N/A、speaker_mapping 固定规范值，始终只输出一份。
+    """
+    raw = str(audio or '')
+    if not raw.strip():
+        return ''
+    blocks = []
+    cur = None
+    for ln in raw.splitlines():
+        s = (ln or '').strip()
+        if not s:
+            continue
+        m = _CHAIN_AUDIO_SECTION_RE.match(s)
+        if m:
+            label = m.group(1).lower()
+            if label in ('overall_soundscape', '整体音效', '整体声景', 'soundscape'):
+                kind = 'soundscape'
+            elif label in ('non_diegetic_music', '配乐', '背景音乐'):
+                kind = 'music'
+            else:
+                kind = 'speaker'
+            cur = {'kind': kind,
+                   'body': [m.group(2).strip()] if m.group(2).strip() else []}
+            blocks.append(cur)
+        elif cur is not None:
+            cur['body'].append(s)
+    if not blocks:
+        blocks = [{'kind': 'soundscape', 'body': [raw.strip()]}]
+    chosen = {}
+    for b in blocks:
+        k = b['kind']
+        body_txt = ' '.join(x for x in b.get('body') or [] if x).strip()
+        if not body_txt and k == 'soundscape':
+            continue
+        if k not in chosen:
+            chosen[k] = b
+    out = []
+    if 'soundscape' in chosen:
+        body = ' '.join(x for x in chosen['soundscape'].get('body') or [] if x)
+        body = _CHAIN_SHEATHED_RE.sub('', body)
+        body = re.sub(r'\s+', ' ', body).strip()
+        # 完全相同的整句只留一次（保留语义不同但相似的约束句）。
+        sents = re.split(r'(?<=[.!?])\s+', body)
+        seen, keep = set(), []
+        for sent in sents:
+            sent = sent.strip()
+            key = re.sub(r'\s+', ' ', sent).lower()
+            if not sent or key in seen:
+                continue
+            seen.add(key)
+            keep.append(sent)
+        body = ' '.join(keep)
+        if body and not re.search(r'(?i)\bnever\s+(?:echo|repeat|loop|overlap)', body):
+            body += ' Each spoken line is heard once only; never echo, repeat, loop, or overlap any dialogue.'
+        if body and not re.search(r'(?i)\bno\s+(?:reverb|echo)', body):
+            body += ' No reverb, no echo, no doubled or layered voice.'
+        if not body:
+            body = 'Natural diegetic room tone, breathing and body-contact foley; dialogue only where tagged.'
+        out.append('overall_soundscape: ' + body)
+    if 'music' in chosen:
+        out.append('non_diegetic_music: N/A')
+    if 'speaker' in chosen:
+        out.append('speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}')
+    return '\n'.join(out)
+
 
 def _chain_plan_for_route(env, route_seg_blocks, duration):
     """把某一路负责的段（每段=若干 shot 块）组成本路 #2001 plan_json 的 dict；
@@ -3390,14 +3961,27 @@ def _chain_plan_for_route(env, route_seg_blocks, duration):
     shots = []
     _seen_dlg = set()
     for si, seg_blocks in enumerate(route_seg_blocks, 1):
-        prompt = _chain_render_segment(env, seg_blocks)
+        # 第 1 段是本路全新 clip 的开头（不是上一段的视频续接）；只有段 2+ 才用
+        # [segment continuation]。同时传入本段真实时长，供单行时间戳均分。
+        prompt = _chain_render_segment(env, seg_blocks, route_start=(si == 1),
+                                       segment_duration=duration)
         _clean = []
         for ln in prompt:
-            _ds = re.findall(r'<d>(.*?)</d>', ln, flags=re.S)
-            if _ds and all(x.strip() in _seen_dlg for x in _ds):
-                continue
-            for x in _ds:
-                _seen_dlg.add(x.strip())
+            # 一镜已压成单行：不能因为台词重复就丢掉整镜（会连画面动作一起丢弃）。
+            # 这里只剥掉跨镜重复的 <d> 对白及前面的孤立 (S1):/(S2): 说话人前缀。
+            def _drop_seen_dialogue(m):
+                x = m.group(1)
+                key = re.sub(r'\s+', ' ', x or '').strip().lower()
+                if not key or key in _seen_dlg:
+                    return ''
+                _seen_dlg.add(key)
+                return m.group(0)
+            if '<d>' in ln:
+                ln = re.sub(r'<d>(.*?)</d>', _drop_seen_dialogue, ln, flags=re.S)
+                ln = re.sub(r'\(S\d+\)\s*:\s*(?=\s|$)', '', ln, flags=re.I)
+                ln = re.sub(r'[ \t]{2,}', ' ', ln).rstrip()
+                if not ln.strip():
+                    continue
             _clean.append(ln)
         shots.append({'id': 'seg_%d' % si, 'prompt': _clean,
                       'duration_seconds': duration})
@@ -3413,7 +3997,12 @@ def _balance_lora(wf, plan_text):
             if nid in wf and isinstance(wf[nid].get('inputs'), dict):
                 nodes.append((nid, float(wf[nid]['inputs'].get('strength_model') or 0)))
         total = sum(v for _, v in nodes if _ != '905')
-        closeup = bool(re.search(r'特写|close[- ]?up|插入|结合处|器官', plan_text or '', re.I))
+        _plan_t = plan_text or ''
+        _no_closeup_contract = bool(re.search(
+            r'(?i)\bno\s+(?:extreme\s+|genital\s+|organ\s+)?close[-\s]?ups?\b|'
+            r'\bnot\s+(?:a\s+)?close[-\s]?up\b|\bmedium[-\s]?wide\s+full[-\s]?body\b|非特写|不要特写|禁止特写',
+            _plan_t))
+        closeup = (not _no_closeup_contract) and bool(re.search(r'特写|close[- ]?up|插入|结合处|器官', _plan_t, re.I))
         for nid, val in nodes:
             if nid == '905':
                 wf[nid]['inputs']['strength_model'] = min(val, 0.2) if closeup else 0.0
@@ -3622,8 +4211,27 @@ def _run_chain(job):
             fn_cache[blank] = upload_file(job, blank)
         return fn_cache[blank]
 
+    _claimed_paths = set()
+    _route_t0 = {}
+
+    def _owned_by_other_route(lp, r):
+        """兜底扫描不得回收其他路已经产出/占用的文件，避免缺路被伪造成成功。"""
+        if not lp or not os.path.isfile(lp):
+            return True
+        base = os.path.basename(lp)
+        if base == '最终视频.mp4':
+            return True
+        m = re.match(r'^chain_route_(\d+)(?:_.*)?\.mp4$', base)
+        if m and int(m.group(1)) != int(r):
+            return True
+        with job.lock:
+            if os.path.abspath(lp) in _claimed_paths:
+                return True
+        return False
+
     def _run_one(item):
         r, chosen = item
+        _route_t0[r] = time.time()
         try:
             wf = copy.deepcopy(_wf_platform) if _wf_platform else json.load(open(gf, encoding='utf-8'))
             plan = _chain_plan_for_route(env, chosen, DUR)
@@ -3723,9 +4331,17 @@ def _run_chain(job):
                     download(u, cp)
                     _add_cand(cp, 'fallback')
             if not cand_files:
-                # WS 已落盘但 poll 未返回：直接扫描本次 run_dir 的 seg_*/chain_route_* 文件
+                # WS 已落盘但 poll 未返回：只扫描本路提交后新落盘的候选，
+                # 并排除其他路已占用的 chain_route_*，避免把上一路成片当成本路产物。
                 import glob as _g2
                 for _lp in sorted(_g2.glob(os.path.join(job.run_dir, '*.mp4'))):
+                    if _owned_by_other_route(_lp, r):
+                        continue
+                    try:
+                        if os.path.getmtime(_lp) < (_route_t0.get(r) or 0) - 2:
+                            continue
+                    except Exception:
+                        continue
                     _add_cand(_lp, 'run_dir')
                 if cand_files:
                     _emit('  路%d 使用 run_dir 已落盘文件: %s' % (r, os.path.basename(cand_files[-1][0])))
@@ -3765,6 +4381,8 @@ def _run_chain(job):
                          b_sz / 1048576, b_tag))
                 for w in warns:
                     _emit('  ⚠ 路%d %s' % (r, w))
+                with job.lock:
+                    _claimed_paths.add(os.path.abspath(dest))
                 _set_route('success', info, dest)
                 return r, True, dest, info
             # 时长不达本路段数下限 → 判失败（旧逻辑“文件>0字节即成功”会把单段30.67s片段误报成功）；
@@ -3815,13 +4433,19 @@ def _run_chain(job):
             _res2.append((r, good, path, info)); continue
         _best = None
         for _lp in _g3.glob(os.path.join(job.run_dir, '*.mp4')):
-            if os.path.getsize(_lp) < 100000:
+            if _owned_by_other_route(_lp, r):
+                continue
+            try:
+                if os.path.getmtime(_lp) < (_route_t0.get(r) or 0) - 2:
+                    continue
+                if os.path.getsize(_lp) < 100000:
+                    continue
+            except Exception:
                 continue
             _d, _a, _sz = _probe_mp4(_lp)
             _min = (info or {}).get('min_dur') or (2 * 30 * 0.7)
-            if _d >= _min:
+            if _d >= _min and (_best is None or _d > _best[1]):
                 _best = (_lp, _d, _a, _sz)
-                break
         if _best:
             _dest = os.path.join(job.run_dir, 'chain_route_%d.mp4' % r)
             try:
@@ -3830,8 +4454,10 @@ def _run_chain(job):
             except Exception:
                 _dest = _best[0]
             _info = {'dur': round(_best[1], 2), 'audio': bool(_best[2]), 'dur_ok': True,
-                     'size': _best[3], 'src': 'run_dir_late'}
+                     'size': _best[3], 'src': 'run_dir_late', 'min_dur': _min}
             _emit('  路%d 晚到文件救回: %s (%.1fs，音轨=%s)' % (r, os.path.basename(_dest), _best[1], '有' if _best[2] else '无'))
+            with job.lock:
+                _claimed_paths.add(os.path.abspath(_dest))
             _set_route('success', _info, _dest)
             _res2.append((r, True, _dest, _info))
         else:
@@ -3880,6 +4506,10 @@ def _run_chain(job):
         if fdur < float(ok[0][2].get('min_dur') or 1):
             _emit('  ⚠ 成片时长低于本路预期下限：回收可能只取到单段/部分段，而非完整链内段数。')
             _final_bad.append('时长不足(实测%.1fs<下限%.1fs)' % (fdur, ok[0][2].get('min_dur', 0)))
+        if R > 1 and len(ok) < R:
+            _emit('  ⚠ 仅 %d/%d 路成功，缺失路未补出；当前仅保留成功路的部分成片，不能标记完成。'
+                  % (len(ok), R))
+            _final_bad.append('缺路(%d/%d路成功)' % (len(ok), R))
         if _final_bad:
             job.set_status('failed')
             _emit('✗ 单链成片未达标（%s），不记为成功；文件保留供排查，不进入“完成成片”口径。'
@@ -3958,7 +4588,7 @@ def _run_pika_chain(job):
           % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs)))
     prompts = []
     for i, chunk in enumerate(chunks, 1):
-        p = '\n'.join(_chain_render_segment(env, chunk))
+        p = '\n'.join(_chain_render_segment(env, chunk, route_start=(i == 1), segment_duration=DUR))
         if i > 1:
             p += ('\n[segment continuity] This is segment %d of %d. Preserve identical identities, '
                   'faces, hairstyles, bodies, wardrobe continuity and props. Continue directly from '
@@ -7159,4 +7789,3 @@ def _strip_audio_blocks(t):
     t = re.sub(r'(?is)\s*=== AUDIO CONSTRAINTS.*?=== END AUDIO CONSTRAINTS ===\s*', '\n', t)
     t = re.sub(r'(?im)^\s*non_diegetic_music\s*:.*$', '', t)
     return t
-

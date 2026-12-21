@@ -5,6 +5,7 @@ import { ImageDnaPanel } from './ImageDnaPanel';
 import { SeriesWorkbench } from './SeriesWorkbench';
 import { compressDataUrlIfNeeded, isHeicDataUrl } from '../utils/imagePreprocess';
 import { 构建首帧约束块 } from '../utils/h3FirstFrameConstraint';
+import { normalizeEroticFlow } from '../utils/eroticPromptFlow';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // 共享「情色创作模式」面板
@@ -163,6 +164,10 @@ function addShotStateLines(text: string): string {
   return chunks.map((chunk) => {
     if (!/^\[Shot\s+\d+\]/.test(chunk)) return chunk;
     const body = chunk;
+    // 进入本镜时的状态先记下：本镜自己的脱衣/插入不能写成“已经 nude / 已经插入”。
+    const enteringFemale = female;
+    const enteringMale = male;
+    const enteringInserted = inserted;
     // 性别必须分开判定，避免 “he is fully nude” 把女性也标成全裸
     const femaleFully = /她[^。]{0,30}(全裸|赤裸|裸体)|<Picture 1>[^.\n]{0,30}(fully nude|completely nude|naked|top naked)|she[^.\n]{0,30}(fully nude|completely nude|naked)|her[^.\n]{0,20}(nude|bare body)|下身(完全)?裸|泳裤[^。]{0,12}(褪|膝弯)|panties[^.]{0,12}(down|knees)|dress[^.]{0,12}ankles/i.test(body);
     const femalePartial = /乳房[^。]{0,20}(裸露|露出)|上身赤裸|her[^.\n]{0,20}bare breasts|breasts[^.]{0,12}(bare|exposed)|topless|dress[^.]{0,12}(waist|knees|ankles)|skirt[^.]{0,12}(waist|knees)|straps?[^.]{0,12}(down|off)/i.test(body);
@@ -183,7 +188,11 @@ function addShotStateLines(text: string): string {
       if (female === 'dressed') female = '半裸';
     }
     // 只用英文状态句，且每个 shot 只保留一条；中文提示词也统一英文状态，避免中英各一份
-    const state = `Current state at this shot: she is ${female === '全裸' ? 'fully nude' : female === '半裸' ? 'partially nude (topless / lower clothing may remain)' : 'still dressed'}; he is ${male === '全裸' ? 'fully nude' : 'still dressed'}${inserted ? '; intercourse is already in progress' : ''}.`;
+    const _shes = enteringInserted ? 'fully nude'
+      : enteringFemale === '全裸' ? 'fully nude'
+      : enteringFemale === '半裸' ? 'partially nude (topless / lower clothing may remain)' : 'still dressed';
+    const _hes = enteringInserted ? 'fully nude' : enteringMale === '全裸' ? 'fully nude' : 'still dressed';
+    const state = `Current state at this shot: she is ${_shes}; he is ${_hes}${enteringInserted ? '; intercourse is already in progress' : ''}.`;
     let cleaned = body
       .replace(/\[State\][^\n]*\n?/g, '')
       .replace(/Current state at this shot:[^\n]*\n?/gi, '')
@@ -441,6 +450,8 @@ export function normalizeEroticPrompt(raw: string): string {
   if (!/^speaker_mapping\s*:/m.test(p)) {
     p = `${p.trimEnd()}\n\nspeaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}`;
   }
+  // 最后做一次流程收敛：重复脱衣、状态句错位、多次射精、火星语 token 等
+  p = normalizeEroticFlow(p);
   return p;
 }
 

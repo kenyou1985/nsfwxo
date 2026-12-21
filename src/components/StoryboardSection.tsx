@@ -89,6 +89,9 @@ export function StoryboardSection({
   // they show up; if a task completes, it shows up. Same display logic
   // as the history page (ImageGrid).
   const [panelImages, setPanelImages] = useState<Record<number, string[]>>({});
+  // 本轮分镜刚随机生成、尚未提交生图：此时不能从上一轮的历史记录里恢复图片，
+  // 否则新场景/新姿势旁边挂着的是旧主题的图（用户看到的「场景、提示词、图片对不上」）。
+  const freshResultRef = useRef(false);
 
   // Per-panel image generation loading state (per-panel button click).
   const [generatingPanel, setGeneratingPanel] = useState<number | null>(null);
@@ -117,6 +120,7 @@ export function StoryboardSection({
       setPanelImages({});
       setSubmittedPanels(new Set());
       setIsOpen(true);
+      freshResultRef.current = true;
     } finally {
       setIsGenerating(false);
     }
@@ -222,6 +226,11 @@ export function StoryboardSection({
     if (!result) {
       console.debug(`${PANEL_LOG_PREFIX} result cleared, resetting panelImages`);
       setPanelImages({});
+      return;
+    }
+    // 刚随机生成的新分镜：只显示本轮提交后返回的图片，不回填上一轮历史缓存。
+    if (freshResultRef.current) {
+      console.debug(`${PANEL_LOG_PREFIX} fresh storyboard result — skip history restore`);
       return;
     }
     const historyId = sessionStorage.getItem('sb_latest_history_id');

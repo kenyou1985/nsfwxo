@@ -131,6 +131,7 @@ export const detectWardrobe = (text: string): { woman: Wardrobe; man: Wardrobe }
   // 「女人穿蓝色吊带裙…为男人口交，男人站立全裸」→ 女人：穿着、男人：全裸。
   const clothed = { woman: false, man: false };
   const nude = { woman: false, man: false };
+  const orphan: Wardrobe[] = [];
   const cueRe = new RegExp(`${NUDE_CUE.source}|${CLOTHED_CUE.source}`, 'gi');
   for (const clause of src.split(/[,，、;；.。\n]+/)) {
     const cues: Array<{ at: number; state: Wardrobe }> = [];
@@ -151,9 +152,25 @@ export const detectWardrobe = (text: string): { woman: Wardrobe; man: Wardrobe }
           if (d < bestD) { bestD = d; owner = who; }
         }
       }
-      if (!owner) continue;
+      if (!owner) {
+        // 「两人全裸」「双方赤裸」「they are naked」这类共用主语没有具体人名，
+        // 衣着词不能丢：记下来，最后归给场景里出现的人。
+        orphan.push(c.state);
+        continue;
+      }
       if (c.state === 'nude') nude[owner] = true;
       else clothed[owner] = true;
+    }
+  }
+  // 共用主语的衣着线索：只归给还没有明确衣着状态的人，裸体优先。
+  if (orphan.length) {
+    const present: Array<'woman' | 'man'> = [];
+    if (PERSON_TOKENS.woman.test(src)) present.push('woman');
+    if (PERSON_TOKENS.man.test(src)) present.push('man');
+    for (const who of present) {
+      if (nude[who] || clothed[who]) continue;
+      if (orphan.includes('nude')) nude[who] = true;
+      else clothed[who] = true;
     }
   }
   for (const who of ['woman', 'man'] as const) {
@@ -218,42 +235,31 @@ const WOMAN_DIALOGUE: Record<DialoguePhase, readonly string[]> = {
     '快点……但别太用力……', '我想要你……', '再靠近一点……', '别停……继续摸……',
   ],
   mid: [
-    '好舒服……', '插得深一点……', '插得快一点……', '不要停……', '再快一点……',
-    '操我……', '用力……', '好深……', '顶到了……', '就这样……别停……',
-    '操我爸爸……', '操我哥哥……', '我想要……给我……', '用力干我……', '别拔出来……',
-    '好痒……再深一点……', '里面好胀……', '你操得我好舒服……', '再进来一点……',
-    '快一点……我要……', '别停……我快受不了了……', '好舒服……再深一点……',
+    '好舒服……', '再深一点……', '慢一点……', '不要停……', '就这样……',
+    '嗯……好深……', '抱紧我……', '我快受不了了……', '再进来一点……', '好暖……',
+    '别松开我……', '看着我的眼睛……', '我好喜欢你这样……', '再靠近一点……',
   ],
   peak: [
-    '我去了……', '我高潮了……', '我受不了了……', '啊……不行了……', '我要到了……',
-    '别停……我要去了……', '好舒服……我不行了……', '操我……我要高潮了……', '啊……去了……！',
-    '顶到最里面了……', '要坏了……别停……', '快一点……我要到了……', '我到了……',
-    '好深……我要去了……', '停一下……不……别停……', '操我爸爸……我去了……',
-    '操我哥哥……我不行了……', '给我……射给我……', '一起……我也要去……',
+    '我去了……', '我不行了……', '啊……不行了……', '我要到了……',
+    '别停……我要去了……', '好舒服……我不行了……', '啊……去了……',
+    '太深了……', '我到了……', '抱紧我……', '一起……我也要去……',
     '啊……真的好舒服……',
   ],
 };
 
 const MAN_DIALOGUE: Record<DialoguePhase, readonly string[]> = {
   open: [
-    '看我……', '把腿张开……', '别怕，放松……', '小骚货，想要了吧……', '这么湿，还说不要？',
-    '叫出来……', '乖，听话……', '先让我舔舔……', '自己掰开……', '小骚逼，等不及了？',
-    '小母狗，趴好……', '让我看看你有多想要……', '腿抬起来……', '别夹这么紧……',
-    '好紧……放松点……', '看着我的眼睛……', '乖一点，马上就进去……', '想要就求我……',
+    '看我……', '别怕，放松……', '抬起头……', '这么紧张？',
+    '叫出来……', '乖，听话……', '看着我的眼睛……', '放松一点……',
   ],
   mid: [
-    '叫出来。', '小骚货，真会夹……', '小骚逼，舒服吗？', '小母狗，说想要……', '操死你……',
-    '干死你……', '舔我的鸡巴……', '夹紧点……', '看我怎么操你……', '喜欢被干吗？',
-    '叫爸爸……', '叫哥哥……', '再浪一点……', '把腰抬起来……', '说，你是谁的？',
-    '让我听听你有多爽……', '小骚逼，夹这么紧……', '操得你舒服吗？', '别躲，迎上来……',
-    '自己动……', '好紧……快把我夹断了……', '小母狗，叫出声来……',
+    '叫出来。', '舒服吗？', '夹紧点……', '看着我……', '别躲……',
+    '腰抬起来……', '让我听听你的声音……', '很紧……', '别怕……',
+    '再靠近我一点……',
   ],
   peak: [
-    '我要射了……', '射给你……', '夹紧，我射了……', '都给你……', '操死你……射里面……',
-    '小骚逼，接好了……', '一起高潮……', '别动，让我射完……', '全部吃下去……', '我要到了……',
-    '射满了……', '小母狗，舒服吗？', '干死你……我要射了……', '让我射在你里面……',
-    '叫出来，跟我一起……', '好紧……我忍不住了……', '射给你了……', '看着我射……',
-    '里面好热……我也要去了……', '把你的小穴灌满……',
+    '我要射了……', '都给你……', '一起……', '别动……', '我要到了……',
+    '抱紧我……', '跟我一起……', '好紧……我忍不住了……', '看着我……',
   ],
 };
 
@@ -265,21 +271,19 @@ const ORAL_MUFFLED_DIALOGUE: readonly string[] = [
 ];
 
 const MAN_ORAL_DIALOGUE: readonly string[] = [
-  '含住，别躲。', '小骚货，张嘴。', '舔干净。', '用舌头。', '看着我吞。', '吸紧一点……',
-  '小母狗，咽下去……', '别吐出来……', '再深一点。', '对，就是这里……', '嘴巴张大……',
-  '把我的鸡巴含好。', '舌头顶住……', '把口水咽下去……', '要射了，接着……', '射满你的嘴……',
-  '全咽下去……', '别浪费……',
+  '含住，别躲。', '看着我。', '慢一点。', '用舌头。', '吸紧一点……',
+  '别急……', '再深一点。', '对，就是这里……',
+  '要射了，接着……', '全咽下去……',
 ];
 
 const WOMAN_LICK_DIALOGUE: readonly string[] = [
   '好痒……', '啊……不要停……', '就那里……', '舔到了……', '嗯……好舒服……',
-  '别停……继续舔……', '再深一点……', '啊……要去了……', '腿都软了……', '好烫……',
-  '嗯……舌头再往上一点……', '我又想要了……', '别离开……继续……', '要受不了了……',
+  '别停……继续……', '再深一点……', '啊……要去了……', '腿都软了……', '好烫……',
+  '嗯……再往上一点……', '别离开……继续……', '要受不了了……',
 ];
 const MAN_LICK_DIALOGUE: readonly string[] = [
-  '别动，把屁股抬好。', '看着镜头。', '小骚货，都湿透了。', '把腿分开。', '别夹这么紧。',
-  '叫出来。', '真甜……', '再撅高点。', '我要舔遍你。', '舒服就出声。',
-  '小骚逼，抖什么？', '腰塌下去。', '这么湿，还说不要？', '自己往我嘴上送。',
+  '别动。', '看着我。', '把腿分开。', '别夹这么紧。',
+  '叫出来。', '舒服就出声。', '腰塌下去。', '放松……',
 ];
 
 const COERCIVE_WOMAN_DIALOGUE: Record<DialoguePhase, readonly string[]> = {
@@ -460,21 +464,28 @@ const extractLinearAction = (panel: Partial<GridPanel>): string => {
  * 不按分镜序号强制升级尺度，不自动注入任何脱衣/裸体/性行为描述——
  * 只有分镜自身文本明确写出性行为时才进入显式分支，其余保持原动作与衣着状态。
  */
-export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, total: number): [string, string, string] => {
+export const buildLinearPanelBeats = (
+  panel: Partial<GridPanel>,
+  index: number,
+  total: number,
+  options: { honorPanelAct?: boolean } = {},
+): [string, string, string] => {
   const context = panelContext(panel);
   const cleanedContext = stripLinearNegations(context);
   const act = detectLinearPanelAct(panel);
   const action = extractLinearAction(panel).replace(/[.。;；]+$/, '');
-  const isFixedFourthPanel = (total === 9 || total === 12) && index === 3;
-  const isFixedFifthPanel = (total === 9 || total === 12) && index === 4;
-  const outfitAnchor = extractOutfitAnchor(panel);
+  // 线性分镜：每格剧情来自当前主题剧本，不套用九宫格的固定格位模板。
+  // 九宫格（不传 honorPanelAct）保持原有按格位编排的设计。
+  const isFixedFourthPanel = !options.honorPanelAct && (total === 9 || total === 12) && index === 3;
+  const isFixedFifthPanel = !options.honorPanelAct && (total === 9 || total === 12) && index === 4;
+  let outfitAnchor = extractOutfitAnchor(panel);
   const firstFrameVisual = extractFirstFrameVisual(panel);
   const firstFrameLock = (lead = '') =>
     `${lead}Begin exactly on the <Picture 1> first frame${firstFrameVisual ? `: ${firstFrameVisual}.` : '.'} ` +
     `Keep the exact camera angle, framing, pose and body positions${outfitAnchor ? ` and the exact outfit colors (${outfitAnchor})` : ' and the exact outfit colors'} from <Picture 1>; ` +
     `hold this first-frame appearance before any motion and never restyle, recolor or swap the outfit. `;
   const isLast = index === total - 1;
-  const hasMan = /\b(man|male|his|him|he)\b|男人|男性|男主|男伴/i.test(cleanedContext)
+  const hasMan = /\b(man|male|his|him|he)\b|男人|男性|男主|男伴|他/i.test(cleanedContext)
     // 典型场景里会出现的男性指代（husband / partner / boyfriend…），
     // 否则「丈夫的手指」这类句子会被判成单人场景。
     || /\b(?:husband|boyfriend|partner|lover|client|instructor|coach|trainer|stranger|groom)\b|丈夫|男友|男伴|教练|丈夫/i.test(cleanedContext)
@@ -520,12 +531,48 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
     'draw her upright against his chest and sink into a slower, deeper rhythm, back arched',
     'roll onto the side without separating, one leg hooked over his hip, and keep thrusting',
   ];
+  // 体位轮换：同一段里必须换到不同姿势，按分镜序号错开，避免每格都是同一个角度。
+  const positionRotation = ['doggy-style rear entry', 'missionary', 'seated embrace', 'side-lying spooning', 'standing rear entry', 'cowgirl'];
+  const rotatedPosition = positionRotation[index % positionRotation.length];
+  const nextPosition = positionRotation[(index + 1) % positionRotation.length];
+  // 脱衣后不回穿：本格衣着状态是从前面格子延续的，首帧已经是裸体/半裸时，
+  // 不能再用 outfitAnchor 把衣服写回去（第 12 镜又穿上衣服的根因）。
+  const undressedCarry = womanNude || manNude;
+  if (undressedCarry) outfitAnchor = '';
   const transition = transitions[index % transitions.length];
   // 结尾必须保持插入状态：内射后不拔出，精液从交合处溢出。
   const climaxInserted = `he thrusts deep one last time and ejaculates inside her while staying fully inserted, semen visibly overflowing from the joined point in close-up, her body convulsing on him`;
   // 台词：按剧情阶段与是否胁迫选择，男性命令/威胁归 S2，女性求饶/回应归 S1，高潮说骚话。
   const coerciveScene = /强迫|强制|威胁|逼|压制|不肯|挣扎|反抗|forc(e|ed|ing)|threat|coerc|resist|struggl|pins? her|drags? her|orders? her/i.test(cleanedContext);
-  const say = (who: 'S1' | 'S2', line: string) => `(${who}): <d>${line}</d>`;
+  // 台词频率：每格最多 1 句（收尾格 2 句）。动作优先，避免整段都在说话，
+  // 也避免同一条 shot 里男女同时开口导致声线错位。say 是唯一的台词出口，
+  // 预算在这里统一扣减，固定节拍、口交、舔阴等所有台词都受同一约束。
+  let dialogueBudget = index === total - 1 ? 2 : 1;
+  // 本格剧本里已经写好的台词（如「说：手放好，别挣。」）必须原样进 H3，
+  // 不能被随机台词库替换：描述和视频脚本要对得上。只取第一句，说话人按上下文判断。
+  // 惰性求值：只有真正需要台词的 beat 才取，避免占掉预算却没用上。
+  let scriptedLineCache: string | null = null;
+  const scriptedLine = (): string => {
+    if (scriptedLineCache !== null) return scriptedLineCache;
+    scriptedLineCache = '';
+    // 只在中文剧本描述里找台词，英文图片提示词里的引语不算（会被截成标点残片）。
+    const zhSource = cleanPanelText(panel.scene_description);
+    const m = zhSource.match(/(?:说|说道|低声说|轻声说|开口)[:：]?\s*[“"「『]([^”"」』]{1,60})[”"」』]/);
+    if (!m) return scriptedLineCache;
+    const line = m[1].trim();
+    if (!line) return scriptedLineCache;
+    const near = zhSource.slice(Math.max(0, (m.index ?? 0) - 24), (m.index ?? 0) + m[0].length);
+    const who: 'S1' | 'S2' = hasMan && /他|男人|男性|男伴|\b(?:he|his|him|man)\b/i.test(near) ? 'S2' : 'S1';
+    // 台词默认中文并显式标注，避免 H3 自由选择语言（英文）。
+    scriptedLineCache = say(who, `[Chinese] ${line}`);
+    return scriptedLineCache;
+  };
+  const openDialogue = (): string => scriptedLine() || dialogueFor('open');
+  const say = (who: 'S1' | 'S2', line: string) => {
+    if (!line || dialogueBudget <= 0) return '';
+    dialogueBudget -= 1;
+    return `(${who}): <d>${line}</d>`;
+  };
   // 进入激情的原因：不是硬切，而是上一格的动作/情绪推到临界点。
   // 只按「胁迫 / 双方情愿 / 单人」三种框架措辞，不写死某个主题。
   const turnCause = coerciveScene
@@ -537,7 +584,7 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
   const turnLead = act.explicit ? `${leadIn}${turnCause}; ` : leadIn;
   // 非情色阶段的对白：跟着本格剧情里的道具/场景走，不写性暗示，也不写「轻一点」这种
   // 还没到激情戏的台词。词条只按道具/活动匹配，不按主题名分支。
-  const plotDialogueFor = (phase: 'open' | 'mid'): string => plotDialogueLine(cleanedContext, phase, hasMan);
+  const plotDialogueFor = (phase: 'open' | 'mid'): string => scriptedLine() || plotDialogueLine(cleanedContext, phase, hasMan);
   // 从本格文本得到一个稳定种子：同主题同分镜每次生成提示词一致，
   // 不同主题/不同分镜会从台词库里取到不同语句，避免全片只有那几句。
   const contextSeed = (() => {
@@ -562,28 +609,34 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
   const womanLick = (salt = 0): string => say('S1', rotatedPick(WOMAN_LICK_DIALOGUE, salt));
   const manLick = (salt = 0): string => say('S2', rotatedPick(MAN_LICK_DIALOGUE, salt + 1));
 
-  // 只有已经进入性行为的分镜才说情色台词。
+  // 只有已经进入性行为的分镜才说情色台词；一条 shot 只让一个人开口，
+  // 避免男女台词挤在一起被模型错配到对方声线。
   const dialogueFor = (phase: DialoguePhase, variant = 0): string => {
     const salt = (phase === 'open' ? 0 : phase === 'mid' ? 1 : 2) + variant;
     if (coerciveScene) {
-      const w = rotatedPick(COERCIVE_WOMAN_DIALOGUE[phase], salt);
-      const m = rotatedPick(COERCIVE_MAN_DIALOGUE[phase], salt);
-      if (!hasMan) return `${say('S1', w)}`;
-      return `${say('S2', m)} ${say('S1', w)}`;
+      // 胁迫：男性下令/女性求饶轮换，同一 shot 只出一句。
+      if ((contextSeed + index + variant) % 2 === 1 && hasMan) {
+        return say('S2', rotatedPick(COERCIVE_MAN_DIALOGUE[phase], salt));
+      }
+      return say('S1', rotatedPick(COERCIVE_WOMAN_DIALOGUE[phase], salt));
     }
     const w = womanDialogue(phase, salt);
     if (!hasMan) return w;
     if (phase === 'open') {
       // 开场以女性反应为主，偶尔带一句男性台词，节奏不显得机械。
-      return (contextSeed + index) % 3 === 0 ? `${manDialogue('open', salt)} ${w}` : w;
+      return (contextSeed + index) % 3 === 0 ? manDialogue('open', salt) : w;
     }
-    return `${w} ${manDialogue(phase, salt)}`;
+    // 中段/高潮：男女交替，一句一个说话人。
+    return (contextSeed + index + variant) % 2 === 0 ? w : manDialogue(phase, salt);
   };
 
   // 九宫格固定节拍：第 4 格（后入抽插）、第 5 格（舔阴→指交→潮吹）、第 9 格（内射保持插入）。
   // 12 宫格只固定第 5 格（自慰首帧→口交→指交→潮吹），其余格完全跟随各自分镜内容。
   const fixedGridBeat = (): [string, string, string] | null => {
     if (total !== 9 && total !== 12) return null;
+    // 按格位套固定模板是九宫格/十二宫格的设计。线性分镜每格的剧情来自当前主题剧本，
+    // 不该被格位模板改写（后入插入被改成女性自慰就是这么来的），因此直接跳过。
+    if (options.honorPanelAct) return null;
     if ((total === 9 || total === 12) && index === 3) {
       // 九宫格/十二宫格第 4 格固定为被动镜头臀部展示：视频从首帧臀部特写开始，
       // 有衣物时先脱掉，再由男性以身后 POV 蹲下拍打臀部并舔阴。
@@ -697,12 +750,20 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
           };
       }
     })();
-    const openClothed = `${woman} and ${man} are close and still wearing clothes in the first frame: ${man} kisses her while opening her clothes without taking them off, then positions her in ${positionCopy.label} and enters her slowly, both reacting to the first thrust.`;
-    const beat1 = `${firstFrameLock('')}${alreadyJoined ? leadIn : turnLead}${alreadyJoined ? positionCopy.open : openClothed}${actionClause} ${wardrobeLock} ${alreadyJoined ? dialogueFor('mid', 5) : dialogueFor('open')}`;
+    const openClothed = undressedCarry
+      ? `${woman} and ${man} are already nude in the first frame, skin to skin: ${man} settles into ${positionCopy.label} with her and enters her slowly, both reacting to the first thrust.`
+      : `${woman} and ${man} are close and still wearing clothes in the first frame: ${man} kisses her while opening her clothes without taking them off, then positions her in ${positionCopy.label} and enters her slowly, both reacting to the first thrust.`;
+    const beat1 = `${firstFrameLock('')}${alreadyJoined ? leadIn : turnLead}${alreadyJoined ? positionCopy.open : openClothed}${actionClause} ${wardrobeLock} ${alreadyJoined ? dialogueFor('mid', 5) : openDialogue()}`;
     const beat2 = `${positionCopy.mid} Cut to a tight close-up of the point of penetration: wet stretched lips around the shaft, skin contact, ${man}'s hand on her hip or thigh, the joined bodies moving in rhythm. ${dialogueFor('mid')}`;
+    // 插入至少两个不同姿势且连续转换（不重置场景），结尾保持插入状态。
+    // 至少两个不同插入姿势：从实际检测到的姿势出发，换到一个不同的姿势。
+    const currentPositionLabel = positionCopy.label.replace(/\s*position$/, '');
+    const altPositions = positionRotation.filter((p) => p !== currentPositionLabel);
+    const switchTarget = altPositions[index % Math.max(1, altPositions.length)] || nextPosition;
+    const switchLine = `Still joined, without pulling out, ${man} rolls her over into ${switchTarget} (the ${currentPositionLabel} changing into ${switchTarget}), bodies staying connected the whole time, same people and place;`;
     const beat3 = isLast
-      ? `Keeping the same ${positionCopy.label}, no position switch: ${climaxInserted}, still joined, ${woman}'s body convulsing. ${dialogueFor('peak')}`
-      : `Cut to ${woman}'s face and upper body as the same ${positionCopy.label} continues: eyes fluttering, mouth open, fingers gripping ${partner}. ${dialogueFor('mid', 11)}`;
+      ? `${switchLine} then ${climaxInserted}, her body convulsing. ${dialogueFor('peak')}`
+      : `${switchLine} cut to ${woman}'s face and upper body: eyes fluttering, mouth open, fingers gripping ${partner}. ${dialogueFor('mid', 11)}`;
     return [beat1, beat2, beat3];
   }
 
@@ -712,13 +773,13 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
       : twoWomen
         ? `the two adult women kissing down each other's bodies, one spreading the other's thighs and licking her vulva with long flat tongue strokes, the other tangling fingers in her hair`
         : `${woman} lying back, legs spread, two fingers circling her clit and dipping lower, hips rocking into her own hand`;
-    const beat1 = `${firstFrameLock('')}${turnLead}${oralMechanic}.${actionClause} ${hasMan ? wardrobeLock : stateRule} ${hasMan ? oralMuffled(0) : dialogueFor('open')}`;
+    const beat1 = `${firstFrameLock('')}${turnLead}${oralMechanic}.${actionClause} ${hasMan ? wardrobeLock : stateRule} ${hasMan ? oralMuffled(0) : openDialogue()}`;
     const beat2 = hasMan
-      ? `Same act, harder: ${man} grips the back of her head and thrusts into her mouth, pushing deeper until her nose presses into his pelvis and her throat bulges around him, saliva running down his chin, eyes watering; cut to a closer moving angle of the same deep-throat, same people and pose. ${wardrobeLock} ${manOral(0)} ${oralMuffled(1)}`
+      ? `Same act, harder: ${man} grips the back of her head and thrusts into her mouth, pushing deeper until her nose presses into his pelvis and her throat bulges around him, saliva running down his chin, eyes watering; cut to a closer moving angle of the same deep-throat, same people and pose. ${wardrobeLock} ${oralMuffled(1)}`
       : `Same act, never interrupted: shift the angle closer, the tongue moving with a wet rhythm, eyes lifting to the camera. Cut to a closer moving angle of the same contact, same people and pose. ${dialogueFor('mid')}`;
     const beat3 = isLast
       ? hasMan
-        ? `He thrusts deep into her throat one last time and finishes in her mouth: thick semen across her tongue and lips as she swallows, still deep-throating him. ${manOral(1)} ${oralMuffled(2)}`
+        ? `He thrusts deep into her throat one last time and finishes in her mouth: thick semen across her tongue and lips as she swallows, still deep-throating him. ${oralMuffled(2)}`
         : `She reaches the peak and her body shakes through it, her fingers still working herself. ${dialogueFor('peak')}`
       : hasMan
         ? `Cut to a reaction close-up: her lips stretched around him, tears at the corners of her eyes, then back down as he keeps thrusting her mouth. ${oralMuffled(2)}`
@@ -727,7 +788,7 @@ export const buildLinearPanelBeats = (panel: Partial<GridPanel>, index: number, 
   }
 
   if (LINEAR_INTIMATE_PATTERN.test(cleanedContext)) {
-    const beat1 = `${firstFrameLock(leadIn)}${hasMan ? `${man} kisses ${woman} more deeply, one hand cradling her jaw, the other resting at her waist, pulling her hips against his.` : `${woman}'s hands travel over her own body, lips parted, breath quickening.`}${actionClause} ${stateRule} ${earlyRule} ${earlyBuildUp ? plotDialogueFor('open') : dialogueFor('open')}`;
+    const beat1 = `${firstFrameLock(leadIn)}${hasMan ? `${man} kisses ${woman} more deeply, one hand cradling her jaw, the other resting at her waist, pulling her hips against his.` : `${woman}'s hands travel over her own body, lips parted, breath quickening.`}${actionClause} ${stateRule} ${earlyRule} ${earlyBuildUp ? plotDialogueFor('open') : openDialogue()}`;
     const beat2 = earlyBuildUp
       ? `Same moment, bolder: the kiss moves to her neck and collarbone, ${hasMan ? `${man}'s hands stay at her waist and hips over the fabric` : `her hands stay over the fabric at her waist and chest`}, her head tipping back, skin flushing; cut to a closer angle on the same contact, same people and place. ${plotDialogueFor('mid')}`
       : hasMan
@@ -950,7 +1011,7 @@ export function buildGridCellH3Prompt(panel: Partial<GridPanel>, index: number, 
   const context = panelContext(panel);
   const isFixedFourthPanel = (total === 9 || total === 12) && index === 3;
   const isFixedFifthPanel = (total === 9 || total === 12) && index === 4;
-  const hasMan = /\b(man|male|his|him|he)\b|男人|男性|男主|男伴/i.test(context)
+  const hasMan = /\b(man|male|his|him|he)\b|男人|男性|男主|男伴|他/i.test(context)
     || /\b(?:husband|boyfriend|partner|lover|client|instructor|coach|trainer|stranger|groom)\b|丈夫|男友|男伴|教练/i.test(context)
     || isFixedFourthPanel
     || isFixedFifthPanel;

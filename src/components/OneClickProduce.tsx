@@ -62,7 +62,16 @@ export function OneClickProduce({ panels, images, h3Prompts, apiKey, themeTitle,
   const [states, setStates] = useState<Record<string, ThemeState>>(() => {
     try {
       const raw = localStorage.getItem('nsfwxo_oneclick_states');
-      return raw ? JSON.parse(raw) : {};
+      const parsed: Record<string, ThemeState> = raw ? JSON.parse(raw) : {};
+      // 残留清理：busy 是内存里的循环标记，刷新后不可能还在跑。
+      // 之前把它一起持久化，重新进入同名主题时会恢复成“生成中”，
+      // 并继续轮询上一轮的 taskId，看起来像没点就自动生视频。
+      const sanitized: Record<string, ThemeState> = {};
+      for (const [k, s] of Object.entries(parsed || {})) {
+        if (!s) continue;
+        sanitized[k] = { ...s, busy: false, error: '' };
+      }
+      return sanitized;
     } catch { return {}; }
   });
   useEffect(() => {

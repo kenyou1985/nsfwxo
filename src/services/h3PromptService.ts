@@ -1125,7 +1125,7 @@ export function buildPanelH3Prompt(
     .filter((s) => !/penis|vagina|thrust|nudity|nude|climax|thigh|waist|hip|hips|chest|breast|breasts|arm|arms|hand|hands|leg|legs|shoulder|shoulders|neck|face|lips|mouth|back|butt|buttocks|ass|skin|shorts|shirt|pants|skirt|dress|bra|panties|underwear|clothes|clothing|knee|knees|feet|foot|stomach|belly|wrist|hair|missionary|position|penetrat|intercourse|sex\b|panic|fear|angry|nervous|trembl|breath|glanc|stare|whisper|moan|scream|cry|tears|desire|pleasure|nightgown|pajamas|pyjamas|lingerie|silk|lace|heels|coat|jacket|uniform|suit\b|tie\b|gloves|stockings|boots|robe|gown|outfit|wardrobe|wearing|dressed/i.test(s));
   const preferredLocations = locationCandidates.filter((s) => /^(?:in|inside|at)\b/i.test(s));
   const sceneLocation = (preferredLocations.length ? preferredLocations : locationCandidates).slice(0, 2).join(', ') || 'the same location, lighting and props as the first frame';
-  const [beat1, beat2, beat3] = buildLinearPanelBeats(panel, index, total);
+  const [beat1, beat2, beat3] = buildLinearPanelBeats(panel, index, total, { honorPanelAct: true });
   const times = [0, duration / 3, (duration * 2) / 3].map(formatTime);
 
   const phase = isFinal
@@ -1157,13 +1157,10 @@ export function buildPanelH3Prompt(
   // jump straight to later acts (e.g. penetration during the opening dance panel).
   const storyLine = panelPlot || (title ? `${title}; the same coherent scene continues across ${total} panels` : 'the same coherent scene continues across the storyboard');
 
-  // 台词：非情色阶段说贴合主题的剧情对白（拍照、绑绳、开门…），进入性行为后才说情色台词。
   // 台词已经写在每个 beat 里（剧情段是主题对白，激情段是情色对白），这里不再重复追加，
-  // 只在收尾 shot 补一句高潮/铺垫收束的台词。
-  const closingLine = isSex || isOral
-    ? isFinal
-      ? `(S1): <d>${isOral ? '咽下去了……' : '别动……'}</d>`
-      : ''
+  // 只在收尾 shot 本身没有台词时补一句收束，且一句只给一个说话人。
+  const closingLine = (isSex || isOral) && isFinal && !/<d>[\s\S]*?<\/d>/.test(beat3)
+    ? `(S1): <d>${isOral ? '咽下去了……' : '别动……'}</d>`
     : '';
   // 铺垫段：只把情绪推到临界点，让下一格的激情接得上；不写说明性文字。
   const buildUpTail = isSex || isOral
