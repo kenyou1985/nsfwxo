@@ -69,15 +69,27 @@ const ASPECT_RATIO_OPTIONS = [
 
 
 function sanitizeRefTags(text: string, refCount: number): string {
+  let out = text;
   if (refCount >= 2) {
     // 双参考图：强制女=Picture1、男=Picture2，防止性别/参考槽互换生成双男
-    return text
+    out = out
       .replace(/<Subject\s+1>[^\n]{0,40}@Man/g, '<Subject 1> is @Woman')
       .replace(/(<Subject\s+2>[^\n]{0,60}?)<Picture\s+1>/gi, '$1<Picture 2>');
+  } else {
+    out = out
+      .replace(/<Subject\s+2>\s*is\s*@Man\s*<Picture\s+2>/gi, '<Subject 2> is @Man (not in the reference image)')
+      .replace(/\s*If\s*<Picture\s+2>\s*is not uploaded as a reference image,\s*generate him from this description\./gi, ' Generate him from this description.')
+      .replace(/<Picture\s+2>/g, '<Subject 2>');
   }
-  return text
-    .replace(/<Subject\s+2>\s*is\s*@Man\s*<Picture\s+2>/gi, '<Subject 2> is @Man (not in the reference image)')
-    .replace(/<Picture\s+2>/g, '<Subject 2>');
+  // 轮奸/双男主题：第三名男子也是 @Man。未上传 Picture 3 时不再让模型去找参考图，
+  // 改为按文字描述生成；只有上传了第 3 张参考图才保留 <Picture 3>。
+  if (refCount < 3 && /<Subject\s+3>\s*is\s*@Man\s*<Picture\s+3>/i.test(out)) {
+    out = out
+      .replace(/<Subject\s+3>\s*is\s*@Man\s*<Picture\s+3>/gi, '<Subject 3> is @Man (not in the reference image)')
+      .replace(/\s*If\s*<Picture\s+3>\s*is not uploaded as a reference image,\s*generate him from this description\./gi, ' Generate him from this description.')
+      .replace(/<Picture\s+3>/g, '<Subject 3>');
+  }
+  return out;
 }
 
 export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initialImage, initialPrompt, workflowId }: DaotaiH3PanelProps) {
@@ -99,6 +111,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
     } else {
       setDuration(15);
       setTargetSegs('4');
+      setLoopRoutes(1);
     }
   }, [activeWorkflowId]);
   useEffect(() => {
@@ -129,7 +142,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
   const [shotsPerSeg, setShotsPerSeg] = useState(1);
   const [targetSegs, setTargetSegs] = useState('4');
   const [loopRoutes, setLoopRoutes] = useState(1);
-  const [resolution, setResolution] = useState(0.2);
+  const [resolution, setResolution] = useState(0.5);
   const [aspectRatio, setAspectRatio] = useState('9:16');
   const [submitting, setSubmitting] = useState(false);
   // ── 数字人锚定 ──────────────────────────────────────────────────────────
@@ -403,11 +416,34 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
     ) => {
       // 主题预设库的 15/30/60/120/180 秒是成片总时长；提交时换算成每路目标段数，
       // 避免 120/180 秒提示词仍被 det16 默认 4 段（60 秒）压扁。
+      const _isForcedV5 = trimmedPrompt.includes('[H3_COMPACT_V5]');
+      const _isForcedV3 = trimmedPrompt.includes('[H3_COMPACT_V3]') || trimmedPrompt.includes('[H3_COMPACT_V4]');
+      const _isChainWorkflow = activeWorkflowId === '2117221178451431425';
+      const _isPikaWorkflow = activeWorkflowId === '2127021738236506113';
+      const _isForcedPaced = _isForcedV5 && (_isChainWorkflow || _isPikaWorkflow);
+      const _paceMatch = trimmedPrompt.match(/\[H3_PACE:(chain30|pika15)_(\d+)\]/);
+      const _paceShots = Number(_paceMatch?.[2] || 0);
+      const _effectiveThemeDuration: 15 | 30 | 60 | 120 | 180 | undefined = themeDuration
+        ?? (_paceMatch
+          ? (_paceMatch[1] === 'chain30'
+            ? 120
+            : (_paceShots === 12 || _paceShots === 14 || _paceShots === 15)
+              ? 60
+              : _paceShots >= 30 ? 180 : 120)
+          : undefined);
       const _themeSegDuration = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
-      const _themeSegs = themeDuration
+      const _themeSegs = _isForcedV5
+        ? (_isChainWorkflow
+            ? 4
+            : _isPikaWorkflow
+              ? Math.max(1, Math.min(16, Math.round((_effectiveThemeDuration || 120) / 15)))
+              : Math.max(2, Math.min(16, Math.ceil((_effectiveThemeDuration || 120) / _themeSegDuration))))
+        : _isForcedV3
+        ? 4
+        : _effectiveThemeDuration
         ? Math.max(
             activeWorkflowId === '2110330160000516098' ? 2 : 1,
-            Math.min(16, Math.ceil(themeDuration / _themeSegDuration)),
+            Math.min(16, Math.ceil(_effectiveThemeDuration / _themeSegDuration)),
           )
         : null;
       const segs = _themeSegs !== null ? String(_themeSegs) : targetSegs.trim();
@@ -425,9 +461,16 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         const _shotCount = (trimmedPrompt.match(/\[Shot\s+\d+\]/g) || []).length;
         const _segs = Math.max(1, Number(segs) || 4);
         const _autoPerSeg = Math.max(1, Math.ceil(_shotCount / _segs));
-        const _perSeg = themeDuration
+        const _perSeg = _effectiveThemeDuration
           ? _autoPerSeg
           : (shotsPerSeg > 1 ? shotsPerSeg : _autoPerSeg);
+        const _segsNum = Math.max(1, Math.min(16, Number(segs) || 4));
+        // Pika：并发路数（loop_routes）始终自动匹配目标段数，N 段即 N 路并发，无需手动设置。
+        const _loopRoutes = _isPikaWorkflow
+          ? _segsNum
+          : (_isForcedV5
+            ? (_isForcedPaced ? 2 : 1)
+            : (_isForcedV3 ? 2 : (themeDuration ? 1 : loopRoutes)));
         const body: Record<string, unknown> = {
           prompt: trimmedPrompt,
           media: refList.map((r) => ({ type: 'reference_image', url: r.url })),
@@ -436,7 +479,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
           resolution,
           aspect_ratio: aspectRatio,
           shots_per_seg: _perSeg,
-          loop_routes: themeDuration ? 1 : loopRoutes,
+          loop_routes: _loopRoutes,
           instance: 'plus',
         };
         if (segs) body.target_segs = Number(segs);
@@ -494,17 +537,21 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       // 的每段时长换算 target_segs（det16 每段 15s，15s 档受两段拼接口限制最低 30s）。
       const d: 15 | 30 | 60 | 120 | 180 = themeDuration;
       for (let i = 0; i < themes.length; i++) {
-        const promptText = (await import('../data/themeLibrary')).主题转视频提示词(themes[i], d);
+        const promptText = (await import('../data/themeLibrary')).主题转视频提示词(themes[i], d, activeWorkflowId);
         onSuccess(`主题「${themes[i].title}」开始生成（${i + 1}/${themes.length}）`);
         await runSubmit(promptText, refList, d);
         // det16 任务逐个提交，避免同一时刻并发过多
         if (i < themes.length - 1) await new Promise((r) => setTimeout(r, 600));
       }
     },
-    [refs, submitting, runSubmit, onError, onSuccess],
+    [refs, submitting, runSubmit, onError, onSuccess, activeWorkflowId],
   );
 
   const uploadedCount = refs.filter(Boolean).length;
+  const _pikaAutoRoutes = activeWorkflowId === '2127021738236506113';
+  const _autoLoopRoutes = _pikaAutoRoutes
+    ? Math.max(1, Math.min(16, Number(targetSegs) || 1))
+    : loopRoutes;
 
   return (
     <div className="space-y-4">
@@ -517,8 +564,8 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         disabled={submitting || girlfriendUploading}
       />
 
-      {/* 参考图上传（det16 固定 5 槽） */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
+      {/* 参考图上传（6 槽，桌面端一行横向排开） */}
+      <div className="rounded-xl bg-bg-surface border border-border p-4 w-full max-w-[calc(100vw-3rem)] min-w-0 overflow-hidden">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-medium text-text-primary flex items-center gap-2">
             <ImageIcon size={16} className="text-primary" />
@@ -528,11 +575,11 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
             已选 {uploadedCount}/{MAX_REFS}
           </span>
         </div>
-        <div className="grid grid-cols-5 gap-2">
+        <div className="grid grid-cols-6 gap-2 w-full min-w-0" style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))' }}>
           {Array.from({ length: MAX_REFS }).map((_, idx) => {
             const r = refs[idx];
             return r ? (
-              <div key={idx} className="relative aspect-square rounded-xl overflow-hidden border border-border bg-bg-elevated group">
+              <div key={idx} className="relative aspect-square w-full min-w-0 rounded-xl overflow-hidden border border-border bg-bg-elevated group">
                 <img src={r.url} alt={`参考图${idx + 1}`} className="w-full h-full object-cover" />
                 <button
                   onClick={() => removeRef(idx)}
@@ -548,7 +595,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
             ) : (
               <label
                 key={idx}
-                className={`relative aspect-square rounded-xl border-2 border-dashed border-border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
+                className={`relative aspect-square w-full min-w-0 rounded-xl border-2 border-dashed border-border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
                   uploadingSlot === idx ? 'opacity-60 pointer-events-none' : 'hover:border-primary/50'
                 }`}
                 title={`上传第 ${idx + 1} 张参考图`}
@@ -753,13 +800,19 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
               type="number"
               min={1}
               max={16}
-              value={loopRoutes}
-              onChange={(e) => setLoopRoutes(Math.max(1, Math.min(16, Number(e.target.value) || 1)))}
-              title="det16：R 路并行跑完整工作流，每路段数 = ceil(总段数/路数)（如 16 段 ÷ 4 路 = 每路 4 段）"
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary placeholder-slate-600 focus:outline-none focus:border-primary/50"
+              value={_autoLoopRoutes}
+              readOnly={_pikaAutoRoutes}
+              onChange={(e) => {
+                if (_pikaAutoRoutes) return;
+                setLoopRoutes(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
+              }}
+              title={_pikaAutoRoutes ? 'Pika 并发路数自动匹配目标段数，无需手动设置' : 'det16：R 路并行跑完整工作流，每路段数 = ceil(总段数/路数)（如 16 段 ÷ 4 路 = 每路 4 段）'}
+              className={`w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary placeholder-slate-600 focus:outline-none focus:border-primary/50 ${_pikaAutoRoutes ? 'opacity-70 cursor-not-allowed' : ''}`}
             />
             <p className="mt-1 text-[10px] text-text-tertiary">
-              每路段数 = ceil(总段数/路数)，如 16 段 ÷ 4 路 = 每路 4 段
+              {_pikaAutoRoutes
+                ? 'Pika 自动匹配：并发路数 = 目标段数（N 段即 N 路并发）'
+                : '每路段数 = ceil(总段数/路数)，如 16 段 ÷ 4 路 = 每路 4 段'}
             </p>
           </div>
         </div>
@@ -791,13 +844,36 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         </h3>
         <React.Suspense fallback={<div className="text-xs text-text-tertiary py-2">主题库加载中…</div>}>
         <ThemeLibraryPanel
+          workflowId={activeWorkflowId}
           on应用提示词={(p, d) => {
             setPrompt(p);
-            if (d) {
+            if (p.includes('[H3_COMPACT_V5]')) {
+              // V5 节奏档由工作流决定：Chain 30s 段 = 4 段（2 路×2 段）；Pika 15s 段 = 时长/15 段（2 路）；det16 不套用 2 路。
+              if (activeWorkflowId === '2117221178451431425') {
+                setTargetSegs('4');
+                setLoopRoutes(2);
+              } else if (activeWorkflowId === '2127021738236506113') {
+                const pikaSegs = Math.max(1, Math.min(16, Math.round((d || 120) / 15)));
+                setTargetSegs(String(pikaSegs));
+                setLoopRoutes(pikaSegs);
+              } else {
+                const segSec = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
+                setTargetSegs(String(Math.max(2, Math.min(16, Math.ceil((d || 120) / segSec)))));
+                setLoopRoutes(1);
+              }
+              setShotsPerSeg(1);
+            } else if (p.includes('[H3_COMPACT_V3]') || p.includes('[H3_COMPACT_V4]')) {
+              // 强制主题 V4：固定 22 镜 = 4 段 × 30s，必须用 4 段；2 路并行（每路 2 段）
+              setTargetSegs('4');
+              setLoopRoutes(activeWorkflowId === '2127021738236506113' ? 4 : 2);
+              setShotsPerSeg(1);
+            } else if (d) {
               const segSec = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
               const minSegs = activeWorkflowId === '2110330160000516098' ? 2 : 1;
-              setTargetSegs(String(Math.max(minSegs, Math.min(16, Math.ceil(d / segSec)))));
-              setLoopRoutes(1);
+              const nextSegs = Math.max(minSegs, Math.min(16, Math.ceil(d / segSec)));
+              setTargetSegs(String(nextSegs));
+              // Pika 并发路数自动 = 目标段数；其他工作流维持原默认。
+              setLoopRoutes(activeWorkflowId === '2127021738236506113' ? nextSegs : 1);
               setShotsPerSeg(1);
             }
           }}

@@ -27,7 +27,7 @@ import { normalizeEroticFlow } from '../utils/eroticPromptFlow';
 /** 视频时长选项（秒） */
 export type EroticDuration = 15 | 30 | 60 | 120 | 180 | 240;
 /** 创作方向 */
-export type EroticLevel = 'soft' | 'normal' | 'sm';
+export type EroticLevel = 'soft' | 'normal' | 'sm' | 'rape' | 'gangbang';
 /** 单条补充信息模式 */
 export type SupplementaryMode = 'unified' | 'individual';
 
@@ -116,6 +116,8 @@ const LEVEL_OPTIONS: { value: EroticLevel; label: string; gradient: string; hint
   { value: 'soft',   label: '纯情色', gradient: 'from-pink-400 to-rose-400',  hint: '抚摸/挑逗/脱衣/裸体，不强制插入' },
   { value: 'normal', label: '带性爱', gradient: 'from-rose-400 to-red-400',   hint: '多体位真实插入 + 射精收尾' },
   { value: 'sm',     label: 'SM重口味', gradient: 'from-red-400 to-orange-400', hint: 'BDSM 道具 + 肛交 + 深喉' },
+  { value: 'rape',   label: '强奸', gradient: 'from-rose-500 to-fuchsia-500', hint: '单人非自愿强制 + POV 分镜' },
+  { value: 'gangbang', label: '轮奸（两人·双插）', gradient: 'from-fuchsia-500 to-purple-500', hint: '两名男性 + 阴道与肛门同时双插' },
 ];
 
 // ─── 单条结果卡片 ───────────────────────────────────────────────────────────
@@ -1117,7 +1119,7 @@ export function EroticCreationPanel({
       {(eroticMode || eroticPrompts.length > 0) && (
         <div className="space-y-3 px-3 pb-3">
           <div className={eroticMode ? 'space-y-3' : 'hidden'}>
-          {/* ── 创作方向（3 个） ─────────────────────────────────────── */}
+          {/* ── 创作方向（5 个） ─────────────────────────────────────── */}
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[10px] text-text-tertiary flex-shrink-0 inline-flex items-center gap-1">
               <Settings2 size={10} />

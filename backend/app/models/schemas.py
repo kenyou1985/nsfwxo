@@ -253,7 +253,7 @@ class GenerateH3DnaRequest(BaseModel):
     image_url: str = Field(..., description="参考图 URL（支持 base64 data:image/... 或 http(s):// URL）")
     dna: ExtractImageDnaResponse = Field(..., description="DNA 提取结果（包含人物/场景/服装/动作预判信息）")
     # erotic_level: soft=纯情色, normal=带性爱, sm=SM重口味
-    erotic_level: Literal["soft", "normal", "sm"] = Field(default="normal", description="创作方向等级")
+    erotic_level: Literal["soft", "normal", "sm", "rape", "gangbang"] = Field(default="normal", description="创作方向等级")
     # duration: 15/30/60/120/180/240 秒 (新增 2分钟/3分钟/4分钟)
     duration: Literal[15, 30, 60, 120, 180, 240] = Field(default=15, description="视频时长（秒）: 15/30/60/2分钟(120)/3分钟(180)/4分钟(240)")
     # 用户可选补充描述
@@ -275,7 +275,7 @@ class SeriesOutlineRequest(BaseModel):
     """系列短剧大纲 + 资产蓝图生成（NDJSON 流式）"""
     image_url: str = Field(..., description="参考图 URL（支持 base64 data:image/... 或 http(s):// URL）")
     dna: ExtractImageDnaResponse = Field(..., description="DNA 提取结果（包含人物/场景/服装/动作预判信息）")
-    erotic_level: Literal["soft", "normal", "sm"] = Field(default="normal", description="创作方向等级")
+    erotic_level: Literal["soft", "normal", "sm", "rape", "gangbang"] = Field(default="normal", description="创作方向等级")
     duration: Literal[15, 30, 60, 120, 180, 240] = Field(default=60, description="单集视频时长（秒）")
     user_hint: Optional[str] = Field(default=None, description="用户补充的系列主题/剧情要求（可选）")
     count: int = Field(default=10, ge=2, le=30, description="剧集数（2-30 集）")

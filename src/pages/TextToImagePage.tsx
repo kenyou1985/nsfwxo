@@ -32,8 +32,6 @@ interface TextToImagePageProps {
   onError: (msg: string) => void;
   onSuccess: (msg: string) => void;
   taskManager: TaskManagerReturn;
-  pendingModelPick?: { name: string; label: string; kind: 'checkpoint' | 'lora'; ts: number } | null;
-  onPendingModelPickConsumed?: () => void;
 }
 
 export function TextToImagePage({
@@ -41,8 +39,6 @@ export function TextToImagePage({
   onError,
   onSuccess,
   taskManager,
-  pendingModelPick,
-  onPendingModelPickConsumed,
 }: TextToImagePageProps) {
   // 启动时：合并用户保存的"默认模型"覆盖硬编码 DEFAULT_TXT2IMG_PARAMS
   const [params, setParams] = useState<TextToImageParams>(() => {
@@ -118,29 +114,6 @@ export function TextToImagePage({
   ) => {
     setParams((prev) => ({ ...prev, [key]: value }));
   };
-
-  // 模型库 → 文生图：收到 pendingModelPick 后写入对应的参数
-  useEffect(() => {
-    if (!pendingModelPick) return;
-    if (pendingModelPick.kind === 'checkpoint') {
-      updateParam('checkpoint', pendingModelPick.name);
-    } else {
-      // LoRA：填到第一个空位
-      setParams((prev) => {
-        if (!prev.lora1Name) return { ...prev, lora1Name: pendingModelPick.name };
-        if (!prev.lora2Name) return { ...prev, lora2Name: pendingModelPick.name };
-        if (!prev.lora3Name) return { ...prev, lora3Name: pendingModelPick.name };
-        // 三个都占满了 → 替换 LoRA 3
-        return { ...prev, lora3Name: pendingModelPick.name };
-      });
-    }
-    onSuccess?.(`已应用模型：${pendingModelPick.label || pendingModelPick.name}`);
-    onPendingModelPickConsumed?.();
-    // 滚动到文生图面板（让用户看到应用结果）
-    requestAnimationFrame(() => {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
-  }, [pendingModelPick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Build tag-only prompt (for expand API — excludes customPrompt to avoid duplication)
   const buildTagPrompt = useCallback((): string => {

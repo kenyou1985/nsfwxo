@@ -10,12 +10,18 @@
  * positions. Non-partner themes keep their original translated shots and get
  * category-appropriate middle extensions for 120s / 180s.
  *
+ * POV coverage: every theme gets first-person POV shots. Forced themes carry
+ * their own POV program; consensual partner themes switch every 3rd
+ * penetration shot (and the oral shot) to a male-POV position; solo themes
+ * rewrite every 3rd shot as the viewer's own eyes; lesbian / creature themes
+ * replace every 3rd shot with category-specific POV shots.
+ *
  * Dialogues (<d>...</d>) from the source beats are preserved once and attached
  * to the generated slots; the overall_soundscape rule in the caller still
  * asks every <d> line to be spoken exactly once.
  */
 import { normalizeEnglishBeat } from './themeH3English';
-import { buildForcedNarrative, isForcedTheme } from './themeForcedEnglish';
+import { buildForcedNarrative, forcedDurationForWorkflow, forcedPaceFromWorkflow, isForcedTheme } from './themeForcedEnglish';
 
 export type ThemeDuration = 15 | 30 | 60 | 120 | 180;
 
@@ -71,6 +77,43 @@ const PARTNER_POSITIONS: Position[] = [
   { outdoor: true, text: '<Picture 1> kneels on all fours while he lies on his back underneath her and thrusts his penis up into her from below.' },
   { outdoor: true, text: '<Picture 1> balances on her hands in wheelbarrow position while he holds both of her thighs and thrusts into her from behind.' },
   { outdoor: true, text: '<Picture 1> sits on one foot at the edge of a chair with the other leg lifted over his shoulder while he kneels between her legs and thrusts into her.' },
+];
+
+/**
+ * 非强制（合意）双人主题的 POV 体位库。
+ * 规则：镜头 = 男方双眼（第一人称），男方本人的脸/头/躯干绝不入画，只允许手/前臂出现在画面边缘。
+ * buildPartnerSequence 每 3 个性爱镜头里把第 2 个换成 POV，形成「第三人称 → POV → 第三人称」循环，
+ * 所以任何时长下所有非强制双人主题都有 POV，不再只有口交/特写。
+ */
+const PARTNER_POV_POSITIONS: Position[] = [
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking down at <Picture 1> lying on her back beneath him, her face turned up to the lens and her bare breasts rising and falling as his hips thrust between her spread thighs, her legs wrapped around his waist; only his hands gripping her waist appear at the lower edges of frame, and his own face, head and torso never enter the frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking up at <Picture 1> sitting astride him in cowgirl position, her bare torso, breasts and hips rising and falling above the lens as she rides him; her hands press down on his chest at the lower edge of the frame, and his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking up at <Picture 1> riding him in cowgirl position and leaning forward over him, her breasts close above the lens and her flushed face close to the lens as her hips roll on his cock; only her hands on his chest enter at the bottom of the frame, and his own face and body stay out of frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking over <Picture 1>'s shoulder from behind as she rides him in reverse cowgirl facing away, her bare back, shoulders and bouncing buttocks filling the view in front of him; his hands grip her waist at the lower edges of frame, and his own face and torso never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot from behind: the camera IS the man's own eyes at her hip height looking down at <Picture 1>'s bare arched back, waist and raised buttocks while she is on all fours in front of him; she looks back over her shoulder toward the lens, his hands hold her hips at the edges of frame and his penis drives into her from behind, his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot from behind: the camera IS the man's own eyes looking down at <Picture 1>'s lowered shoulders and raised bare buttocks as she kneels in doggy position in front of him; her back arches under his gaze, only his hands gripping her hips appear at the lower frame edges, and his own face and torso never enter frame." },
+  { outdoor: true, text: "Strict first-person POV shot from behind at standing height: the camera IS the man's own eyes just behind <Picture 1>'s shoulder, looking down her bare back and hips as she bends forward with her hands braced in front of her and pushes her buttocks back onto him; his hands hold her waist at the edges of frame, and his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot from behind: the camera IS the man's own eyes looking down at <Picture 1> bent forward in front of him with one bare leg lifted high and hooked over his arm, her wet vulva and his erect penis meeting at the bottom of the frame; her body arches and sways with each thrust, only his forearm holding her raised leg is visible at the frame edge, and his own face and torso never enter frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking down along <Picture 1>'s bare back as she lies on her side pressed against him in spooning position, her top leg drawn forward around his hip while his penis enters her from behind; his hand cups her breast at the edge of frame, and his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes at her eye level as <Picture 1> sits in his lap facing him in lotus position, her legs locked around his back and sinking down onto his cock while they kiss; her face, bare breasts and shoulders fill his view at arm's length, and his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking up at <Picture 1>'s face as he lifts her completely off the ground in his arms, her legs wrapped around his waist and arms around his neck while he holds her up and thrusts into her; her flushed face, bare breasts and bouncing body fill the view, and his own face never appears in frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking down at <Picture 1>'s bare back, shoulders and buttocks as she lies flat on her stomach beneath him and he drives his penis down into her from above; only his hands pressed beside her shoulders at the bottom of the frame are visible, and his own face and body never appear in frame." },
+  { outdoor: true, text: "Strict first-person POV shot: the camera IS the man's own eyes looking over <Picture 1>'s bare shoulder as she sits in his lap facing away with her back to his chest and her legs spread on either side of his thighs, his hands sliding down her hips to spread her wider while he thrusts upward into her; her hair, shoulder and breasts fill the view, and his own face and torso never enter frame." },
+  { outdoor: true, text: "Strict first-person POV shot from behind: the camera IS the man's own eyes at hip height looking at <Picture 1> on all fours in front of him, her buttocks pushed back against the lens as he grips her hips and thrusts deep from behind; her shoulders and head are low at the far end of the frame, and his own face and body never appear in frame." },
+];
+
+/** 女同主题专用 POV：镜头 = 其中一位女性的双眼，画面里不出现举镜人的脸/身体。 */
+const LESBIAN_POV_SHOTS: string[] = [
+  "Strict first-person POV shot from <Picture 1>'s own eyes: the camera IS <Picture 1>'s point of view looking down over her own bare breasts and stomach at <Picture 2> kneeling between her thighs and lowering her mouth to her; <Picture 1>'s hands grip <Picture 2>'s hair at the bottom edge of the frame, and <Picture 1>'s own face never appears in frame.",
+  "Strict first-person POV shot from <Picture 2>'s own eyes: the camera IS <Picture 2>'s point of view looking up at <Picture 1> straddling her face, <Picture 1>'s bare hips and thighs filling the frame above her while <Picture 1> holds the back of <Picture 2>'s head and rocks forward; <Picture 2>'s own body stays out of frame.",
+  "Strict first-person POV shot from <Picture 1>'s own eyes: the camera IS <Picture 1>'s point of view looking at <Picture 2> crawling up her body, her face rising toward the lens for a kiss while her bare breasts press against <Picture 1>'s chest; only <Picture 1>'s hands on <Picture 2>'s shoulders appear at the frame edge.",
+  "Strict first-person POV shot from <Picture 2>'s own eyes: the camera IS <Picture 2>'s point of view looking down at <Picture 1>'s bare back and raised hips as <Picture 1> kneels on all fours in front of her; <Picture 2>'s hands grip <Picture 1>'s waist at the lower edges of frame as she thrusts her strap-on into her from behind, and <Picture 2>'s own body stays out of frame.",
+  "Strict first-person POV shot from <Picture 1>'s own eyes: the camera IS <Picture 1>'s point of view looking down at <Picture 2> lying on her back beneath her, <Picture 2>'s face tilted up toward the lens and her bare breasts rising as their hips grind together; <Picture 1>'s own face and body never appear in frame.",
+  "Strict first-person POV shot from <Picture 2>'s own eyes: the camera IS <Picture 2>'s point of view looking at <Picture 1> standing close and turning her bare back to the lens, glancing over her shoulder with a smile while <Picture 2>'s hands slide around her waist from behind; <Picture 2>'s own body stays out of frame.",
+  "Strict first-person POV shot from <Picture 1>'s own eyes: the camera IS <Picture 1>'s point of view looking at <Picture 2> lying beside her, her face turned to the lens and her hand sliding down <Picture 1>'s stomach toward her thighs; <Picture 1>'s own face and body stay out of sight.",
+  "Strict first-person POV shot from <Picture 2>'s own eyes: the camera IS <Picture 2>'s point of view looking down at <Picture 1> kneeling before her with her face pressed between <Picture 2>'s thighs; only <Picture 1>'s hair under <Picture 2>'s hand shows at the bottom of the frame, and <Picture 2>'s own body remains unseen.",
+  "Strict first-person POV shot from <Picture 1>'s own eyes: the camera IS <Picture 1>'s point of view looking down at <Picture 2>'s head pressing close as <Picture 2> kisses down her neck toward her breasts, <Picture 2>'s hands pulling at <Picture 1>'s hips at the bottom edge of the frame; <Picture 1>'s own face never appears in frame.",
+  "Strict first-person POV shot from <Picture 2>'s own eyes: the camera IS <Picture 2>'s point of view looking at <Picture 1> standing pressed against her, one of <Picture 1>'s thighs slipped between <Picture 2>'s legs while she kisses toward the lens; <Picture 2>'s own body stays out of frame.",
 ];
 
 const SOLO_EXTENSIONS: string[] = [
@@ -195,6 +238,26 @@ const REACTIONS = [
   '<Picture 1> pants softly, her body glistening with sweat as she takes the rhythm.',
 ];
 
+// H3 电影摄影升级 V2：按镜头序号轮换视角/运镜与布光质感，避免全片同一种机位和“固定机位感”。
+// 姿势、人物、场景与原有台词/时长限制保持不变，只升级“怎么拍”。
+const CINEMATIC_MOVES = [
+  'Handheld tracking camera rides the rhythm of every thrust with a subtle push-pull breathing motion, shallow depth of field.',
+  'Slow dolly push-in toward the point where their bodies meet, building pressure frame by frame.',
+  'Smooth half-orbit arc shot circling the couple while keeping both bodies and the slick junction in frame.',
+  "Low-angle worm's-eye shot from near the floor tilted upward, 20mm wide lens, their bodies looming overhead with raw power.",
+  'Over-the-shoulder shot from behind him, framing her flushed face and bouncing breasts past his shoulder.',
+  'High-angle look-down shot stressing her pinned, exposed body, with dirty foreground framing through his arm or her hair at the frame edge.',
+  'Slight Dutch tilt of 6 degrees with controlled urgent handheld sway timed to the hardest thrusts.',
+  'Side tracking dolly moving with the slaps of skin on skin, 85mm shallow focus isolating their bodies from the background.',
+];
+
+const CINEMATIC_LIGHT = [
+  'Low-key ambient light with a warm practical lamp as key light and a cool rim light tracing his muscles and the sweat on her shoulders; deliberately glossy wet highlights on skin and fluids.',
+  'Dim practical bedside light pooling on their faces and the junction, deep falloff into shadow, a soft backlight creating a glowing rim on curves, sweat and slickness.',
+  'Warm window or doorway spill as motivated key light, cool blue ambient fill, strong contrast and specular wet sheen on flushed skin, saliva and fluids.',
+  'Low-key exposure with a single localized pool of light on faces and the wet point of contact, cool rim light outlining their moving bodies, glistening droplets and fine film grain.',
+];
+
 function cameraAt(i: number): string {
   return ['Medium shot', 'Close-up', 'Full-body shot', 'Low-angle close-up', 'Over-the-shoulder shot', 'Side-angle medium shot'][i % 6];
 }
@@ -252,6 +315,7 @@ function buildPartnerSequence(
     ? PARTNER_POSITIONS.filter((p) => p.outdoor)
     : PARTNER_POSITIONS;
   const positions = seededShuffle(pool, seed);
+  const povPositions = seededShuffle(PARTNER_POV_POSITIONS, hashString(`${theme.id}|${duration}|pov`));
 
   const lastRaw = rawPrompts[rawPrompts.length - 1] || '';
   const endKind = finishType(lastRaw);
@@ -263,47 +327,61 @@ function buildPartnerSequence(
 
   const descriptors: Array<{ text: string }> = [];
   let posIndex = 0;
+  let povIndex = 0;
   const nextPosition = (slot: number): string => {
-    const pos = positions[posIndex % positions.length];
-    posIndex += 1;
-    const cam = cameraAt(slot);
     const rhythm = RHYTHMS[(seed + slot) % RHYTHMS.length];
     const reaction = REACTIONS[(seed + slot * 3) % REACTIONS.length];
     const control = forced
       ? `${man} keeps her pinned in place and sets the pace with rough, claiming thrusts; <Picture 1> whimpers and struggles beneath him, her eyes wet, her body betraying her with shivers.`
       : '';
     const extraMen = multi
-      ? ` Another adult man stays close, watching and stroking himself while waiting for his turn with her.`
+      ? ` Another adult man stays close, one hand resting on his own hip, watching hungrily and waiting for his turn with her.`
       : '';
     const bdsm = sm
       ? ` Her collar and wrist cuffs remain in place, and he keeps a firm hold on her while she submits to the sensation.`
       : '';
-    return `${cam}, explicit hardcore penetration, ${women}: ${pos.text} ${rhythm} ${control || reaction} ${extraMen} ${bdsm} Sweat glistens on their skin under the same lighting as Shot 1; realistic bodies, natural motion, locked-off cinematic camera.`;
+    // 非强制双人主题：每 3 个插入镜头里第 2 个为第一人称 POV（slot % 3 === 1）。
+    // 15s(6镜) 的插入位 slot 1/2 → 1 个 POV；9 镜 slot 2/3/4 → 1 个 POV（另加口交 POV）；
+    // 20/30 镜则稳定得到 4 / 8 个 POV，保持「第三人称 → POV → 第三人称」节奏。
+    if (!forced && slot % 3 === 1) {
+      const pov = povPositions[povIndex % povPositions.length];
+      povIndex += 1;
+      const povText = pov.text.replace(
+        /^Strict first-person POV shot([^:]*):\s*/i,
+        `Strict first-person POV shot$1 with explicit hardcore penetration, ${women}: `,
+      );
+      return `${povText} ${rhythm} ${reaction} ${extraMen} ${bdsm} Sweat glistens on their skin; realistic bodies and fluid physics. Handheld first-person POV with breathing micro-shake and small jolts synced to every thrust, slow push-in when he drives deeper, 24mm lens with shallow focus on her eyes, lips, bouncing breasts and the wet junction; her breath and wet skin sounds close to the lens. ${CINEMATIC_LIGHT[(seed + slot * 5) % CINEMATIC_LIGHT.length]}`;
+    }
+    const pos = positions[posIndex % positions.length];
+    posIndex += 1;
+    const cam = cameraAt(slot);
+    return `${cam}, explicit hardcore penetration, ${women}: ${pos.text} ${rhythm} ${control || reaction} ${extraMen} ${bdsm} Sweat glistens on their skin, realistic bodies and fluid physics. ${CINEMATIC_MOVES[(seed + slot) % CINEMATIC_MOVES.length]} ${CINEMATIC_LIGHT[(seed + slot * 3) % CINEMATIC_LIGHT.length]}`;
   };
 
   const undress = (): string => {
     if (forced) {
       const plural = multi ? 'they rip the remaining clothes from her body' : 'he rips the remaining clothes from her body';
-      return `Medium shot, ${plural} until she is completely nude; ${man} forces her down and holds her wrists above her head, his free hand roaming over her breasts and inner thigh as she twists and cries out. ${multi ? 'The other men close in around her.' : ''}`;
+      return `Medium shot with slow handheld push-in, ${plural} until she is completely nude; ${man} forces her down and holds her wrists above her head, his free hand roaming over her breasts and inner thigh as she twists and cries out. ${multi ? 'The other men close in around her.' : ''} Shallow depth of field, low-key practical light and a cool rim light on her bare skin, sweat and flushed cheeks.`;
     }
     if (sm) {
-      return `Medium shot: ${man} unfastens her remaining outfit and removes it slowly, leaving her completely nude except for her collar and cuffs; he makes her kneel and runs his hands over her breasts, hips and thighs, taking his time.`;
+      return `Medium shot with slow orbit: ${man} unfastens her remaining outfit and removes it slowly, leaving her completely nude except for her collar and cuffs; he makes her kneel and runs his hands over her breasts, hips and thighs, taking his time. Low-key warm practical light, cool rim light, glossy wet highlights on her skin.`;
     }
-    return `Medium shot: ${man} pulls away the last of <Picture 1>'s clothes, leaving her completely nude; he grips her hips and presses his body against hers, his hands exploring her breasts and inner thighs as she sighs and leans into him.`;
+    return `Medium shot, slow handheld push-in: ${man} pulls away the last of <Picture 1>'s clothes, leaving her completely nude; he grips her hips and presses his body against hers, his hands exploring her breasts and inner thighs as she sighs and leans into him. Low-key practical key light with a cool rim light tracing their bodies, wet sheen on her skin.`;
   };
 
   const oral = (): string => {
     if (forced) {
-      return `Close-up, explicit oral sex: ${multi ? 'one of the men' : man} grips <Picture 1>'s hair and feeds his erect penis between her lips, forcing her to take more of his cock; she gags and looks up with tearful eyes while another man strokes himself beside her.`;
+      return `Close-up, explicit oral sex: ${multi ? 'one of the men' : man} grips <Picture 1>'s hair and feeds his erect penis between her lips, forcing her to take more of his cock; she gags and looks up with tearful eyes while another man stands beside her with one hand on his own hip, watching hungrily. Slow push-in toward her lips with subtle handheld tremor, warm side key light and cool rim light on saliva and the slick shaft, glossy wet highlights on her tongue and his glans.`;
     }
-    return `Close-up, explicit oral sex: <Picture 1> kneels between his legs and takes his thick, erect penis into her mouth, swirling her tongue around the glans before bobbing her head down his shaft, looking up at him with watering eyes while he strokes her hair.`;
+    // 非强制主题的法式口交同样用男方第一人称 POV，确保 9 镜及以上时长至少有 2 个 POV 镜头。
+    return `Strict first-person POV shot: the camera IS the man's own eyes looking down at <Picture 1> kneeling between his legs directly below the lens, her face tilted up toward the viewer as she takes his thick, erect penis into her mouth; she swirls her tongue around the glans and bobs her head down his shaft, looking straight up into the camera with watering eyes while his own face and torso never appear in frame. Handheld POV with micro-shake synced to her bobbing rhythm and his shallow breathing, slow push-in as he pushes deeper, 24mm shallow focus on her watering eyes and stretched lips; warm practical side light, cool rim light, saliva and pre-cum strands glistening.`;
   };
 
   const climax = (): string => {
     if (forced) {
-      return `Close-up: <Picture 1>'s body arches violently as an unwanted orgasm overtakes her; her mouth falls open in a broken cry, her thighs clench and tremble around his pistoning cock, tears sliding down her flushed cheek while he refuses to slow down.`;
+      return `Close-up: <Picture 1>'s body arches violently as an unwanted orgasm overtakes her; her mouth falls open in a broken cry, her thighs clench and tremble around his pistoning cock, tears sliding down her flushed cheek while he refuses to slow down. Rapid handheld push-in with a 4-6 degree Dutch tilt, tight reframing from her contorted face down to the wet junction and back, controlled shake timed to his pounding, warm side key light and cool rim light on tears and sweat, glossy wet highlights.`;
     }
-    return `Close-up: <Picture 1> reaches her peak and cries out, back arching, nails digging in as waves of climax make her body clench and shudder around his penis; he holds her steady and keeps moving through every spasm until she collapses, gasping.`;
+    return `Close-up: <Picture 1> reaches her peak and cries out, back arching, nails digging in as waves of climax make her body clench and shudder around his penis; he holds her steady and keeps moving through every spasm until she collapses, gasping. Rapid handheld push-in with a 4-6 degree Dutch tilt, intimate reframing between her ecstatic face and the wet point of contact, controlled shake synced to each spasm, warm key light and cool rim light on sweat and slick skin.`;
   };
 
   const finish = (): string => {
@@ -311,7 +389,7 @@ function buildPartnerSequence(
     const after = forced
       ? ` <Picture 1> is left trembling and marked, struggling to catch her breath.`
       : ` <Picture 1> shivers and tries to catch her breath as the camera slows and holds on the aftermath.`;
-    return `${ahead}${finishSentence(endKind, forced, multi)}${after}`;
+    return `${ahead}${finishSentence(endKind, forced, multi)}${after} Macro-style slow push-in on the wet point of release with shallow focus, warm side key light and cool rim light catching glossy strands and beads of sweat and fluid, controlled handheld tremble at the peak, low-key exposure and fine film grain.`;
   };
 
   if (generatedCount <= 4) {
@@ -342,20 +420,80 @@ function buildPartnerSequence(
   return [...open, ...generated.slice(0, generatedCount)];
 }
 
-/** Non-partner themes (solo / lesbian / creature): keep original translated beats for 15/30/60; extend middle for 120/180. */
-function buildExtendedStatic(rawPrompts: string[], duration: ThemeDuration, bank: string[], seedKey: string): string[] {
+type StaticPovKind = 'solo' | 'lesbian' | 'alien';
+
+/** 清理/翻译后只剩标点与 8K、HDR 之类空壳的分镜（女同情欲等主题会命中）：判为空心，用同类镜头库补齐。 */
+function isHollowBeat(line: string): boolean {
+  const core = line
+    .replace(/<Picture \d+>/gi, '')
+    .replace(/\b(?:8k|hdr|4k|hd|high-definition|stable lens|rich details)\b/gi, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+  return core.length < 12;
+}
+
+/** 去掉原分镜的机位前缀（Full-body medium shot / Medium shot / Close-up …），保留镜头内容。 */
+function stripCameraPrefix(line: string): string {
+  return line.replace(
+    /^\s*(?:full[\s-]?body(?:\s+(?:medium|mid))?(?:[\s-]+shot)?|full body medium shot|medium shot|mid-shot|close-up(?: shot)?|low-angle close-up|over-the-shoulder shot|side-angle medium shot)\s*[,，:：]?\s*/i,
+    '',
+  );
+}
+
+/** 单人展示类主题：把原分镜整体改写为「观众双眼 = 摄影机」的第一人称 POV，保留原有动作与场景文案。 */
+function toViewerPovShot(line: string): string {
+  const body = stripCameraPrefix(line).trim();
+  const sentence = body || line;
+  return `Strict first-person POV shot: the camera IS the viewer's own eyes watching <Picture 1> right in front of them, while the viewer's own body stays completely out of frame — ${sentence}`;
+}
+
+/**
+ * 非双人主题（单人展示 / 女同 / 异族）的 POV 注入：
+ * - solo：把每 3 镜中的第 2 镜改写为观众视角 POV；
+ * - lesbian：用女女 POV 镜头替换对应位置；
+ * - alien：用男方双眼 POV 镜头替换对应位置（这类主题的男性主体由 <Picture 2> 锚定）。
+ * 首镜和末镜保持原构图，中间按 i % 3 === 1 轮换：6 镜至少 2 个 POV、9 镜 3 个、20 镜 7 个、30 镜 10 个。
+ */
+function injectStaticPov(lines: string[], kind: StaticPovKind, seedKey: string): string[] {
+  const out = lines.slice();
+  if (out.length < 3) return out;
+  const povBank = kind === 'solo'
+    ? []
+    : seededShuffle(
+        kind === 'lesbian' ? LESBIAN_POV_SHOTS : PARTNER_POV_POSITIONS.map((p) => p.text),
+        hashString(seedKey),
+      );
+  let povIndex = 0;
+  for (let i = 1; i < out.length - 1; i++) {
+    if (i % 3 !== 1) continue;
+    if (kind === 'solo') {
+      out[i] = toViewerPovShot(out[i]);
+    } else {
+      out[i] = povBank[povIndex % povBank.length];
+      povIndex += 1;
+    }
+  }
+  return out;
+}
+
+/** Non-partner themes (solo / lesbian / creature): keep original translated beats for 15/30/60; extend middle for 120/180, then inject POV shots. */
+function buildExtendedStatic(rawPrompts: string[], duration: ThemeDuration, bank: string[], seedKey: string, povKind: StaticPovKind): string[] {
   const total = SHOT_COUNT[duration];
-  const staticLines = rawPrompts.map(normalizeEnglishBeat);
-  if (staticLines.length >= total) return staticLines.slice(0, total);
-  if (staticLines.length < 2) return staticLines;
+  const staticLines = rawPrompts.map(normalizeEnglishBeat).filter((line) => !isHollowBeat(line));
+  const shuffled = seededShuffle(bank, hashString(seedKey));
+  if (staticLines.length >= total) return injectStaticPov(staticLines.slice(0, total), povKind, `${seedKey}|pov`);
+  if (staticLines.length < 2) {
+    // 清理后几乎没有可用的原始分镜：整段按镜头库补齐，保证镜头数与 POV 注入照常生效。
+    const lines: string[] = [];
+    for (let i = 0; i < total; i++) lines.push(shuffled[i % shuffled.length]);
+    return injectStaticPov(lines, povKind, `${seedKey}|pov`);
+  }
   const tailCount = Math.min(2, staticLines.length - 1);
   const head = staticLines.slice(0, staticLines.length - tailCount);
   const tail = staticLines.slice(staticLines.length - tailCount);
   const need = total - staticLines.length;
-  const shuffled = seededShuffle(bank, hashString(seedKey));
   const ext: string[] = [];
   for (let i = 0; i < need; i++) ext.push(shuffled[i % shuffled.length]);
-  return [...head, ...ext, ...tail];
+  return injectStaticPov([...head, ...ext, ...tail], povKind, `${seedKey}|pov`);
 }
 
 export type EnglishSequenceMode = 'forced-narrative' | 'partner-positions' | 'extended-static';
@@ -368,6 +506,7 @@ export interface BuildEnglishSequenceArgs {
   isSolo: boolean;
   isAlien: boolean;
   needMale: boolean;
+  workflowId?: string;
 }
 
 export interface EnglishSequenceResult {
@@ -382,8 +521,14 @@ export function buildEnglishDurationSequence(args: BuildEnglishSequenceArgs): En
   const isPartner = needMale && !isLesbian && !isSolo && !isAlien;
   if (isPartner) {
     if (isForcedTheme(theme, rawPrompts)) {
-      const lines = buildForcedNarrative({ theme, rawPrompts, duration });
-      return { lines: lines.slice(0, totalShots), mode: 'forced-narrative', totalShots };
+      // V3 强制叙事是一套固定节奏的 20 镜完整剧本（180s 档为 30 镜）。
+      // 30s/60s 档若仍输出旧的 9 镜简表，提交到 4 段 Chain 会被压成 3/2/2/2 镜，
+      // 模型必然压缩动作并反复播放开场。这里统一按 20 镜（180s 档 30 镜）生成，
+      // 由提交层配合锁定 target_segs=4 / loop_routes=2（见 DaotaiH3Panel）。
+      const pace = forcedPaceFromWorkflow(args.workflowId);
+      const forcedDuration = forcedDurationForWorkflow(duration, args.workflowId);
+      const lines = buildForcedNarrative({ theme, rawPrompts, duration: forcedDuration, pace });
+      return { lines, mode: 'forced-narrative', totalShots: lines.length };
     }
     const multi = theme.category === '多人派对' || !!theme.multiRef || /轮奸|轮辱|双男|两名|三名|多名|保镖|债主|多人|群/.test([theme.title, theme.description, rawPrompts[0] || ''].join(' '));
     const sm = theme.category === 'SM重口';
@@ -396,7 +541,8 @@ export function buildEnglishDurationSequence(args: BuildEnglishSequenceArgs): En
     : isAlien
       ? ALIEN_EXTENSIONS
       : SOLO_EXTENSIONS;
-  const lines = buildExtendedStatic(rawPrompts, duration, bank, `${theme.id}|${duration}|${isLesbian ? 'l' : isAlien ? 'a' : 's'}`);
+  const povKind: StaticPovKind = isLesbian ? 'lesbian' : isAlien ? 'alien' : 'solo';
+  const lines = buildExtendedStatic(rawPrompts, duration, bank, `${theme.id}|${duration}|${isLesbian ? 'l' : isAlien ? 'a' : 's'}`, povKind);
   return { lines: lines.slice(0, totalShots), mode: 'extended-static', totalShots };
 }
 

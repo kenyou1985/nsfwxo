@@ -15,14 +15,17 @@ export const DAOTAI_WORKFLOWS: Array<{
   { id: '2127021738236506113', label: 'Pika 多段 · 6参考 · 越狱', short: 'Pika', maxRefs: 6, segDuration: 15, segDurations: [15], showTargetSegs: false, showShotsPerSeg: false },
 ];
 
-const KEY = 'nsfwxo:daotai:default_workflow';
+// v2：2026-12 起默认工作流改为 Pika 多段 · 6参考 · 越狱（旧 key 可能缓存过 det16，
+// 换 key 让老用户也能一次性升级到新的默认值；之后用户点「设为默认」仍照常持久化）。
+const KEY = 'nsfwxo:daotai:default_workflow_v2';
+export const DEFAULT_DAOTAI_WORKFLOW_ID: DaotaiWorkflowId = '2127021738236506113';
 
 export function getDefaultDaotaiWorkflow(): DaotaiWorkflowId {
   try {
     const v = localStorage.getItem(KEY);
     if (v && DAOTAI_WORKFLOWS.some(w => w.id === v)) return v as DaotaiWorkflowId;
   } catch {}
-  return '2110330160000516098';
+  return DEFAULT_DAOTAI_WORKFLOW_ID;
 }
 
 export function setDefaultDaotaiWorkflow(id: DaotaiWorkflowId) {

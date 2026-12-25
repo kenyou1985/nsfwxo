@@ -41,10 +41,6 @@ const AIPromptPage = lazy(() =>
 const GPTImage2Page = lazy(() =>
   import('./pages/GPTImage2Page').then((m) => ({ default: m.GPTImage2Page }))
 );
-const ModelLibraryPage = lazy(() =>
-  import('./pages/ModelLibraryPage').then((m) => ({ default: m.ModelLibraryPage }))
-);
-
 // useHotkeys 需要在 useMemo 里包装 bindings，避免每次 render 重建数组导致
 // useHotkeys 内部 useEffect 反复执行 add/remove listener。
 
@@ -59,20 +55,6 @@ function App() {
   const [img2imgPendingPrompt, setImg2imgPendingPrompt] = useState<string>('');
   const [regenerateWithGirlfriendId, setRegenerateWithGirlfriendId] = useState<string>('');
   const [img2imgInitialImageUrl, setImg2imgInitialImageUrl] = useState<string>('');
-  // 模型库 → 文生图的"待应用模型"通道（点击 Send 后写入，TextToImagePage 读取并清除）
-  const [pendingModelPick, setPendingModelPick] = useState<{ name: string; label: string; kind: 'checkpoint' | 'lora'; ts: number } | null>(null);
-
-  // 监听 ModelLibraryPage 的"发送到文生图"事件
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const ce = e as CustomEvent<{ name: string; label: string; kind: 'checkpoint' | 'lora'; ts: number }>;
-      setPendingModelPick(ce.detail);
-      setActiveTab('txt2img');
-    };
-    window.addEventListener('rh:sendModelToTxt2Img', handler);
-    return () => window.removeEventListener('rh:sendModelToTxt2Img', handler);
-  }, []);
-
   // One-time migration: strip legacy data URLs from favorites and storyboard history,
   // and move legacy localStorage img_cache_* base64 entries into IndexedDB.
   useEffect(() => {
@@ -104,7 +86,19 @@ function App() {
   // Updated whenever any task completes, so pages can subscribe and cache images
   const [finishedTaskImages, setFinishedTaskImages] = useState<Record<string, { images: string[]; storyboardInfo?: { historyId: string; panelIdx: number }; zipUrl?: string }>>({});
   const registerTaskImages = useCallback((taskId: string, images: string[], storyboardInfo?: { historyId: string; panelIdx: number }, zipUrl?: string) => {
-    setFinishedTaskImages((prev) => ({ ...prev, [taskId]: { images, storyboardInfo, zipUrl } }));
+    setFinishedTaskImages((prev) => {
+      // 内存封顶：只保留最近完成的任务，旧条目的 data URL 立即释放。
+      // 旧实现无限累积，是批量生图后页面内存暴涨 / 被浏览器回收的主因之一。
+      const MAX_ENTRIES = 24;
+      const keys = Object.keys(prev);
+      let next: Record<string, { images: string[]; storyboardInfo?: { historyId: string; panelIdx: number }; zipUrl?: string }> = prev;
+      if (!prev[taskId] && keys.length >= MAX_ENTRIES) {
+        next = {};
+        const keep = keys.slice(keys.length - (MAX_ENTRIES - 1));
+        for (const k of keep) next[k] = prev[k];
+      }
+      return { ...next, [taskId]: { images, storyboardInfo, zipUrl } };
+    });
   }, []);
 
   const handleTaskError = useCallback(
@@ -276,8 +270,6 @@ function App() {
             onError={toast.error}
             onSuccess={toast.success}
             taskManager={taskManager}
-            pendingModelPick={pendingModelPick}
-            onPendingModelPickConsumed={() => setPendingModelPick(null)}
           />
         );
       case 'img2img':
@@ -325,14 +317,6 @@ function App() {
             historyRefreshKey={historyRefreshKey}
             onGenerate={() => setHistoryRefreshKey((k) => k + 1)}
             onNavigate={(tab: 'txt2img' | 'img2img' | 'img2vid' | 'aiprompt' | 'history') => setActiveTab(tab)}
-          />
-        );
-      case 'models':
-        return (
-          <ModelLibraryPage
-            onNavigate={(tab) => setActiveTab(tab)}
-            onSuccess={toast.success}
-            onError={toast.error}
           />
         );
       default:
@@ -402,7 +386,7 @@ function App() {
       {/* Desktop: full overlay drawer */}
       {isSettingsOpen && isLoaded && (
         <div className="hidden lg:block fixed inset-0 z-50 flex justify-end">
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm animate-fade-in" onClick={() => setIsSettingsOpen(false)} />
+          <div className="absolute inset-0 bg-black/60 animate-fade-in" onClick={() => setIsSettingsOpen(false)} />
           <div className="relative w-full max-w-sm h-full bg-bg-surface border-l border-border animate-slide-in-right flex flex-col">
             <div className="flex-shrink-0 flex items-center justify-between px-4 py-3 border-b border-border bg-bg-surface z-10">
               <h2 className="text-base font-semibold text-text-primary">API 设置</h2>

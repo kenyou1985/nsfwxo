@@ -21,8 +21,9 @@ import { applyFramework, detectFramework, ensureCoerciveArc, H3_FRAMEWORKS, enfo
 import { clampOneAction } from '../utils/oneAction';
 import { makeThumbnailForStorage, makePreviewForStorage } from '../utils/imageThumbnail';
 import { AspectAwareImage } from '../components/AspectAwareImage';
-import { OneClickProduce } from '../components/OneClickProduce';
+const OneClickProduce = React.lazy(() => import('../components/OneClickProduce').then((m) => ({ default: m.OneClickProduce })));
 import { buildPanelH3Prompt, generateH3Prompt, generateH3PromptsForPanels, generateH3ShotPrompt, generateH3ShotPromptsForPanels, generateH3CommonParts, assembleH3Prompt, extractShotFromLLMOutput, type H3PanelShot, type H3CommonParts } from '../services/h3PromptService';
+import { applyPovVisualUpgrade } from '../utils/povVisualUpgrade';
 
 // 线性分镜 H3 提示词模板版本：模板升级时递增，触发已持久化的旧提示词自动重建
 const LINEAR_H3_TEMPLATE_VERSION = 2;
@@ -438,8 +439,8 @@ import { useFinishedTaskImages } from '../contexts/FinishedTaskImagesContext';
 import { MAX_TASKS, type TaskManagerReturn } from '../hooks/useTaskManager';
 import { DEFAULT_GIRLFRIEND_PRESETS, getDefaultAnchor, type GirlfriendPreset } from '../data/girlfriendPresets';
 import { GirlfriendSelector } from '../components/GirlfriendSelector';
-import { StoryboardSection } from '../components/StoryboardSection';
-import { GridStoryboardMode } from '../components/GridStoryboardMode';
+const StoryboardSection = React.lazy(() => import('../components/StoryboardSection').then((m) => ({ default: m.StoryboardSection })));
+const GridStoryboardMode = React.lazy(() => import('../components/GridStoryboardMode').then((m) => ({ default: m.GridStoryboardMode })));
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { buildTxt2ImgNodeList } from '../utils/txt2imgNodeBuilder';
 import type { QueuedTask, TabType, NodeInfo } from '../types';
@@ -3048,7 +3049,11 @@ speaker_mapping: ${speakerMap}`;
     console.info('[h3-logic-selfcheck]', JSON.stringify({ issues: _logic.issues, repairs: _logic.repairs, remaining: _logic.remaining }));
   }
   H3_LAST_SELF_CHECK = [...checked.issues, ..._canon.issues, ..._logic.issues, ..._logic.remaining.map((x) => `logic:${x}`)];
-  return _logic.prompt || _canon.text;
+  const _finalPrompt = _logic.prompt || _canon.text;
+  // POV 视觉画面升级：智能扩写 / 随机抽卡 生成的 H3 提示词统一补齐严格第一人称 POV 分镜 + VOCAL LOCK。
+  // 按时长（由镜头数换算）递增 POV 数量；只对含 [Shot N] 的露骨提示词生效，普通内容原样返回。
+  const _povDuration = shotCount >= 18 ? 120 : shotCount >= 10 ? 60 : shotCount >= 7 ? 30 : 15;
+  return applyPovVisualUpgrade(_finalPrompt, { duration: _povDuration });
 }
 
 export let H3_LAST_SELF_CHECK: string[] = [];
@@ -4693,7 +4698,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       )}
 
       {/* Smart Storyboard Section */}
-      <StoryboardSection
+      <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">分镜区加载中…</div>}><StoryboardSection
         r18Enabled={r18Mode}
         selectedGirlfriend={selectedGirlfriend}
         displayLang="zh"
@@ -4706,7 +4711,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         onToggleFavorite={handleToggleFavorite}
         onSuccess={onSuccess}
         onError={onError}
-      />
+      /></React.Suspense>
     </div>
   );
 }
@@ -5309,6 +5314,26 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     { key: '后巷拖拽强暴', label: '后巷拖拽强暴', group: '强制凌辱' },
     { key: '地牢铁链轮奸', label: '地牢铁链轮奸', group: '强制凌辱' },
     { key: '审讯室暴力轮辱', label: '审讯室暴力轮辱', group: '强制凌辱' },
+    { key: '女保镖护送任务遭伏击', label: '女保镖护送任务遭伏击', group: '强制凌辱' },
+    { key: '女记者赌场暗访被围猎', label: '女记者赌场暗访被围猎', group: '强制凌辱' },
+    { key: '女法医夜班停尸房报复', label: '女法医夜班停尸房报复', group: '强制凌辱' },
+    { key: '女消防员废墟搜救中埋伏', label: '女消防员废墟搜救中埋伏', group: '强制凌辱' },
+    { key: '女佣撞破黑帮交易被灭口', label: '女佣撞破黑帮交易被灭口', group: '强制凌辱' },
+    { key: '女运动员更衣室迷药轮辱', label: '女运动员更衣室迷药轮辱', group: '强制凌辱' },
+    { key: '女列车员货运专列被劫持', label: '女列车员货运专列被劫持', group: '强制凌辱' },
+    { key: '女战地记者边境审讯营', label: '女战地记者边境审讯营', group: '强制凌辱' },
+    { key: '女纹身师被仇家砸店报复', label: '女纹身师被仇家砸店报复', group: '强制凌辱' },
+    { key: '女模特试衣间假导演迷奸', label: '女模特试衣间假导演迷奸', group: '强制凌辱' },
+    { key: '女药剂师实验室试药调教', label: '女药剂师实验室试药调教', group: '强制凌辱' },
+    { key: '女驯兽师马戏团铁笼囚调', label: '女驯兽师马戏团铁笼囚调', group: '强制凌辱' },
+    { key: '女黑客机房断网反制', label: '女黑客机房断网反制', group: '强制凌辱' },
+    { key: '女谈判专家人质交换反被扣', label: '女谈判专家人质交换反被扣', group: '强制凌辱' },
+    { key: '女潜水教练沉船残骸被围困', label: '女潜水教练沉船残骸被围困', group: '强制凌辱' },
+    { key: '女赛车手维修站被对手围堵', label: '女赛车手维修站被对手围堵', group: '强制凌辱' },
+    { key: '女家教被权势家长下药胁迫', label: '女家教被权势家长下药胁迫', group: '强制凌辱' },
+    { key: '女大副货轮叛变被囚轮辱', label: '女大副货轮叛变被囚轮辱', group: '强制凌辱' },
+    { key: '女摄影师荒野外拍遭雇主围捕', label: '女摄影师荒野外拍遭雇主围捕', group: '强制凌辱' },
+    { key: '女登山向导暴雪木屋被劫持', label: '女登山向导暴雪木屋被劫持', group: '强制凌辱' },
   ];
 
   const persistCurrentMediaToHistory = () => {
@@ -10343,7 +10368,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       {/* Grid Storyboard Mode */}
       {subMode === 'grid' && (
         <ErrorBoundary name="九宫格分镜">
-        <GridStoryboardMode
+        <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">九宫格加载中…</div>}><GridStoryboardMode
           r18Mode={r18Mode}
           taskManager={taskManager}
           apiKey={apiKey}
@@ -10353,7 +10378,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           onError={onError}
           onSuccess={onSuccess}
           onNavigate={onNavigate}
-        />
+        /></React.Suspense>
         </ErrorBoundary>
       )}
 
@@ -11454,7 +11479,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           })}
 
           {activePanels.length > 0 && (
-            <OneClickProduce
+            <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">一键成片加载中…</div>}><OneClickProduce
               panels={activePanels}
               images={activePanels.map((_, i) => {
                 const selKey = activeThemeTab !== null ? `theme-${activeThemeTab}-panel-${i}` : `panel-${i}`;
@@ -11538,7 +11563,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                   return changed ? next : prev;
                 });
               }}
-            />
+            /></React.Suspense>
           )}
 
           {/* Generating / error placeholder for the currently-active theme tab.

@@ -6,6 +6,9 @@
 
 const MB = 1024 * 1024;
 const QUOTA_RESERVE_MB = 5; // Reserve 5MB for non-cache localStorage keys (API keys, history, sessions, etc.)
+// 硬上限：无论浏览器报告多大配额，图片缓存总盘子封顶，避免把整个 origin 配额吃满
+// 后无限累积导致页面卡死 / 浏览器回收页面。超限后 LRU 自动淘汰最旧条目。
+const HARD_CACHE_CAP_MB = 150;
 
 export interface StorageStats {
   totalBytes: number;       // Total quota in bytes (from navigator.storage.estimate)
@@ -42,8 +45,8 @@ export async function detectStorageQuota(): Promise<StorageQuota> {
       const usage = estimate.usage ?? 0;
       const available = quota - usage;
 
-      // Hard cap: leave QUOTA_RESERVE_MB for non-cache data
-      const usable = Math.max(available - QUOTA_RESERVE_MB * MB, 0);
+      // Hard cap: leave QUOTA_RESERVE_MB for non-cache data + global hard cap
+      const usable = Math.min(Math.max(available - QUOTA_RESERVE_MB * MB, 0), HARD_CACHE_CAP_MB * MB);
       const totalCacheLimit = Math.floor(usable);
 
       // No point caching images larger than 5MB each

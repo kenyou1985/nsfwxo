@@ -114,6 +114,9 @@ class Job:
         self.thread = None
         self.final_path = None
         self.final_url = None
+        # Pika 链式允许“缺 1 段也最佳努力合成”：成片可用，但如实记录缺了哪些段。
+        self.partial = False
+        self.missing_segments = []
         self.uploaded = {}              # 参考图本地路径 -> 平台 fileName
         self.wf_json = None
         # Persist the exact prompt next to the task outputs so /query can recover it
@@ -295,7 +298,9 @@ VIDEO_WFS = {
     #     模型链：159 Singularity ref2va → 160 pika turbo 8step LoRA → 908 DaSiWa → 909 HMNSFW → 910 MysticXXX
     #             → 154 SageAttention → 155 BlockSparse → 156 SelfLiftH3Sampler（两段式高分辨率自提升）
     #     输出：920 VHS_VideoCombine（画布默认 save_output=False / 前缀「一采预览」→ 提交时改为保存到 video/ComfyUI）
-    #     自杀链：919 SaveImage（filename_prefix=../x*4000 免扣费）+ 917 easy sleep 30（保留，禁止删除/绕过）
+    #     自杀链（2026-12-26 用户画布改版）：917 easy sleep(any=920) → 918 PurgeVRAM → SaveImage 自杀落盘。
+    #     实测平台保存态同时启用了 919(images=122 预览) 与 925(images=918)，双 SaveImage 产生竞态：
+    #     925 会抢在 920 写盘前执行并秒失败。提交前用 _repair_pika_suicide_nodes() 归一成单条自杀链（保留自杀、不删成正常计费）。
     #   模式 plain：提示词原样注入 138.value，不做切分/LLM 改写；单任务提交。
     '2127021738236506113': {'name': 'Pika 两段·6参考·越狱(2127021738236506113)', 'mode': 'plain',
                             'pika_chain': True, 'seg_duration': 15,
@@ -559,7 +564,7 @@ def _extract_desc_zone(prompt):
     无标签则 head=全文、zone=''（调用方回退全文检测）。"""
     if not prompt:
         return '', ''
-    m = re.search(r'(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
+    m = re.search(r'(?m)^\s*(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
     if not m:
         return prompt.strip(), ''
     head = prompt[:m.start()].strip()
@@ -708,7 +713,7 @@ def _seg_text_global_full(prompt, lo, hi, dur=None):
     if not zone:
         return prompt.strip()
     # 提取 overall_soundscape 及之后的标签块（原样保留）
-    _m = re.search(r'(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
+    _m = re.search(r'(?m)^\s*(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
     _rest = prompt[_m.end():] if _m else ''
     _m2 = re.search(r'(?:overall_soundscape|整体音效|soundscape)\s*[:：]', _rest, re.I)
     after = _rest[_m2.start():].strip() if _m2 else ''
@@ -802,7 +807,7 @@ def _seg_text_det16(prompt, lo, hi):
     head, zone = _extract_desc_zone(prompt)
     if not zone:
         head, zone = '', prompt.strip()
-    _m = re.search(r'(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
+    _m = re.search(r'(?m)^\s*(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
     _rest = prompt[_m.end():] if _m else ''
     _m2 = re.search(r'(?:overall_soundscape|整体音效|soundscape)\s*[:：]', _rest, re.I)
     after = _rest[_m2.start():].strip() if _m2 else ''
@@ -887,7 +892,7 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
     head, zone = _extract_desc_zone(prompt)
     if not zone:
         head, zone = '', prompt.strip()
-    _m = re.search(r'(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
+    _m = re.search(r'(?m)^\s*(?:detailed_description|详细画面描述)\s*[:：]', prompt, re.I)
     _rest = prompt[_m.end():] if _m else ''
     _m2 = re.search(r'(?:overall_soundscape|整体音效|soundscape)\s*[:：]', _rest, re.I)
     after = _rest[_m2.start():].strip() if _m2 else ''
@@ -917,7 +922,15 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
         s = re.sub(r'At\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', s, flags=re.I)
         s = re.sub(r'(?<=[，,、（(])\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', s)
         s = re.sub(r'^\s*\d{1,2}[:.]\d{2}(?:\.\d+)?', '', s)
-        s = re.sub(r'[，,、]+\s*', '，', s).strip(' ，,、')
+        # 仅中文文本收拢标点；英文分镜不能把半角逗号替换成全角中文逗号，
+        # 否则会污染 H3 的英文动作描述并打乱人物/服装标签。
+        # 对白里的中文字幕/语音标签不算“整段是中文提示词”：英文分镜 + 中文对白
+        # 仍然必须保留英文半角逗号。去掉 <d>...</d> 与 [Chinese] 再判断语种。
+        _probe = re.sub(r'<d>.*?</d>', '', s, flags=re.S).replace('[Chinese]', '')
+        if re.search(r'[\u4e00-\u9fff]', _probe):
+            s = re.sub(r'[，,、]+\s*', '，', s).strip(' ，,、')
+        else:
+            s = re.sub(r'\s*,\s*', ', ', s).strip(' ,')
         s = s.replace('</d>', '</d>\n').strip('\n')
         return s
     tags = _chain_strip_staged(_chain_align_scene(head, shots))
@@ -928,6 +941,11 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
     _sm_full = re.search(r'speaker_mapping\s*[:：].*$', prompt, re.I | re.S)
     _sm_text = _sm_full.group(0).strip() if _sm_full else ''
     _plan = _chain_wardrobe_plan(head)
+    # 多人主题可能直到第3镜才出现 "two men" 之类的字面短语（前两镜常写 "both
+    # adult men" / "the second adult man"）。这里把全片的多人标记广播到每一镜，
+    # 避免 det16 前两镜的 rig 错用“两位成人（女+男）”单人模板，进而与三人在场
+    # 和脱衣动作冲突。
+    _multi_all = _chain_has_multi_man(head or '') or any(_chain_has_multi_man(_s or '') for _s in shots)
     def _seg_one(idx0, idx1):
         _seg_tags = tags
         _prior = list(prior_shots or []) + list(mine[:idx0])
@@ -935,16 +953,21 @@ def _seg_text_list_full(prompt, lo, hi, n_segs=2, prior_shots=None):
         if _cont:
             _seg_tags = _chain_insert_continuation(_seg_tags, _cont)
         _seg_shots = []
-        _st = {'she': 'dressed', 'he': 'dressed'}
+        _st = {'she': 'dressed', 'he': 'dressed', 'multi_man': _multi_all}
         _base_no = len(prior_shots or [])
         for _k, _px in enumerate(list(prior_shots or [])):
             _st = _chain_state_for_shot(_plan, _k + 1, _px, _st)
         for _k, _px in enumerate(list(mine[:idx0])):
             _st = _chain_state_for_shot(_plan, _base_no + lo + _k, _px, _st)
         for i, j in enumerate(range(idx0, min(idx1, len(mine)))):
+            # 本镜开头时的服装/动作状态：先记录进入本镜前的状态，
+            # 再把本镜自身的脱衣/裸体结果写入 _st 供后续镜继承。
+            # 否则第 2 镜（脱衣镜）会先被本镜结尾的 “completely nude” 判成开场已裸，
+            # 与正文里的 “wearing trousers from the start / tears her clothes off” 冲突。
+            _start_st = _chain_start_state_for_shot(_st, mine[j])
             _st = _chain_state_for_shot(_plan, _base_no + lo + j, mine[j], _st)
             _body = _chain_rewrite_clothing_for_state(_clean(mine[j]), _st)
-            _pref = _chain_state_prefix(_st)
+            _pref = _chain_state_prefix(_start_st)
             _rig = _chain_shot_rig_line(_st)
             _seg_shots.append('[Shot %d] %s%s\n%s' % (i + 1, (_pref + ' ') if _pref else '', _body, _rig))
         _b = '\n'.join(_seg_shots)
@@ -1071,8 +1094,15 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
         if SUICIDE_DELAY > 0:
             for dn in wfc.get('delay_nodes', []):
                 if dn in wf:
-                    push(dn, 'delay', SUICIDE_DELAY)
-                    _emit('  G. 自杀链注入：#%s.delay = %d' % (dn, SUICIDE_DELAY))
+                    # 保留画布上用户调长的延迟（如 45s），只在过短时抬到安全下限 SUICIDE_DELAY
+                    try:
+                        _saved_delay = int((wf.get(dn) or {}).get('inputs', {}).get('delay') or 0)
+                    except Exception:
+                        _saved_delay = 0
+                    _use_delay = max(SUICIDE_DELAY, _saved_delay)
+                    push(dn, 'delay', _use_delay)
+                    _emit('  G. 自杀链注入：#%s.delay = %d（画布 %d，保底 %d）'
+                          % (dn, _use_delay, _saved_delay, SUICIDE_DELAY))
         return L
     if wfc.get('mode') == 'det16':
         # ===== 503 段数：地板 2，禁止单段（2026-10-19 假成功根因修复）=====
@@ -1966,7 +1996,9 @@ def submit(job, node_info_list):
         payload = json.dumps({'apiKey': cfg['api_key'], 'workflowId': cfg['workflow_id'],
                               'nodeInfoList': node_info_list,
                               'instanceType': cfg.get('instance', 'plus')})
-    for attempt in range(1, 7):
+    _queue_waits = 0
+    attempt = 1
+    while attempt <= 6:
         try:
             conn = _conn()
             conn.request('POST', '/task/openapi/create', payload,
@@ -1979,6 +2011,16 @@ def submit(job, node_info_list):
                 raise RuntimeError('提交失败: 平台返回非 JSON 对象（%s）'
                                    % (j if j is None else str(j)[:200]))
             if not (j.get('data') or {}).get('taskId'):
+                # 平台并发/排队上限（消费级通常 5 路）：这属于暂时没空位，不是工作流错误。
+                # 长任务（8 段并行提交）必须等前面的段完成后再提交，不能 105 秒后直接判整单失败。
+                _msg = str(j.get('msg') or '')
+                if j.get('code') == 421 or 'TASK_QUEUE_MAXED' in _msg.upper():
+                    _queue_waits += 1
+                    if _queue_waits > 75:
+                        raise RuntimeError('平台队列长时间无空位（421 TASK_QUEUE_MAXED，已排队约 10 分钟）')
+                    _emit('  平台队列已满(421)，等待空位后重试（第%d次）...' % _queue_waits)
+                    time.sleep(8)
+                    continue
                 raise RuntimeError('提交失败: ' + json.dumps(j)[:300])
             _tid = j['data']['taskId']
             # 记录平台真实任务 ID：前端展示/历史/找回与 RunningHub 后台保持一致。
@@ -1986,6 +2028,14 @@ def submit(job, node_info_list):
                 job.add_platform_task(_tid)
             except Exception:
                 pass
+            # 任务创建响应自带 netWssUrl：记下来供调用方「提交即连」，
+            # 避免并发/限流下 outputs 804 偶发不带 WS 地址导致自杀链段产物丢失。
+            _nw_sub = (j.get('data') or {}).get('netWssUrl') or ''
+            if _nw_sub:
+                try:
+                    SUBMIT_NWSS[_tid] = _nw_sub
+                except Exception:
+                    pass
             return _tid
         except Exception as e:
             try:
@@ -1997,11 +2047,13 @@ def submit(job, node_info_list):
             wait = 5 * attempt
             _emit('  提交异常(%s)，%d 秒后重试 (第%d/6次)...' % (e, wait, attempt))
             time.sleep(wait)
+            attempt += 1
     raise RuntimeError('提交失败（重试6次仍连接不上）')
 
 # ---------- WS 实时下载（cos_url 直链 / CDN 拼接） ----------
 WS_LISTENERS = {}
 WS_FOUND = {}
+SUBMIT_NWSS = {}
 WS_SEG = {}
 WS_LOCK = threading.Lock()
 USER_ID = None
@@ -2022,25 +2074,134 @@ def decode_user_id(net_wss_url):
         _emit('  userId 解码失败(%s)' % e)
     return USER_ID
 
+def _mp4_complete(path):
+    """MP4 完整性轻量校验：顶层 box 必须恰好覆盖文件尾部且含 moov。
+
+    VHS_VideoCombine 输出为 ftyp/wide/mdat/moov：mdat 在前、moov 在尾。
+    CDN 同步/下载中断时只剩 ftyp+wide+半截 mdat（无 moov），ffprobe 报
+    'moov atom not found'、时长 0。只看文件大小会把这种半截文件当成品
+    （5173 的 1-shot 单实测：1.7MB 截断文件被 WS_FOUND 接受→收尾判无效）。
+    """
+    try:
+        import struct as _st
+        size = os.path.getsize(path)
+        if size < 16:
+            return False
+        has_moov = False
+        off = 0
+        with open(path, 'rb') as f:
+            while off + 8 <= size:
+                f.seek(off)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return False
+                bsz = _st.unpack('>I', hdr[:4])[0]
+                btyp = hdr[4:8]
+                hdrlen = 8
+                if bsz == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        return False
+                    bsz = _st.unpack('>Q', ext)[0]
+                    hdrlen = 16
+                elif bsz == 0:
+                    bsz = size - off
+                if bsz < hdrlen or off + bsz > size:
+                    return False
+                if btyp == b'moov':
+                    has_moov = True
+                off += bsz
+        return has_moov and off == size
+    except Exception:
+        return False
+
+
 def download(url, dest):
+    """下载到 .part → 校验非空 → 原子改名；失败会断点续传重试，绝不留下 0 字节目标文件。
+
+    旧实现直接 open(dest,'wb') 后单次 r.read()：CDN 偶发 IncompleteRead / SSL EOF 时
+    会留下 0 字节 seg_1.mp4；WS_FOUND 随后把这条坏路径当成品交给 poll，导致
+    chain 路直接判失败，连 outputs API 兜底都不走。这里改为 4 次重试 + Range 续传 +
+    多域名/去双斜杠候选，只有完整下载到非空内容才 os.replace 到 dest 并返回 True。"""
     if not url:
-        return
+        return False
+    from urllib.parse import urlsplit, urlunsplit, quote
+    _s = urlsplit(url)
+    _pathed = quote(_s.path)
+    _urls = []
+    def _mk(path, q, frag):
+        return urlunsplit((_s.scheme, _s.netloc, path, q, frag))
+    _urls.append(_mk(_pathed, _s.query, _s.fragment))
+    if '//' in _pathed and _pathed.lstrip('/') != _pathed:
+        _urls.append(_mk(quote('/' + _pathed.lstrip('/')), _s.query, _s.fragment))
+    if _s.netloc.endswith('rh-hk-images.xiaoyaoyou.com'):
+        _urls.append(urlunsplit(('https', 'rh-images.xiaoyaoyou.com', quote(_pathed), _s.query, _s.fragment)))
+    _urls = list(dict.fromkeys(_urls))
+    tmp = dest + '.part'
+    last_err = None
     try:
         os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)
-        # 中文/非 ASCII URL 必须编码，否则 urllib 抛 ascii 编码错误（如一采预览_*.mp4）
-        from urllib.parse import urlsplit, urlunsplit, quote
-        _s = urlsplit(url)
-        _path = quote(_s.path) + (('?' + _s.query) if _s.query else '')
-        url2 = urlunsplit((_s.scheme, _s.netloc, _path, '', _s.fragment))
-        req = urllib.request.Request(url2)
-        with urllib.request.urlopen(req, timeout=300) as r, open(dest, 'wb') as f:
-            f.write(r.read())
-        _emit('  已保存: %s' % dest)
-    except Exception as e:
-        _emit('  下载失败 %s: %s' % (url[:80], e))
+    except Exception:
+        pass
+    for u in _urls:
+        for attempt in range(4):
+            try:
+                have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+                headers = {'User-Agent': 'Mozilla/5.0'}
+                if have > 0:
+                    headers['Range'] = 'bytes=%d-' % have
+                req = urllib.request.Request(u, headers=headers)
+                _expected = None
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    status = getattr(r, 'status', 200) or 200
+                    mode = 'ab' if (have > 0 and status == 206) else 'wb'
+                    if mode == 'wb':
+                        have = 0
+                    _cl = r.headers.get('Content-Length') if getattr(r, 'headers', None) else None
+                    try:
+                        _cl = int(_cl) if _cl else None
+                    except Exception:
+                        _cl = None
+                    if _cl is not None:
+                        _expected = have + _cl if mode == 'ab' else _cl
+                    with open(tmp, mode) as f:
+                        while True:
+                            chunk = r.read(256 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                sz = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+                if sz > 0 and _expected is not None and sz < _expected:
+                    last_err = 'incomplete %d/%d' % (sz, _expected)
+                    _emit('  下载截断[%d/4] %s: %d/%d bytes，保留.part续传重试' % (attempt + 1, u[:90], sz, _expected))
+                    time.sleep(min(4, 1 + attempt))
+                    continue
+                if sz > 0 and dest.lower().endswith('.mp4') and not _mp4_complete(tmp):
+                    last_err = 'mp4 incomplete (no moov)'
+                    _emit('  下载MP4不完整[%d/4] %s: %d bytes 无moov/尾截断，等待CDN同步后续传重试' % (attempt + 1, u[:90], sz))
+                    time.sleep(3 + attempt * 3)
+                    continue
+                if sz > 0:
+                    os.replace(tmp, dest)
+                    _emit('  已保存: %s (%d bytes)' % (dest, sz))
+                    return True
+                last_err = 'empty file'
+            except Exception as e:
+                last_err = e
+                _emit('  下载失败[%d/4] %s: %s' % (attempt + 1, u[:90], e))
+                time.sleep(min(4, 1 + attempt))
+        # 当前域名重试耗尽后换候选域名；保留 .part 供 Range 续传
+    if os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    _emit('  下载最终失败 %s: %s' % (url[:90], last_err))
+    return False
 
 def _ws_try_download(job, task_id, seg, fn, sub, uid):
     cands = ['rh-hk-images.xiaoyaoyou.com', 'rh-images.xiaoyaoyou.com']
+    uid = str(uid or '').lstrip('/')
     for dom in cands:
         url = 'https://%s/%s/output/%s%s' % (dom, uid, (sub + '/') if sub else '', fn)
         try:
@@ -2049,8 +2210,8 @@ def _ws_try_download(job, task_id, seg, fn, sub, uid):
             if r.status == 200:
                 _emit('  ★★★ WS 拿到视频 CDN: %s' % url)
                 dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                download(url, dest)
-                if os.path.exists(dest):
+                ok = download(url, dest)
+                if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
                     with WS_LOCK:
                         WS_FOUND[task_id] = dest
                 else:
@@ -2074,6 +2235,9 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
         return True
     if mtype == 'executed':
         out = j.get('data', {}).get('output', {}) or {}
+        _wfc_v = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
+        _is_pika = bool(_wfc_v.get('pika_chain'))
+        _is_chain = bool(_wfc_v.get('mode') == 'h3_chain')
         for k in ('videos', 'gifs', 'images', 'video', 'audio'):
             vs = out.get(k) or []
             if isinstance(vs, dict):
@@ -2084,6 +2248,11 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
                 fn = v.get('filename') or ''
                 cu = v.get('cos_url') or ''
                 if fn.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                    # 所有视频工作流都跳过 SaveImage/预览分支吐出的 PNG 帧：Pika 是
+                    # 自杀链 919 的预览帧，Chain 是漂移后 903 误接 122 产出的图片。
+                    # 视频成品只从主输出节点的 mp4 回收；PNG 帧不得进视频候选或图片历史。
+                    if _is_pika or _is_chain:
+                        continue
                     url = cu if (cu and cu.startswith('http')) else (
                         'https://rh-hk-images.xiaoyaoyou.com/%s/output/%s%s' % (
                             uid, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
@@ -2125,11 +2294,20 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
                     _outn = _wfc.get('output_node')
                     if _outn and str(j.get('data', {}).get('node', '')) != str(_outn):
                         return False
+                    uid_clean = str(uid or '').lstrip('/')
                     if cu and cu.startswith('http'):
                         _emit('  ★★★ WS 拿到视频直链(cos_url)')
                         dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                        download(cu, dest)
-                        if os.path.exists(dest):
+                        ok = download(cu, dest)
+                        # cos_url 偶发签名/双斜杠失败：再用 filename 走另一 CDN 域名补救
+                        if not ok and fn:
+                            for dom in ('rh-hk-images.xiaoyaoyou.com', 'rh-images.xiaoyaoyou.com'):
+                                alt = 'https://%s/%s/output/%s%s' % (
+                                    dom, uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
+                                if download(alt, dest):
+                                    ok = True
+                                    break
+                        if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
                             with WS_LOCK:
                                 WS_FOUND[task_id] = dest
                         else:
@@ -2139,11 +2317,11 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
                     if uid and _ws_try_download(job, task_id, seg, fn, v.get('subfolder', ''), uid):
                         return True
                     url = 'https://rh-hk-images.xiaoyaoyou.com/%s/output/%s%s' % (
-                        uid, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
+                        uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
                     try:
                         dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                        download(url, dest)
-                        if os.path.exists(dest):
+                        ok = download(url, dest)
+                        if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
                             with WS_LOCK:
                                 WS_FOUND[task_id] = dest
                             return True
@@ -2297,13 +2475,80 @@ def steal_videos(job, seg, full=False):
             return [u]
     return []
 
+_VIDEO_OUTPUT_EXTS = ('.mp4', '.mov', '.webm', '.mkv', '.m4v')
+_NON_VIDEO_OUTPUT_TYPES = {
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff',
+    'wav', 'mp3', 'flac', 'ogg', 'aac', 'm4a', 'txt', 'json',
+}
+
+
+def _video_output_urls(job, outputs):
+    """从 RunningHub outputs 里只挑真正的视频，绝不把预览 PNG 当视频。
+
+    Pika 工作流的自杀链 SaveImage（节点 919）会在同一次任务里产出数百张 PNG，
+    `/task/openapi/outputs` 返回的 data 中 PNG 经常排在 mp4 前面（且顺序不稳定）。
+    旧逻辑直接取 data 的第一项 fileUrl，导致 8 并发里 5 段下载到 PNG 却改名为
+    `pika_seg_XX.mp4`，平台显示成功、本地 `_probe_mp4` 却是 0s/无效产物。
+    这里按 fileType/扩展名过滤，并优先选工作流配置的主视频输出节点（Pika=920）。
+    """
+    _wfc = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
+    _outn = str(_wfc.get('output_node') or '')
+    vids = []
+    for o in outputs or []:
+        if not isinstance(o, dict):
+            continue
+        url = str(o.get('fileUrl') or '').strip()
+        if not url:
+            continue
+        ft = str(o.get('fileType') or '').strip().lower()
+        path = urllib.parse.urlparse(url).path.lower()
+        is_video = (
+            ft in ('mp4', 'mov', 'webm', 'mkv', 'm4v')
+            or ft.startswith('video/')
+            or 'mp4' in ft and ft not in _NON_VIDEO_OUTPUT_TYPES
+            or path.endswith(_VIDEO_OUTPUT_EXTS)
+        )
+        if not is_video:
+            continue
+        vids.append(o)
+    if not vids:
+        return []
+    if _outn:
+        pref = [o for o in vids if str(o.get('nodeId') or '') == _outn]
+        if pref:
+            vids = pref + [o for o in vids if o not in pref]
+    seen, urls = set(), []
+    for o in vids:
+        u = str(o.get('fileUrl') or '').strip()
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+    return urls
+
+
 def poll(job, task_id, seg):
     """开放 API 轮询：WS → /view 抢 → outputs；805 失败解析（自杀链=预期免扣费）。"""
+    _novid = 0
+    _emptydone = 0
     while True:
         if task_id in WS_FOUND:
             v = WS_FOUND[task_id]
-            _emit('  ★★ WS 通道已拿到视频: %s' % v)
-            return [v]
+            # 直链在 poll 内重试下载并原子落盘；坏本地路径/0字节立即丢弃走 outputs 兜底
+            if v and str(v).startswith('http'):
+                _dest = os.path.join(job.run_dir, ('seg_%d.mp4' % seg) if seg else 'ws_video.mp4')
+                if download(v, _dest) and os.path.exists(_dest) and os.path.getsize(_dest) > 100000:
+                    with WS_LOCK:
+                        WS_FOUND[task_id] = _dest
+                    _emit('  ★★ WS 直链补下成功: %s' % _dest)
+                    return [_dest]
+                _emit('  ⚠ WS 直链暂时下载失败，保留链接继续轮询/outputs 兜底')
+            elif v and os.path.exists(v) and os.path.getsize(v) > 100000 and _mp4_complete(v):
+                _emit('  ★★ WS 通道已拿到视频: %s' % v)
+                return [v]
+            else:
+                _emit('  ⚠ WS_FOUND 缓存无效(%s)，丢弃并改走 outputs 兜底' % v)
+                with WS_LOCK:
+                    WS_FOUND.pop(task_id, None)
         # 注意：不在每轮循环抢文件——steal_videos 是网络探测，全量抢会卡死 poll
         # （每轮都跑 900+ 探测 → job 永远 running → UI 永远生成中）。只在 805 失败后抢一次。
         payload = json.dumps({'apiKey': job.cfg['api_key'], 'taskId': task_id})
@@ -2319,7 +2564,29 @@ def poll(job, task_id, seg):
             time.sleep(4)
             continue
         if j.get('code') == 0 and j.get('data'):
-            return [o.get('fileUrl') for o in j['data'] if o.get('fileUrl')]
+            _urls = _video_output_urls(job, j['data'])
+            if _urls:
+                return _urls
+            # 只有预览图/音频等非视频产物：可能是视频节点结果稍后才落进 outputs，
+            # 也可能是 WS 通道先拿到了 mp4（下一轮循环顶部会检查 WS_FOUND）。
+            _novid += 1
+            if _novid >= 6:
+                _emit('  outputs 仅返回非视频产物（%d 项，如图片/预览帧），未找到视频输出'
+                      % len(j['data']))
+                return []
+            time.sleep(4)
+            continue
+        if j.get('code') == 0 and not j.get('data'):
+            # 原生工作流成功结束但 outputs 为空（例如 VHS save_output=False 且平台未回传）：
+            # 给 WS 通道一个短窗口收尾；持续为空则结束等待，交给调用方判无产物，避免死循环。
+            _emptydone += 1
+            if _emptydone >= 3:
+                _emit('  outputs 返回成功但无文件（data 为空）')
+                return []
+            time.sleep(3)
+            continue
+        _emptydone = 0
+        _novid = 0
         if j.get('code') == 804:
             d = j.get('data') or {}
             nw = d.get('netWssUrl')
@@ -2346,8 +2613,9 @@ def poll(job, task_id, seg):
                 stolen = steal_videos(job, seg, full=True)
                 if stolen:
                     dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                    download(stolen[0], dest)
-                    return [dest]
+                    if download(stolen[0], dest) and os.path.exists(dest) and _mp4_complete(dest):
+                        return [dest]
+                    _emit('  ⚠ steal直链下载不完整，保留.part等待_finish重试/续传')
             return []
         time.sleep(8)
 
@@ -2879,7 +3147,7 @@ def _chain_divmod_sizes(total, k):
 #      末镜之后的 overall_soundscape / non_diegetic_music / POSITIVE CONSTRAINTS(No extra limbs 等)
 #      只被最后一个 shot 块吸收；前面段与分到不含末段的并发路全部丢失 → 细节/解剖约束缺失。
 #      新逻辑按官方六段式分区，每段重复继承全局 head/tail/audio，仅 detailed_description 分镜体按段替换。） ----
-_CHAIN_DETAIL_HEAD_RE = re.compile(r'(?:detailed_description|详细画面描述|详细分镜描述)\s*[:：]', re.I)
+_CHAIN_DETAIL_HEAD_RE = re.compile(r'(?m)^\s*(?:detailed_description|详细画面描述|详细分镜描述)\s*[:：]', re.I)
 _CHAIN_AUDIO_HEAD_RE = re.compile(r'(?:overall_soundscape|整体音效|整体声景|soundscape)\s*[:：]', re.I)
 _CHAIN_MUSIC_HEAD_RE = re.compile(
     r'(?:non_diegetic_music|非叙事音乐|背景音乐|配乐)\s*[:：]', re.I)
@@ -2983,7 +3251,7 @@ _CHAIN_DIALOGUE_TAG_RE = re.compile(
     r'(?:(\(\s*S\d+\s*\))\s*:\s*)?<d>(.*?)</d>', re.S | re.I)
 
 
-def _chain_cap_dialogues_text(text, seen=None, limit=3):
+def _chain_cap_dialogues_text(text, seen=None, limit=6):
     """全局对白预算：整个视频只保留最多 ``limit`` 句互不重复的台词。
 
     H3 的并行 route 各自生成音频；旧逻辑只在本 route 内去重，不同 route 会重复
@@ -3237,6 +3505,8 @@ _CHAIN_MULTI_MAN_RE = re.compile(
     r'(?:men|bodyguards?|guards?|soldiers?|strangers?|attendants?|males?|friends?|brothers?|'
     r'assailants?|kidnappers?|clients?|partners?)\b|'
     r'\b(?:another|a\s+second|a\s+third|the\s+other)\s+(?:masked\s+)?(?:man|male|bodyguard|guard|stranger|kidnapper)\b|'
+    r'\bboth\s+(?:adult\s+)?men\b|'
+    r'\b(?:the\s+)?second\s+(?:adult\s+)?man\b|'
     r'\bgroup\s+of\s+(?:men|guards|bodyguards|strangers)\b)')
 
 # 非性交打斗：拳/肘/膝/脚等攻击句子里的 “drive ... into ... her/him” 不是插入。
@@ -3261,12 +3531,25 @@ def _chain_action_for_text(text):
     # 先把非性交拳打脚踢（drive/shove her elbow into his ribs 等）替换掉，
     # 避免 “drive ... into ... her/him” 被误判成 penetration。
     t = _CHAIN_STRIKE_RE.sub(' ', t)
+    # 绳缚/捆绑镜固定是「仍穿衣」动作：正文里常含 "undressing begins only in later shots / next shot shows her undressing"，
+    # 若直接走下面的 PARTIAL_RE 会被误判成脱衣镜并盖上 [Stage] 脱衣前缀。显式短路为 none（不沿用上一镜动作）。
+    if re.search(r'ROPE-BINDING ACTION SHOT|BONDAGE[\s-]+RESTRAINT SHOT', t, re.I):
+        return 'none'
     _oral_cue = _chain_has_oral_cue(t)
     _pen_target = bool(_chain_pattern_hit(_CHAIN_PEN_TARGET_RE, t))
     # 口交镜中的 “thrust / into her throat / between her lips” 都是口交动作。
     # 只有明确的阴道/后庭目标或插入体位，才和口交同时归为插入（允许真实并存镜头）。
     if _pen_target:
         return 'penetration'
+    if _oral_cue:
+        # 纯口交镜常写 "buried inside her mouth and throat"，旧正则里的 "buried inside ... bone/root"
+        # 会误判为阴道插入并把单人深喉镜渲染成双人女上位+口交。只有明确出现阴道/肛门插入目标
+        # 或双人插入体位/体内同现线索时，才判为 penetration(+oral)。
+        _low0 = t.lower()
+        _explicit_v = re.search(r'(?:inside|into|fills?|buried (?:in|inside)|enter(?:s|ing)? (?:straight )?(?:into )?)[^.;\n]{0,35}\b(?:vagina|vaginal opening|vulva|pussy|anus|rectum|asshole)\b', _low0)
+        _dual_pose = re.search(r'(?:straddles? (?:his|the) (?:lying )?hips|lying man|lies on his back directly beneath her|bottom man lies|in upright front-facing cowgirl position|kneeling upright directly behind her buttocks|penis (?:fully )?inside her vagina|penis thrusting inside her vagina|doggy-style rear-entry position)', _low0)
+        if not _explicit_v and not _dual_pose:
+            return 'oral'
     if _oral_cue and _chain_pattern_hit(_CHAIN_PENETRATION_RE, t):
         pen_m = _chain_pattern_hit(_CHAIN_PENETRATION_RE, t)
         span = pen_m.group(0).lower()
@@ -3375,7 +3658,7 @@ def _chain_state_before(prev_blocks, head):
     she, he = st.get('she', 'dressed'), st.get('he', 'dressed')
     has_second = bool(re.search(r'(?m)^\s*<Subject\s+2>', head or '', re.I))
     if she == 'nude' and he == 'nude':
-        s = 'both recurring adult subjects are already fully nude'
+        s = 'the woman and the man are already fully nude'
     elif she == 'nude':
         s = 'the adult woman is already completely nude and must stay nude; the adult man is %s' % he
     elif has_second and (she in ('partial', 'nude') or he in ('partial', 'nude')):
@@ -3397,6 +3680,10 @@ def _chain_state_before(prev_blocks, head):
         s += '; undressing and foreplay have already begun; continue the exact ending undress level and pose'
     return s
 
+
+_CHAIN_STAGING_WORDS = re.compile(
+    r'(?i)Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain|'
+    r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装')
 
 _CHAIN_OUTFIT_CLAUSE_RE = re.compile(
     r'(?i)\b(?:wearing|dressed\s+in|clad\s+in)\s+[^.;\n]{1,110}')
@@ -3437,22 +3724,38 @@ def _chain_rig_line():
 
 
 def _chain_insert_continuation(head_text, cont):
-    """在 summary 后插入续段状态；没有 summary 则放在最前。"""
+    """在 summary 后插入续段状态；没有 summary 则放在最前。
+
+    续段要丢弃旧的开场场景描述以免把第一镜重演，但必须保留强制主题的
+    NARRATIVE CONTRACT / CAST CAP / 固定双男分镜 / 对白上限等全局硬约束；
+    否则第 2..N 段会失去这些约束，模型会自由发挥回旧的动作循环。
+    """
     if not cont:
         return head_text
     lines = (head_text or '').splitlines()
-    out, inserted, skip_parent = [], False, False
+    out, inserted, in_summary = [], False, False
     for ln in lines:
         if re.match(r'^summary\s*:', ln, re.I):
             out.append(ln)
             out.append(_chain_continuation_text(cont))
             inserted = True
-            skip_parent = True
+            in_summary = True
             continue
-        if skip_parent and re.match(r'^retention_analysis\s*:', ln, re.I):
-            skip_parent = False
-        if not skip_parent:
-            out.append(ln)
+        if in_summary:
+            if re.match(r'^retention_analysis\s*:', ln, re.I):
+                in_summary = False
+                out.append(ln)
+                continue
+            s = (ln or '').strip()
+            if s and (
+                re.match(r'^(?:NARRATIVE CONTRACT|CAST CAP|STRICT IRREVERSIBLE ORDER|'
+                         r'CAMERA FOR\b|FIXED (?:MULTI|SINGLE)-MAN STAGING|DIALOGUE)\b', s)
+                or s.startswith('This is a fictional')
+                or s.startswith('No on-screen text')
+            ):
+                out.append(ln)
+            continue
+        out.append(ln)
     if not inserted:
         out.insert(0, _chain_continuation_text(cont))
     return '\n'.join(out)
@@ -3497,8 +3800,27 @@ def _chain_state_for_shot(plan, shot_no, text, prior=None):
     action = raw_action
     if action == 'none' and prev_action in ('penetration', 'oral'):
         action = prev_action
+    closeup = _chain_is_junction_closeup(text)
+    dual_finish = (not closeup) and bool(re.search(r'(?:final\s+dual[-\s]?finish|dual[-\s]?finish\s+climax)\s+shot', text or '', re.I))
+    pov_closeup = bool(_chain_is_pov_closeup(text)) and not closeup and not dual_finish
+    if closeup or pov_closeup:
+        # Dedicated close-ups only show ONE man + the woman and one orifice.
+        # Never let a stray "oral/junction" phrase make the state machine think
+        # this is a dual-act shot or a full trio shot.
+        action = 'penetration'
+    if dual_finish:
+        action = 'penetration'
     st['action'] = action
-    st['oral'] = _chain_has_oral_cue(text)
+    st['oral'] = (not closeup) and (not pov_closeup) and (dual_finish or _chain_has_oral_cue(text))
+    st['closeup'] = closeup
+    st['pov_closeup'] = pov_closeup
+    st['dual_finish'] = dual_finish
+    st['dual_doggy'] = bool((not dual_finish) and (not pov_closeup) and action == 'penetration' and st['oral'] and _chain_is_doggy_oral_dual(text))
+    st['dp'] = bool(action == 'penetration' and (not st['oral']) and (not pov_closeup) and _chain_is_dp_shot(text))
+    _dn = _chain_dual_actor_names(text)
+    st['dual_rear'] = _dn.get('rear', '')
+    st['dual_front'] = _dn.get('front', '')
+    st['dual_bottom'] = _dn.get('bottom', '')
     sex = action in ('penetration', 'oral') or bool(_chain_pattern_hit(_CHAIN_SEX_RE, text or ''))
     if sex:
         st['she'] = 'nude'
@@ -3510,6 +3832,47 @@ def _chain_state_for_shot(plan, shot_no, text, prior=None):
         if st.get('she') != 'nude':
             st['she'] = 'partial'
     st['sex'] = bool(sex)
+    st['penetration'] = action == 'penetration'
+    st['multi_man'] = bool((prior or {}).get('multi_man')) or _chain_has_multi_man(text or '')
+    return st
+
+
+def _chain_start_state_for_shot(prior, text):
+    """State shown in the per-shot [Wardrobe/Action] prefix at the START of a shot.
+
+    Keeps the wardrobe level inherited from previous shots (a shot that strips the
+    woman must start with her still clothed), while exposing this shot's own action
+    (undress / oral / penetration, or oral+penetration together) so the model does
+    not skip ahead to the end state of the shot before performing it.
+    """
+    st = dict(prior or {})
+    st.setdefault('she', 'dressed')
+    st.setdefault('he', 'dressed')
+    prev_action = (prior or {}).get('action', 'none')
+    raw_action = _chain_action_for_text(text or '')
+    action = raw_action
+    if action == 'none' and prev_action in ('penetration', 'oral'):
+        action = prev_action
+    closeup = _chain_is_junction_closeup(text)
+    dual_finish = (not closeup) and bool(re.search(r'(?:final\s+dual[-\s]?finish|dual[-\s]?finish\s+climax)\s+shot', text or '', re.I))
+    pov_closeup = bool(_chain_is_pov_closeup(text)) and not closeup and not dual_finish
+    if closeup or pov_closeup:
+        action = 'penetration'
+    if dual_finish:
+        action = 'penetration'
+    oral_now = (not closeup) and (not pov_closeup) and (dual_finish or _chain_has_oral_cue(text or ''))
+    st['action'] = action
+    st['oral'] = oral_now
+    st['closeup'] = closeup
+    st['pov_closeup'] = pov_closeup
+    st['dual_finish'] = dual_finish
+    st['dual_doggy'] = bool((not dual_finish) and (not pov_closeup) and action == 'penetration' and oral_now and _chain_is_doggy_oral_dual(text))
+    st['dp'] = bool(action == 'penetration' and (not oral_now) and (not pov_closeup) and _chain_is_dp_shot(text))
+    _dn = _chain_dual_actor_names(text)
+    st['dual_rear'] = _dn.get('rear', '')
+    st['dual_front'] = _dn.get('front', '')
+    st['dual_bottom'] = _dn.get('bottom', '')
+    st['sex'] = action in ('penetration', 'oral') or bool((prior or {}).get('sex'))
     st['penetration'] = action == 'penetration'
     st['multi_man'] = bool((prior or {}).get('multi_man')) or _chain_has_multi_man(text or '')
     return st
@@ -3565,37 +3928,146 @@ def _chain_state_prefix(state, include_clothing=True, include_action=True):
     if include_action:
         action = state.get('action') or ''
         if action == 'penetration':
-            if state.get('oral'):
-                bits.append("sexual penetration and oral are occurring together exactly as described in this shot; follow the described fixed staging and include both acts; do not drop either act or reset the pose"
-                            + ("; there are exactly two adult men in the frame and never a third" if state.get('multi_man') else ""))
+            if state.get('pov_closeup'):
+                bits.append("this shot is a dedicated FIRST-PERSON POV insertion close-up seen through the named ACTIVE PENETRATOR's own eyes: exactly two adults on screen (the one named ACTIVE man and <Picture 1>), the other recurring man is completely out of frame; the camera IS the active man's point of view looking down along his single straight attached erect penis into <Picture 1>'s vagina at the point of penetration, the full shaft visibly sliding in and out of her stretched opening in the foreground; standing rear-entry: camera above his hips looking down as he stands upright behind her bent-forward body, her raised buttocks fill the lower frame and her flushed upside-down face is visible between her spread thighs looking back at the camera; kneeling rear-entry: camera above his hips as he kneels upright behind her on her hands and knees, her raised buttocks fill the lower half and her flushed sideways-resting face is clearly visible in the background; reverse cowgirl: camera from his chest looking up between her spread thighs as she rides him facing away with her back to him, her hips and buttocks fill the center and his shaft enters upward from below; his hands grip her hips or her hands brace on his knees; strong rhythmic thrusting with sharp skin slaps; sharp focus on the insertion point; no oral, no third man, no duplicate body, no static third-person camera angle")
+            elif state.get('closeup'):
+                bits.append("this shot is a dedicated anatomical insertion close-up with a tight, punchy close framing and a slow push-in so the real point of penetration dominates the whole frame edge-to-edge: the named ACTIVE PENETRATOR's bare groin, his one anatomically correct straight erect shaft, <Picture 1>'s bare vulva visibly stretched around the inserted shaft and their joined hips fill the foreground; his glans and full straight shaft visibly enter directly into the center of her vaginal opening with hips flush and a real seamless connection; both of his hands rest flat on her hips and waist far from his groin and penis, leaving his penis and the exact point of entry completely unobstructed; for a doggy close-up the camera sits at a hip-level POV close-up from just behind the active man's hip looking along his back toward her raised buttocks, bare back, vulva and his visibly entering shaft; for a standing rear-entry close-up the camera sits at hip level behind the standing man's shoulder looking toward her bent-forward buttocks, raised back and the shaft driving into her from behind; for a lifted-leg close-up the camera sits at side-front hip level showing her raised leg over his shoulder, open thighs, his entering shaft and their joined hips in profile; both faces stay out of frame; the other recurring man is completely absent from this shot; one continuous attached shaft, one single penetration act")
+            elif state.get('dual_finish'):
+                bottom = state.get('dual_bottom') or 'The bottom adult man'
+                top = state.get('dual_front') or 'the other adult man'
+                bits.append("FINAL DUAL-FINISH SHOT: one fixed medium shot framing from head to hips so all three adults and both finishes stay visible together; %s lies on his back beneath her in upright front-facing cowgirl with his penis buried in her vagina and ejaculates thick white semen that visibly seeps around the buried shaft, coats her vulva and drips onto his thighs; %s STANDS UPRIGHT on the floor right beside her, ONE hand rests visibly on the back of her head with fingers in her hair, steering her mouth onto his penis as he drives his hips; his OTHER hand is planted flat on his own hip with his elbow bent outward in an akimbo pose, visibly parked far from his groin and penis throughout; his one continuous straight penis runs directly from his groin into her mouth and stays buried glans to base to the root with her lips pressed against his groin; his ejaculation shoots thick white semen deep into her wide-open mouth, visibly filling her mouth and overflowing thickly over her lips and chin; his groin and whole penis are completely unobstructed; the vaginal creampie below and the thick white oral cum filling and spilling from her mouth above are both plainly visible together in the same frame through the final frame; only these two visibly different adult men and <Picture 1> together in this fixed frame through the final frame, each appearing once, as the camera holds steady" % (bottom, top))
+            elif state.get('dp'):
+                bottom = state.get('dual_bottom') or 'the man lying beneath her'
+                rear = state.get('dual_rear') or 'the man kneeling upright directly behind her'
+                bits.append("this is a DOUBLE-PENETRATION SHOT: BOTH adult men and <Picture 1> are visible together in the same fixed medium-wide frame and BOTH men are inside her at the same time — exactly one erect penis buried in her vagina and the other erect penis buried in her anus. Follow the exact orifice assignment written in this shot: the man lying on his back beneath her uses the orifice named for him, the man kneeling upright directly behind her uses the other orifice. Both thrust together in rhythm, she rides between them, nobody leaves the frame, nobody waits at the side, no one is cloned or replaced, no oral act occurs, and the thick brown hemp rope stays bound across her chest and arms throughout")
+            elif state.get('oral'):
+                if state.get('dual_doggy'):
+                    rear = state.get('dual_rear') or 'one adult man'
+                    front = state.get('dual_front') or 'the other adult man'
+                    bits.append("sexual penetration and oral occur together in this shot: %s kneels upright directly behind her buttocks with his penis thrusting inside her vagina in doggy rear-entry, while %s STANDS UPRIGHT on the floor directly in front of her face, ONE hand rests visibly on the back of her head with fingers spread into her hair, pulling and guiding her head back and forth onto his single thrusting penis as he actively face-fucks her mouth; his OTHER hand is planted flat on his own hip with elbow bent outward in an akimbo pose, visibly parked far from his groin and penis throughout; his one continuous straight penis runs directly from his groin into her mouth and is buried glans to base to the root with her lips pressed against his groin; his groin and whole penis stay completely unobstructed; one continuous smooth camera arc and push-in moves from the medium side view to a frontal oral close-up centered on her face filled with that one whole penis while his hand on her head and his other hand on his hip stay visible and the rear man keeps thrusting in the background; no hard cut, no swap of ends, no kneeling in front, no crossing or merging bodies; exactly these two visibly different adult men and <Picture 1>, no third man or duplicate; do not drop either act or reset" % (rear, front))
+                else:
+                    bottom = state.get('dual_bottom') or 'The bottom adult man'
+                    front = state.get('dual_front') or 'the other adult man'
+                    bits.append("sexual penetration and oral occur together in this shot: %s lies on his back directly beneath her in upright front-facing cowgirl with his penis inside her vagina while %s STANDS UPRIGHT on the floor right beside her, feet planted, ONE hand rests visibly on the back of her head with fingers spread into her hair, pulling and guiding her head back and forth onto his single thrusting penis as he actively face-fucks her mouth; his OTHER hand is planted flat on his own hip with elbow bent outward in an akimbo pose, visibly parked far from his groin and penis throughout; his one continuous straight penis runs directly from his groin into her mouth and is buried glans to base to the root with her lips pressed against his groin; his groin and whole penis stay completely unobstructed; both thrust together; the standing man never kneels, sits, crouches or moves in front of her; each man keeps his assigned orifice; locked-off static medium framing with both acts clearly visible; exactly these two visibly different adult men and <Picture 1>—never a third man or duplicate; do not drop either act or reset" % (bottom, front))
             else:
-                bits.append("sexual penetration is occurring exactly as described in this shot; follow the described position and motion; keep the locked-off medium-wide full-body framing with no close-up and no camera movement; do not add oral or reset the pose"
-                            + ("; exactly two adult men are present as described and never a third" if state.get('multi_man') else ""))
+                if state.get('multi_man'):
+                    bits.append("this is a SOLO penetration shot: frame ONLY the named ACTIVE PENETRATOR and <Picture 1>; the other recurring man is completely out of frame—do not show him waiting, watching, kneeling, sitting, standing, masturbating or anywhere in the background; obey the active man's exact named position (missionary, doggy/rear-entry from behind, standing rear-entry POV, lifted-leg/raised-leg penetration, or cowgirl); never swap the active man, never force a different position and never add oral; locked-off static medium or medium-wide framing, zero camera movement; do not stand up, put clothes on or reset the pose; only these two adults are visible, no third man or duplicate")
+                else:
+                    bits.append("sexual penetration is occurring exactly as described in this shot; obey the named position (missionary, doggy/rear-entry from behind, standing rear-entry POV, lifted-leg/raised-leg penetration, or cowgirl); only this one adult man is present; locked-off static framing, zero camera movement; do not add oral, stand up, put clothes on or reset the pose")
         elif action == 'oral':
-            bits.append("the current act is oral; keep the same mouth and body position; do not add penetration in this shot")
+            bits.append("this is a SOLO forced oral deepthroat shot: frame ONLY the adult woman and the one named ACTIVE man standing in front of her with his penis in her mouth; the other recurring man is completely out of frame—do not show him waiting, watching, kneeling, sitting, standing or anywhere in the background; no other penis is near her face; only this one man and the woman are visible; no penetration in this shot, no third man or duplicate"
+                        if state.get('multi_man') else
+                        "the current act is oral; keep the same mouth and body position; do not add penetration in this shot")
         elif action == 'foreplay':
             bits.append("foreplay is underway exactly as described in this shot; no penetration is happening in this shot; keep the same undress level and position, and do not skip ahead")
+        elif action == 'undress':
+            bits.append("clothing is being torn off in this shot; keep the assault and struggle of this shot; no oral and no penetration are happening yet; do not jump ahead to the nude or sex shots")
         elif state.get('sex'):
             bits.append("sexual activity is underway; follow the described action and do not reset the pose")
+        if action == 'penetration' and (state.get('dual_finish') or state.get('oral')):
+            bits.append("oral depth and head-tilt lock: she bows her head forward and DOWN toward his groin with her chin tucked down toward her chest—never looking up at his face—taking his whole straight penis glans-first until her lips and nose press flush against his pubic bone at the root; every centimetre from glans to base is buried inside her mouth and throat and the whole shaft stays inside her lips; the standing man keeps ONE hand on the back of her head and his OTHER hand planted flat on his own hip throughout")
+        if state.get('multi_man') and action == 'penetration' and not state.get('closeup') and not state.get('pov_closeup') and not state.get('dp') and not state.get('oral') and not state.get('dual_finish'):
+            bits.append("woman identity lock: the sole woman in this shot is <Picture 1>—the person beneath him, on hands and knees, riding on top, lying folded in piledriver or in reverse cowgirl is ALWAYS <Picture 1> herself with her bare breasts, feminine waist and vulva visible; every thrust goes strictly from the one active man into <Picture 1>'s vagina; the other man is absent from this shot")
     return '[Wardrobe/Action] ' + '; '.join(bits) + '.' if bits else ''
-
 
 def _chain_shot_rig_line(state):
     if state.get('multi_man') and not state.get('sex'):
-        return ('[Rig] Keep the adult woman and exactly two adult men described in this shot and their established poses; '
-                'each person has exactly one head, two arms and two legs; no extra limbs, no third man, no crowd, '
-                'no duplicate bodies, fusion, or clothing changes.')
+        if state.get('action') == 'undress':
+            return ('[Rig] Keep the adult woman and exactly two DIFFERENT adult men described in this shot '
+                    '(one tall, heavily muscled Black man and one tall, muscular white man); '
+                    'each person has exactly one head, two arms and two legs; no extra limbs, no third man, '
+                    'no crowd, no duplicate bodies, or fusion; clothing is torn and removed only as this '
+                    'shot describes, and once both men and the woman are nude no trousers or underwear ever reappear.')
+        return ('[Rig] Keep the adult woman and exactly two DIFFERENT adult men described in this shot and their established poses '
+                '(one muscular Black man, one tall muscular white man); each person has exactly one head, two arms and two legs; '
+                'no extra limbs, no third man, no crowd, no duplicate bodies, fusion, or clothing changes.')
     if state.get('sex'):
         if state.get('multi_man'):
-            return ('[Rig] Keep the adult woman and exactly two adult men described in this shot; each person has exactly '
-                    'one head, two arms and two legs; hips and limbs stay naturally aligned at the contact point; '
-                    'no extra limbs, no third man, no extra people, no duplicate bodies, fusion, or morphing.')
+            if state.get('pov_closeup'):
+                return ('[Rig] FIRST-PERSON POV insertion close-up filmed from the named ACTIVE PENETRATOR\'s own eyes: exactly two people on screen, that one active adult man and the adult woman; the other recurring man is completely out of frame and absent. The camera is the active man\'s point of view looking down along his one anatomically correct straight attached penis as it visibly enters <Picture 1>\'s vagina: standing rear-entry looks down over her raised buttocks with her upside-down flushed face visible between her spread thighs; kneeling rear-entry looks down over her raised buttocks and bare back with her flushed sideways-resting face visible in the background; reverse cowgirl looks from his chest up between her spread thighs as she rides him facing away. His hands stay on her hips or her hands on his knees; one continuous shaft, one insertion point, her vulva visibly stretched around it; strong rhythmic thrusting; no oral, no third man, no extra limbs, no duplicate body, fusion or morphing.')
+            if state.get('closeup'):
+                return ('[Rig] This is a dedicated penetration-junction close-up with exactly ONE active adult man and the adult woman '
+                        'represented in the frame; the other recurring man is completely out of frame. Only the named ACTIVE PENETRATOR\'s '
+                        'one anatomically correct, straight, normal-sized, attached penis is inserted in her vagina with hips flush and no gap; '
+                        'the tight frame centers on the exact point of insertion: his glans and full straight shaft visibly enter straight through the center '
+                        'of her vaginal opening, her bare vulva stretched snugly around the buried shaft, their joined hips flush with no gap, and her '
+                        'spread thighs or her waist and hips in clear side profile fill the foreground; doggy close-ups use a side-on POV profile from hip '
+                        'level on one side, showing her body and his kneeling body from the side with her vulva and his entering shaft clearly visible in side view; standing rear-entry close-ups use a hip-level POV close-up from behind the standing man\'s shoulder toward her bent-forward buttocks and his shaft driving in from behind; raised-leg close-ups use a side-front hip-level angle showing her raised leg over his shoulder, open thighs and the entering shaft; both of his hands rest flat on her hips and waist, well clear of '
+                        'his groin, leaving his penis and the exact penetration point completely uncovered; both faces are out of frame; no second '
+                        'penis, no oral, no third man, no extra limbs, no duplicate body, fusion or morphing; her anatomy is normal and attached.')
+            if state.get('dual_finish'):
+                bottom = state.get('dual_bottom') or 'The bottom adult man'
+                front = state.get('dual_front') or 'the other adult man'
+                return ('[Rig] FINAL DUAL-FINISH SHOT, fixed medium framing from head to hips so all three adults remain fully visible together with BOTH finishes plainly visible at once. '
+                        'Only three adults are in frame: the adult woman, %s lying on his back beneath her in upright front-facing cowgirl with his one attached, '
+                        'straight, normal-sized penis buried in her vagina, and %s STANDING UPRIGHT on the floor right beside her, feet planted, remaining upright, '
+                        'his groin level with her turned face. His hand position stays locked: ONE hand rests visibly on the back of her head with fingers spread into her hair, '
+                        'gently steering her mouth as he drives his hips; his OTHER hand is planted flat on his own hip with elbow bent outward in an akimbo pose, visibly parked far '
+                        'from his groin and penis throughout; both hands remain clearly visible and away from his groin, leaving his one penis completely unobstructed. His one '
+                        'continuous attached straight normal-sized penis runs directly from his groin into her mouth in one direct uninterrupted line and is buried whole from glans '
+                        'to base deep in her mouth with her lips pressed against his groin. The lying man ejaculates thick white semen inside her: it visibly spurts and seeps '
+                        'around his buried shaft, coats her bare vulva and drips onto his thighs. At the same instant the standing man ejaculates thick white semen directly from his '
+                        'single penis deep into her wide-open mouth: thick white semen shoots across her tongue, visibly pools inside her mouth and overflows heavily over her lips '
+                        'and down her chin while his entire penis stays buried in her mouth. Both semen flows—the vaginal creampie around the buried shaft below and the thick white '
+                        'oral cum filling and spilling from her mouth above—must be plainly visible together in the same frame through the final frame. Each man keeps his assigned '
+                        'orifice and place; they remain separate, distinct and anatomically whole; only these two visibly different adult men and the adult woman, with the camera '
+                        'holding the same three-person frame to the end.') % (bottom, front)
+            base = ('[Rig] On-screen cast is exact for this shot: a solo shot shows ONLY the adult woman and the one named ACTIVE participant; '
+                    'a dual shot shows ONLY the adult woman and the two specifically named DIFFERENT adult men (one muscular Black man, one tall, muscular '
+                    'white man). Each visible person has exactly one head, two arms and two legs; hips and limbs stay naturally aligned '
+                    'at the contact point; every penis is anatomically correct, straight, normal-sized and attached to its owner, inserted into the '
+                    'correct orifice with hips flush and no gap; no extra limbs, third man, duplicate/cloned body, crowd, fusion or morphing.')
+            if state.get('oral') and state.get('penetration'):
+                if state.get('dual_doggy'):
+                    _rear = state.get('dual_rear') or 'One adult man'
+                    _front = state.get('dual_front') or 'the other adult man'
+                    base += (' Both acts occur together: %s kneels upright directly behind her buttocks with his one penis thrusting inside her vagina in '
+                             'doggy rear-entry, both hands on her hips; %s STANDS UPRIGHT on the floor directly in front of her face, feet planted, remaining on '
+                             'both feet, his groin level with her mouth. ONE hand rests visibly on the back of her head with fingers spread into her hair, gently pulling '
+                             'and guiding her head back and forth onto his single straight thrusting penis as he actively face-fucks her mouth; his OTHER hand is planted '
+                             'flat on his own hip with elbow bent outward in an akimbo pose, visibly parked far from his groin and penis throughout; both hands stay clearly '
+                             'visible away from his groin and his one penis stays completely unobstructed. His one continuous attached straight penis runs directly from his '
+                             'groin into her mouth in one direct uninterrupted line and is buried glans to base to the root with her lips pressed against his groin. '
+                             'Each man keeps his assigned end and orifice; only these two DIFFERENT named men and the woman, remaining separate and anatomically whole. '
+                             'The camera makes one smooth continuous arc and push-in from the side view to a frontal oral close-up centered on her face full of the standing '
+                             'man one whole penis, while his hand on her head and his other hand on his hip stay visible and the rear man keeps thrusting in the background.') % (_rear, _front)
+                else:
+                    _bottom = state.get('dual_bottom') or 'The bottom adult man'
+                    _front = state.get('dual_front') or 'the other adult man'
+                    base += (' Both acts occur together: %s lies on his back directly beneath her in upright front-facing cowgirl with his penis inside her '
+                             'vagina and hips pressed flush, both thrusting; %s STANDS UPRIGHT on the floor right beside her, feet planted, remaining upright beside her, '
+                             'his groin level with her turned face. ONE hand rests visibly on the back of her head with fingers spread into her hair, guiding her head back and '
+                             'forth onto his single straight thrusting penis as he actively face-fucks her mouth; his OTHER hand is planted flat on his own hip with elbow bent '
+                             'outward in an akimbo pose, visibly parked far from his groin and penis throughout; both hands stay clearly visible away from his groin and his '
+                             'one continuous straight penis stays completely unobstructed. His one attached penis runs directly from his groin into her mouth in one direct '
+                             'uninterrupted line and is buried glans to base to the root with her lips pressed against his groin. Each man keeps his assigned orifice and place; '
+                             'only these two DIFFERENT named men and the woman, all three clearly visible and anatomically whole.') % (_bottom, _front)
+            elif state.get('dp'):
+                _dpb = state.get('dual_bottom') or 'the man lying on his back beneath her'
+                _dpr = state.get('dual_rear') or 'the man kneeling upright directly behind her'
+                base += (' This is a DOUBLE-PENETRATION SHOT: BOTH adult men and <Picture 1> are clearly visible in the same fixed medium-wide frame at the same time, and both men stay inside her together — one erect penis buried in her vagina and the other erect penis buried in her anus, following the exact orifice assignment written in this shot. %s lies on his back directly beneath her, %s kneels upright directly behind her; both thrust together while she rides between them, her stretched openings hugging each buried shaft with no gap. Nobody is out of frame, nobody waits, none of them is duplicated or replaced, there is no oral act in this shot, and the rope stays clearly visible on her body.' % (_dpb, _dpr))
+            elif state.get('penetration'):
+                base += (' This is a SOLO vaginal penetration shot: frame ONLY the adult woman and the one named ACTIVE PENETRATOR; the other recurring man is '
+                         'completely out of frame and absent—do not show him waiting, watching, kneeling, sitting, standing, masturbating or anywhere in the '
+                         'background. Obey the exact named position (missionary, doggy/rear-entry from behind, standing rear-entry POV, lifted-leg/raised-leg penetration, reverse cowgirl, piledriver, or cowgirl); never swap the active man, never '
+                         'force a different position and never add oral in this solo shot; in doggy shots the camera sits on one side at the man\'s shoulder height '
+                         'in clear side-on POV profile across both bodies, with her raised hips and the point where his shaft enters her vulva clearly visible from the side, and all of his hands stay flat on her hips and waist '
+                         'well clear of his groin; missionary and cowgirl shots show the glans and shaft entering straight into the center of her vaginal opening, '
+                         'hips flush with no gap; only these two adults are visible, no third man or duplicate.')
+            elif state.get('action') == 'oral':
+                base += (' This is a SOLO oral shot: frame ONLY the adult woman and the one named ACTIVE man standing in front of her with his penis in her mouth; '
+                         'the other recurring man is completely out of frame and absent—do not show him waiting, watching, kneeling, sitting or in the background; '
+                         'no other penis is near her face, no penetration and no third man or duplicate.')
+            return base
         return ('[Rig] Exactly two adults positioned as described in this shot; each person has exactly one head, '
                 'two arms and two legs, hips and limbs stay naturally aligned at the contact point, and weight is '
                 'supported by the surfaces present in the scene; no extra limbs, third body, fusion, or morphing.')
-    return ('[Rig] Keep exactly the same two adults and their established poses; one pair of arms and legs per person; '
+    if state.get('action') == 'undress':
+        return ('[Rig] Keep the same named adults and their established poses; one pair of arms and legs per person; '
+                'no extra limbs, duplicate bodies, or fusion; clothing is torn and removed only as this shot '
+                'describes, and never put back on.')
+    return ('[Rig] Keep exactly the same adults and their established poses; one pair of arms and legs per person; '
             'no extra limbs, duplicate bodies, fused bodies, or clothing changes.')
-
 
 _CHAIN_SUMMARY_PLOT_RE = re.compile(
     r'(?i)\b(?:then|finally|subsequently|afterwards|is used for|climax|aftermath|creampie|'
@@ -3667,6 +4139,589 @@ def _chain_scene_only_summary(head_text):
     return '\n'.join(out)
 
 
+def _chain_active_penetrator(text):
+    """Return the active penetration partner named by the shot (or '')."""
+    m = re.search(r'ACTIVE\s+PENETRATOR\s*:\s*(?:the\s+)?(Black|light(?:er)?[-\s]?skinned)\s+man', text or '', re.I)
+    if m:
+        return 'the Black man' if m.group(1).lower() == 'black' else 'the white man'
+    # Fallback for older prompts that predate the explicit ACTIVE PENETRATOR tag.
+    for label, pattern in (
+        ('the Black man', r'the Black man\s+(?:kneels upright between her thighs|kneels upright directly behind her|lies on his back)'),
+        ('the white man', r'the white man\s+(?:kneels upright between her thighs|kneels upright directly behind her|lies on his back)'),
+    ):
+        if re.search(pattern, text or '', re.I):
+            return label
+    return ''
+
+
+def _chain_pen_pose_label(text):
+    t = text or ''
+    if _chain_is_pov_closeup(t):
+        if re.search(r'\breverse\s+cowgirl\b', t, re.I):
+            return 'POV CLOSE-UP — REVERSE COWGIRL'
+        if re.search(r'\bstanding\s+rear[\s-]?entry\b', t, re.I):
+            return 'POV CLOSE-UP — STANDING REAR-ENTRY'
+        if re.search(r'\bkneeling\s+rear[\s-]?entry\b|\bdoggy\b', t, re.I):
+            return 'POV CLOSE-UP — KNEELING REAR-ENTRY'
+        return 'POV CLOSE-UP — PENETRATION'
+    if re.search(r'\bpiledriver\b', t, re.I):
+        return 'PILEDRIVER / PILE-DRIVER'
+    if re.search(r'\breverse[\s-]cowgirl\b', t, re.I):
+        return 'REVERSE COWGIRL'
+    if re.search(r'\bstanding\s+rear[\s-]?entry\b|\bstanding\s+behind\s+her\b.{0,160}\b(?:bent|buttocks|palms)', t, re.I | re.S):
+        return 'STANDING REAR-ENTRY POV'
+    if re.search(r'\b(?:lifted|raised)[\s-]?leg\b|\bleg\s+(?:lifted|raised|hooked)\s+(?:high|up)\b|\b(?:ankle|calf|leg)\b.{0,60}\bshoulder\b', t, re.I | re.S):
+        return 'LIFTED-LEG PENETRATION'
+    if re.search(r'\bmissionary\b', t, re.I):
+        return 'MISSIONARY'
+    if re.search(r'\bdoggy(?:style)?\b|\brear-entry\b|\bfrom behind\b', t, re.I):
+        return 'DOGGY'
+    if re.search(r'\bcowgirl\b', t, re.I):
+        return 'COWGIRL'
+    return 'PENETRATION'
+
+
+_CHAIN_JUNCTION_CLOSEUP_RE = re.compile(
+    r'(?i)(?:close-?up\s+at\s+the\s+penetration\s+junction|'
+    r'final\s+creampie\s+shot[^.]{0,120}tight\s+close-?up|'
+    r'tight\s+close-?up\s+at\s+the\s+joined\s+hips|'
+    r'penetration\s+junction)'
+)
+_CHAIN_DOGGY_ORAL_DUAL_RE = re.compile(
+    r'(?is)\b(?:doggy(?:-style)?(?:\s+rear-entry)?(?:\s+position)?|rear-entry)\b'
+    r'.{0,700}?\bstands?\s+upright\b.{0,180}?\bin\s+front\s+of\s+her\s+face\b'
+)
+_CHAIN_SIDE_STANDING_ORAL_RE = re.compile(
+    r'(?is)\bcowgirl\b.{0,700}?\bstands?\s+upright\b.{0,180}?\b(?:right\s+)?beside\s+her\b'
+)
+
+
+def _chain_is_junction_closeup(text):
+    """Dedicated penetration-junction close-up (single active man + woman only)."""
+    return bool(_CHAIN_JUNCTION_CLOSEUP_RE.search(text or ''))
+
+_CHAIN_DP_RE = re.compile(r'(?i)\bdouble[-\s]?penetration\s+shot\b|\b(?:cowgirl|reverse)\s+dp\b')
+_CHAIN_POV_CLOSEUP_RE = re.compile(r'(?i)\bfirst-person\s+pov\b')
+
+
+def _chain_is_pov_closeup(text):
+    """First-person POV insertion close-up (standing rear / kneeling rear / reverse cowgirl)."""
+    return bool(_CHAIN_POV_CLOSEUP_RE.search(text or ''))
+
+
+def _chain_is_dp_shot(text):
+    """True for the two-man double-penetration shot (one penis in vagina, one in anus, both men in frame)."""
+    return bool(_CHAIN_DP_RE.search(text or ''))
+
+
+def _chain_is_doggy_oral_dual(text):
+    """True for the dual rear-entry + front-standing oral action."""
+    return bool(_CHAIN_DOGGY_ORAL_DUAL_RE.search(text or ''))
+
+
+def _chain_is_side_oral_dual(text):
+    """True for upright cowgirl + the other man standing right beside her."""
+    return bool(_CHAIN_SIDE_STANDING_ORAL_RE.search(text or ''))
+
+
+def _chain_dual_actor_names(text):
+    """Resolve the two actors by the role they perform in a dual-act shot.
+
+    The model is much less likely to duplicate the Black Subject 2 when every
+    prompt layer repeats the same named pairing (instead of saying only
+    "one man / the other man").  Returns short readable names keyed by role.
+    """
+    t = text or ''
+    def _one(pat):
+        m = re.search(pat, t, re.I)
+        if not m:
+            return ''
+        return 'the white man' if (m.group(1) or '').lower() in ('white', 'lighter') else 'the Black man'
+    return {
+        'rear': _one(r'\bthe\s+(white|black)\s+man\s+kneels?\s+upright\s+directly\s+behind'),
+        'front': _one(r'\bthe\s+(white|black)\s+man\s+stands?\s+upright\s+on\s+the\s+floor\s+(?:directly\s+in\s+front|right\s+beside)'),
+        'bottom': _one(r'\bthe\s+(white|black)\s+man\s+lies\s+on\s+his\s+back'),
+    }
+
+
+def _chain_segment_contract(seg_blocks):
+    """段级契约：按本段真实镜头生成角色出镜/动作/体位/双人站位与收尾规则。"""
+    texts = [b or '' for b in (seg_blocks or [])]
+    if not texts:
+        return ''
+    joined = '\n'.join(texts)
+    low = joined.lower()
+    # PURE AFTERMATH SEGMENT: every shot in this segment is a post-scene shot (aftermath ending,
+    # no sexual action).  Such a segment must be described as fully post-act: both men dressed
+    # again, woman alone/restrained and crying — never "completely nude / penetration continues".
+    _aft_texts = [t for t in texts if re.search(r'(?i)\b(?:aftermath(?:\s+ending)?\s+shot|final\s+aftermath\s+shot)\b', t)]
+    if _aft_texts and len(_aft_texts) == len(texts):
+        _last_end = any(re.search(r'(?i)shot\s+3\s+of\s+3|slow\s+emotional\s+push-?in', t) for t in texts)
+        _all_men_dressed = all(re.search(r'(?i)fully\s+dressed|already\s+fully\s+dressed', t) for t in texts if re.search(r'(?i)shot\s+1\s+of\s+3|shot\s+2\s+of\s+3', t))
+        _c = ('NARRATIVE CONTRACT (STRICTLY THIS SEGMENT ONLY): THIS IS THE PURE AFTERMATH SEGMENT. '
+              'All sexual activity has ended before the first frame of this segment. '
+              'The two adult men (<Subject 2> the muscular Black man, and the tall muscular white man) are both FULLY DRESSED in their dark shirts and dark trousers in every shot where they appear; '
+              'they never undress, never expose their chests or genitals and never perform any sexual act in this segment. '
+              '<Picture 1> the adult woman kneels on the surface with thick brown hemp rope bound around her chest, upper arms, forearms and wrists; '
+              'no man touches her sexually. Shot 1: the two men stand beside her, deliver one final cold threat, then turn toward the exit. '
+              'Shot 2: the two men walk away with their backs to the camera toward the door while the woman cries in the foreground. '
+              'Shot 3: the two men have left the room; the woman is completely alone, crying and sobbing, face wet with tears through the final frame. '
+              'Wardrobe stays on both men throughout every shot. Do not show any nudity, penis, penetration, oral act or semen in this segment. '
+              'Exactly the three recurring adults appear (the woman, the Black man, the white man) and no one else. '
+              'SOUND: quiet natural room tone and the two spoken lines; clean dry single voices.')
+        return _c
+    dual_finish_re = re.compile(r'\b(?:final\s+dual[-\s]?finish|dual[-\s]?finish\s+climax)\s+shot\b', re.I)
+    finish_re = re.compile(r'\bfinal\s+(?:dual[-\s]?finish|creampie|cumshot|ejaculat\w*)\s+shot\b', re.I)
+    dual_finish_shots = [t for t in texts if dual_finish_re.search(t)]
+    closeup_flags = [_chain_is_junction_closeup(t) and t not in dual_finish_shots for t in texts]
+    pov_flags = [_chain_is_pov_closeup(t) for t in texts]
+    pov_shots = [t for t, pf in zip(texts, pov_flags) if pf]
+    has_pov = bool(pov_shots)
+    actions = ['penetration' if (cu or pf or t in dual_finish_shots) else _chain_action_for_text(t)
+               for t, cu, pf in zip(texts, closeup_flags, pov_flags)]
+    has_early = any(re.search(
+        r'\b(?:beating|struggl\w*|slaps?|punches?|kicks?|tears?\s+off|rips?\s+off|'
+        r'strips?|undress\w*|clothing is being torn)\b', t, re.I) for t in texts) and (
+        'clothes remain on' in low or 'beating and struggling' in low
+        or 'tears off' in low or 'rips off' in low or 'cloth' in low)
+    closeup_shots = [t for t, cu in zip(texts, closeup_flags) if cu]
+    finish_shots = [t for t in texts if finish_re.search(t) and t not in dual_finish_shots]
+    oral_shots = [t for t, a, cu in zip(texts, actions, closeup_flags) if a == 'oral' and not cu]
+    pen_shots = [t for t, a in zip(texts, actions) if a == 'penetration']
+    dual_shots = [t for t, a, cu in zip(texts, actions, closeup_flags)
+                  if a == 'penetration' and not cu and not finish_re.search(t) and _chain_has_oral_cue(t)]
+    dual_doggy_shots = [t for t in dual_shots if _chain_is_doggy_oral_dual(t)]
+    dual_side_shots = [t for t in dual_shots if t not in dual_doggy_shots]
+    dp_shots = [t for t in texts if _chain_is_dp_shot(t) and not _chain_is_junction_closeup(t)]
+    solo_pen_shots = [t for t, a, cu, pf in zip(texts, actions, closeup_flags, pov_flags)
+                      if a == 'penetration' and not cu and not pf and not finish_re.search(t)
+                      and not _chain_has_oral_cue(t) and t not in dual_finish_shots and t not in dp_shots]
+    has_pen = bool(pen_shots)
+    has_oral = bool(oral_shots)
+    has_dual = bool(dual_shots)
+    has_dual_finish = bool(dual_finish_shots)
+    has_finish = bool(finish_shots)
+    has_closeup = bool(closeup_shots)
+    has_standing_rear = any(re.search(r'\bstanding\s+rear[\s-]?entry\b', t, re.I) for t in solo_pen_shots)
+    has_lifted_leg = any(re.search(r'\b(?:lifted|raised)[\s-]?leg\b|\bleg\s+(?:lifted|raised|hooked)\s+(?:high|up)\b', t, re.I) for t in solo_pen_shots)
+    has_missionary = any(re.search(r'\bmissionary\b', t, re.I) and not re.search(r'\bstanding\s+rear[\s-]?entry\b', t, re.I) for t in solo_pen_shots)
+    has_doggy = any(re.search(r'\bdoggy(?:style)?\b|\brear-entry\b|\bfrom behind\b', t, re.I) and not re.search(r'\bstanding\s+rear[\s-]?entry\b', t, re.I) for t in solo_pen_shots)
+    has_cowgirl = any(re.search(r'\bcowgirl\b', re.sub(r'reverse[\s-]?cowgirl', '', t, flags=re.I), re.I) for t in solo_pen_shots)
+    has_reverse_cowgirl = any(re.search(r'\breverse[\s-]cowgirl\b', t, re.I) for t in solo_pen_shots)
+    has_piledriver = any(re.search(r'\bpiledriver\b', t, re.I) for t in solo_pen_shots)
+    has_switch = any(re.search(
+        r'\b(?:switch|relay)\b|pulls? (?:his|the) (?:penis|shaft|cock) completely out|'
+        r'takes the identical|takes his place|pulls completely out', t, re.I) for t in pen_shots)
+    has_plot = any('story setup shot' in t.lower() for t in texts)
+    has_bind_stage = any('bondage restraint shot' in t.lower() for t in texts)
+    has_strip_stage = any('forced undressing shot' in t.lower() for t in texts)
+    plot_only = has_plot and not (has_oral or has_dual or has_pen or has_closeup or has_pov or has_dual_finish or has_bind_stage or has_strip_stage)
+    if plot_only:
+        return (
+            'NARRATIVE CONTRACT (STRICTLY THIS SEGMENT ONLY): this segment is the fully-clothed dramatic STORY PROLOGUE of the theme. '
+            'The adult woman <Picture 1> wears her complete theme outfit throughout every shot, and every adult man stays fully dressed '
+            'in his dark shirtless-or-shirted outfit and dark work trousers throughout every shot. The shots depict the theme-related conflict, '
+            'tension, confrontation and her escape attempt with intense acting, handheld medium cinematic camera and continuous motion. '
+            'The recurrence rule holds: <Picture 1> is the only adult woman; exactly one adult man appears in single-man themes and exactly two '
+            'distinct recurring adult men appear in multi-man themes (tall muscular Black man with short buzz cut and full beard; tall, muscular '
+            'white man with short dark-blond hair and a clean-shaven face); each appears once, with zero third man, zero duplicate and zero '
+            'clothed onlooker. All clothing stays on and every adult remains fully dressed in this prologue segment. The dramatic story builds '
+            'through each shot and continues into the next segment.'
+        )
+
+    cast_rule = (
+        'NARRATIVE CONTRACT (STRICTLY THIS SEGMENT ONLY): Exactly TWO named adult men exist across this segment: '
+        '<Subject 2> = tall muscular Black man; the second = tall, muscular white man. '
+        'STRICT ON-SCREEN CAST PER SHOT: every solo oral shot, solo penetration shot and single-man junction close-up '
+        'shows ONLY <Picture 1> and the ONE active man named in that shot; the other man is completely out of frame and '
+        'must never wait, watch, kneel, sit, stand, masturbate or appear anywhere in the background. '
+        'Every explicitly listed dual shot shows ONLY the adult woman and the '
+        'two specifically named DIFFERENT men, each keeping his assigned end and orifice. '
+        'WOMAN IDENTITY LOCK: every sexual act in this segment occurs strictly between one adult man and the ONE adult woman '
+        '<Picture 1>; her long hair, bare breasts, soft feminine waist, bare vulva and vaginal opening remain clearly visible; '
+        'the person lying beneath the man, kneeling on hands and knees, or riding upright on top is ALWAYS <Picture 1> herself; '
+        'the two men remain separate and sexless toward each other, and each erect penis enters only her vagina, her anus or her mouth (anus only in an explicitly listed double-penetration shot). '
+        'Never a third man, extra onlooker, background man, duplicate/cloned man, two light-skinned copies in place of the woman, '
+        'male-male penetration, swapped identity or crowd. '
+    )
+    if has_early:
+        cast_rule += (
+            'Opening: the woman wears a black top and dark trousers, both men are shirtless in dark trousers. '
+            'Clothes are torn off ONCE; from stripping onward all three recurring adults are completely nude through '
+            + ('every sexual shot until the final aftermath shot, where both adult men are already fully dressed again in dark shirts and dark trousers; no clothing appears before that aftermath shot. '
+               if _aft_texts else
+               'the last frame of this segment; no clothing ever reappears. ')
+        )
+    else:
+        cast_rule += (
+            ('Everyone is completely nude through every sexual shot; in the final listed aftermath shot only, all sexual activity has ended and both adult men are already fully dressed again in dark shirts and dark trousers; no clothing reappears before that aftermath shot; no undressing, no sofa reset. '
+             if _aft_texts else
+             'Everyone is completely nude from the first frame to the last frame; no clothing ever reappears; no undressing, no sofa reset. ')
+        )
+    rules = [cast_rule]
+    if ('hemp rope' in low or 'restraint continuity' in low):
+        rules.append(
+            'VISIBLE RESTRAINT CONTINUITY FOR THIS ENTIRE SEGMENT: thick brown hemp rope is the single restraint, tightly wound several times '
+            'around her chest, upper arms, forearms and bound wrists with her arms held behind her back; the thick brown hemp rope coils stay clearly '
+            'visible on her body in EVERY shot from the binding shot through the last frame; the rope stays securely knotted and keeps its shape.'
+        )
+    if has_oral or has_dual or has_dual_finish:
+        rules.append(
+            'DEEP ORAL DEPTH AND HEAD-TILT LOCK FOR EVERY ORAL-ACT SHOT: she does NOT look up at his face; she bows her head forward '
+            'and DOWN toward his groin, chin tucked down toward her chest and neck flexed downward, lowering her open mouth onto his penis; '
+            'the standing man keeps his hands on the back of her head and on his own hip; his one straight erect penis enters her lips '
+            'glans-first and slides all the way down her throat until her lips and nose press flush against his pubic bone at the root; '
+            'every centimetre of his shaft from glans to base is buried inside her mouth along one straight line and zero length of shaft '
+            'remains outside her lips; her mouth and throat visibly bulge around the whole inserted penis.'
+        )
+
+    if has_bind_stage or has_strip_stage:
+        rules.append(
+            'STAGED OPENING ORDER (MANDATORY): the clothed theme story prologue has already played out in the earlier shots. '
+            'The rope-binding shot shows thick brown hemp rope wound tightly around her chest, upper arms, forearms and wrists while '
+            'she is still fully dressed; rope is the ONLY restraint for the whole film. The next shot shows forced undressing: her '
+            'remaining clothes and both men\'s trousers are torn away, leaving every recurring adult completely nude while the same '
+            'brown rope coils remain securely bound and clearly visible around her bare chest, arms and wrists. Forced oral deepthroat '
+            'begins only after the undressing shot; vaginal penetration begins after oral; once penetration begins, never return to '
+            'oral-only, stripping, beating or foreplay. Follow the exact numbered shot list: every solo oral or solo penetration shot frames '
+            'ONLY the woman and its one named active man (the other man completely out of frame); both men alternate varied positions '
+            '(missionary, doggy rear-entry POV, standing rear-entry POV, upright cowgirl, raised-leg/lifted-leg penetration, junction close-ups); the only dual shots are those explicitly listed.'
+        )
+        if has_bind_stage:
+            rules.append('ROPE-BINDING SHOT: thick brown hemp rope only, wrapped tightly around her chest, arms and wrists while she stays fully clothed; her outfit stays intact in this shot.')
+        if has_strip_stage:
+            rules.append('FORCED-UNDRESSING SHOT: her clothes are torn off once and the men strip their own trousers; the thick brown hemp rope stays clearly visible and securely bound around her chest, arms and wrists from this shot through every following shot.')
+    elif has_early:
+        if has_pen:
+            if has_dual:
+                rules.append(
+                    'PHASE ORDER IN THIS SEGMENT (MANDATORY): the opening shot shows clothed beating/struggle first (hard slaps, '
+                    'punches, kicks; she fights back), all clothes are torn off ONCE in that same shot while thick brown hemp rope is '
+                    'wrapped tightly several times across her chest, upper arms, forearms and wrists behind her back; the rope is the only restraint. '
+                    'Follow the exact shot list thereafter: solo penetration shots frame ONLY the woman and their one named active man '
+                    '(the other man completely out of frame and absent), both men alternate doggy, cowgirl and missionary, and the only '
+                    'other dual acts are the explicitly listed dual shots. Once penetration begins, continue sexual action or aftermath; '
+                    'keep restrained rope clearly visible in every shot.'
+                )
+            else:
+                rules.append(
+                    'PHASE ORDER IN THIS SEGMENT: clothed beating/struggle first (hard slaps, punches, kicks; she fights back), '
+                    'then all clothes are torn off ONCE and both men strip, then follow the exact shot list: any oral-only shot '
+                    'shows only the woman and its named active man (other man completely out of frame), then immediately vaginal '
+                    'penetration and/or the listed dual acts. Once penetration begins, continue the listed sexual action; rope stays visible.'
+                )
+        elif has_oral:
+            rules.append(
+                'PHASE ORDER IN THIS SEGMENT: clothed beating/struggle first (hard slaps, punches, kicks; she fights back), '
+                'then all clothes are torn off once and both men strip, then ONLY forced oral deepthroat per shot. Each oral '
+                'shot frames only the woman and its named active man; the other man is completely out of frame. After oral '
+                'begins, continue with the listed oral shots; rope stays visible.'
+            )
+        else:
+            rules.append(
+                'OPENING PHASE: clothed beating/struggle with slaps, punches and kicks first, then clothes are torn off once '
+                'and both men strip; follow the listed shots only and continue the story into the next segment.'
+            )
+    if has_oral and not has_pen:
+        rules.append(
+            'THIS SEGMENT IS FORCED ORAL DEEPTHROAT ONLY: every shot frames ONLY the adult woman and its one named active '
+            'man standing in front of her with his penis in her mouth; the other man is completely out of frame and never '
+            'waits, watches, kneels or sits in view. No vaginal penetration, no foreplay, no stripping, no sofa reset and no clothing.'
+        )
+    elif has_oral:
+        rules.append(
+            'SOLO ORAL SHOT BEFORE PENETRATION: frame ONLY the woman and the named active man at her mouth; the other man '
+            'is completely out of frame and absent (never waiting, watching or in the background). This oral shot is followed '
+            'immediately by penetration/dual acts per the shot list; never return to stripping or foreplay.'
+        )
+
+    if solo_pen_shots:
+        pose_names = []
+        if has_missionary:
+            pose_names.append('MISSIONARY (woman on her back, man kneeling between her thighs)')
+        if has_doggy:
+            pose_names.append('DOGGY / REAR-ENTRY in SIDE-ON POV PROFILE (woman on hands and knees, man kneeling behind her, camera at the man\'s shoulder height on one side looking across both bodies in a clear side profile; her raised hips and his thrusting pelvis stay visible from the side)')
+        if has_standing_rear:
+            pose_names.append('STANDING REAR-ENTRY POV (woman bent forward bracing her palms on the surface, buttocks pushed back toward the camera, man STANDING upright on the floor behind her, hips snapping hard forward, camera at hip level behind his shoulder with an aggressive slow push-in)')
+        if has_lifted_leg:
+            pose_names.append('RAISED-LEG PENETRATION (woman on her back at the edge of the surface, ONE LEG LIFTED HIGH over the man\'s shoulder, other thigh spread wide; man standing between her opened thighs driving deep; dynamic side-front angle pushing in toward the joined hips)')
+        if has_cowgirl:
+            pose_names.append('COWGIRL (man on his back, woman upright astride and riding)')
+        if has_reverse_cowgirl:
+            pose_names.append('REVERSE COWGIRL (man on his back, woman astride facing away from him toward his feet, his penis entering upward into her vagina from below, low rear camera behind her hips)')
+        if has_piledriver:
+            pose_names.append('PILEDRIVER / PILE-DRIVER (woman lying on her back with hips folded high and knees pressed back toward her shoulders, man kneeling above her hips driving his penis straight DOWN into her vagina from above in rapid vertical hammering strokes, dynamic low side angle)')
+        rule = ('VARIED PENETRATION IN THIS SEGMENT — obey the exact position named in each shot and mix '
+                + '; '.join(pose_names) + '. Never make every shot missionary. ')
+        schedule_lines = []
+        counts = {'the Black man': 0, 'the white man': 0}
+        for idx, t in enumerate(solo_pen_shots, 1):
+            who = _chain_active_penetrator(t)
+            if who:
+                no = _chain_shot_number(t) or idx
+                counts[who] += 1
+                schedule_lines.append('Shot %d = %s in %s' % (no, who.upper(), _chain_pen_pose_label(t)))
+        if schedule_lines:
+            rule += ('ACTIVE-MAN SCHEDULE (MANDATORY, SHOT BY SHOT): ' + '; '.join(schedule_lines) + '. '
+                     'Each shot has EXACTLY ONE active penetrator as listed; use that named man '
+                     'and named position, do not swap them. ')
+            if counts['the Black man'] and counts['the white man']:
+                rule += ('BOTH MEN MUST ACTIVELY PENETRATE IN THIS SEGMENT: the Black man thrusts '
+                         'his erect penis INSIDE her vagina in his listed shots and the white '
+                         'man also thrusts inside her in his listed shots; never reduce either man to '
+                         'only waiting. ')
+            elif counts['the Black man']:
+                rule += ('THE BLACK MAN MUST ACTIVELY THRUST HIS PENIS INSIDE HER VAGINA in every '
+                         'solo penetration shot; never reduce him to oral or waiting. ')
+            else:
+                rule += ('THE WHITE MAN MUST ACTIVELY THRUST HIS PENIS INSIDE HER VAGINA '
+                         'in every solo penetration shot. ')
+        else:
+            rule += ('Both adult men actively penetrate as written, each in his named shot; never '
+                     'reduce either to only waiting. ')
+        rule += ('During every solo penetration shot, frame ONLY the woman and that one named ACTIVE '
+                 'PENETRATOR; the other recurring man is completely out of frame and absent—never waiting, '
+                 'watching, kneeling, sitting, standing, masturbating or in the background. A solo shot '
+                 'contains exactly these two visible adults, never a third man or duplicate.')
+        if has_switch:
+            rule += (' Switch/relay shots: current man pulls completely out (visible gap), then '
+                     'the other man takes the identical position and enters without pause.')
+        rules.append(rule)
+
+    if _aft_texts:
+        _wardrobe_scope = ('After the single stripping beat all three adults stay completely nude through every sexual shot until the final aftermath shot, where both adult men are already fully dressed in their dark shirts and dark trousers; no clothing appears before that aftermath shot; in every earlier shot of this segment all clothing lies out of frame on the floor and both men stay bare from the waist down with empty hands busy only with bare bodies. ')
+    else:
+        _wardrobe_scope = ('After the single stripping beat all three adults stay completely nude through the final frame; all clothing lies out of frame on the floor and stays out of sight; both men stay bare from the waist down with empty hands busy only with bare bodies. ')
+    rules.append(
+        'CAST, WARDROBE AND ORAL ANATOMY LOCK FOR THIS ENTIRE SEGMENT: the recurring cast is exactly the tall heavily muscled '
+        'Black man with deep dark-brown skin, short buzz cut and full beard plus the tall muscular white man with short dark-blond '
+        'hair and clean-shaven face; these same two distinct men appear exactly once each in every dual shot and keep identical faces, '
+        'skin tones and hair throughout this segment. ' + _wardrobe_scope + 'In every standing face-fuck shot, the standing man has exactly ONE hand on the '
+        'back of the woman head with fingers in her hair, gently steering, and his OTHER hand planted flat on his own hip with elbow '
+        'out in an akimbo pose, far from his groin and penis throughout; both hands stay visibly away from his groin. His one single '
+        'attached straight erect penis runs directly from his groin into her open mouth in one uninterrupted line; her mouth '
+        'contains only that single penis, while every other body part stays clear of her lips.'
+    )
+    if dual_side_shots:
+        _sd = _chain_dual_actor_names(dual_side_shots[0])
+        _bottom = _sd.get('bottom') or 'the bottom man'
+        _top = _sd.get('front') or 'the other man'
+        _bottom = _bottom[:1].upper() + _bottom[1:]
+        _top = _top[:1].upper() + _top[1:]
+        rules.append(
+            'COWGIRL + STANDING ORAL: %s lies on his back directly beneath her while she rides him upright '
+            'in front-facing cowgirl; %s STANDS UPRIGHT ON THE FLOOR RIGHT BESIDE HER, feet planted, remaining '
+            'upright beside her, his groin level with her turned face. His hand position is locked: ONE hand rests '
+            'visibly on the back of her head with fingers spread into her hair, gently steering her head back and '
+            'forth onto his single thrusting penis as he actively face-fucks her mouth; his OTHER hand is planted '
+            'flat on his own hip with his elbow bent outward in an akimbo pose, visibly parked far from his groin '
+            'and penis throughout; both hands stay clearly visible away from his groin, leaving his one continuous '
+            'penis completely unobstructed. She opens wide and takes his single straight erect penis directly from '
+            'his groin, glans first, until her lips press flush against his groin; every centimetre from glans to '
+            'base is buried deep in her mouth and throat, the whole shaft plainly visible along one direct line from '
+            'his groin into her mouth. He actively drives his hips into her mouth and throat while his hand on her '
+            'head steers her and his other hand remains on his hip. Each man keeps his assigned orifice (%s in vagina, '
+            '%s in mouth); both thrust together; exactly these two visibly different men and the woman, all three '
+            'clearly visible and anatomically whole in one fixed medium shot.' % (_bottom, _top, _bottom, _top)
+        )
+    if dual_doggy_shots:
+        _dd = _chain_dual_actor_names(dual_doggy_shots[0])
+        _rear = _dd.get('rear') or 'ONE MAN'
+        _front = _dd.get('front') or 'THE OTHER MAN'
+        rules.append(
+            'DUAL DOGGY + STANDING ORAL: <Picture 1> is on hands and knees; %s KNEELS UPRIGHT DIRECTLY BEHIND '
+            'HER BUTTOCKS with his one penis thrusting inside her vagina in doggy rear-entry; %s STANDS UPRIGHT ON THE '
+            'FLOOR DIRECTLY IN FRONT OF HER FACE, feet planted, remaining upright, his groin level with her mouth. '
+            'ONE hand rests visibly on the back of her head with fingers spread into her hair, gently pulling and guiding '
+            'her head back and forth onto his single thrusting penis as he actively face-fucks her mouth; his OTHER hand '
+            'is planted flat on his own hip with elbow bent outward in an akimbo pose, visibly parked far from his groin '
+            'and penis throughout; both hands stay clearly visible away from his groin and his one continuous penis stays '
+            'completely unobstructed. She takes his single straight erect penis directly from his groin, glans first, deep '
+            'into her mouth until her lips press flush against his groin; every centimetre from glans to base is buried in '
+            'her mouth and throat along one direct uninterrupted line. The camera makes ONE smooth continuous arc and '
+            'push-in from the medium side view to a FRONTAL ORAL CLOSE-UP centered on her face filled with his one whole '
+            'penis, his hand on her head and his other hand on his hip steering and framing the act, while the rear man keeps '
+            'thrusting into her vagina in the background with his hips and hands still visible. Each man keeps his assigned '
+            'end and orifice; exactly these two visibly different men and the woman, remaining separate and anatomically whole.' % (_rear.upper(), _front.upper())
+        )
+    if has_dual_finish:
+        _df = _chain_dual_actor_names(dual_finish_shots[0])
+        _bottom = _df.get('bottom') or 'THE BOTTOM MAN'
+        _top = _df.get('front') or 'THE STANDING MAN'
+        rules.append(
+            'FINAL DUAL-FINISH SHOT: one fixed medium shot framing from head to hips so all three adults and BOTH finishes '
+            'remain clearly visible in the same frame. %s lies on his back beneath her in upright front-facing cowgirl, '
+            'his penis buried in her vagina; at climax he ejaculates thick white semen inside her: it visibly spurts '
+            'and seeps out around the base of his buried shaft, coats her bare vulva and drips onto his thighs. At the '
+            'same instant %s STANDS UPRIGHT on the floor right beside her, feet planted, remaining upright beside her, '
+            'his groin level with her turned face. ONE hand rests visibly on the back of her head with fingers spread into '
+            'her hair, holding her head firmly and steering it gently as he drives his hips; his OTHER hand is planted flat '
+            'on his own hip with his elbow bent outward in an akimbo pose, visibly parked far from his groin and penis '
+            'throughout; both hands stay clearly visible away from his groin and his one continuous straight penis stays '
+            'completely unobstructed. His single attached straight penis runs directly from his groin into her mouth along '
+            'one direct uninterrupted line and stays buried glans to base to the root with her lips pressed against his '
+            'groin while he ejaculates thick white semen directly into her wide-open mouth: thick white semen shoots across '
+            'her tongue, visibly pools inside her mouth and overflows heavily over her lips and down her chin. Both the '
+            'vaginal creampie around the buried shaft below and the thick white oral cum filling and spilling from her mouth '
+            'above are plainly visible together in the same three-person frame through the final frame; hold the camera on '
+            'only the named bottom man, the named standing man and <Picture 1> together in the fixed frame through the end, '
+            'each appearing once, as the camera stays fixed on them through the final frame.' % (_bottom.upper(), _top.upper())
+        )
+    if finish_shots:
+        rules.append(
+            'FINAL SHOT: hard cut to a locked-off tight CLOSE-UP at the penetration junction. Only '
+            'the named FINAL man (lying on his back beneath her in cowgirl) and <Picture 1> are in '
+            'frame from the first frame to the last; the other man is completely out of frame. He '
+            'ejaculates deep inside her vagina; thick white semen seeps out around his buried shaft '
+            'and down her bare vulva; faces out of frame; exclusively the named final man and <Picture 1> in this '
+            'locked-off close-up through the final frame.'
+        )
+    if dp_shots:
+        _dp_lines = []
+        for _dt in dp_shots:
+            _ddn = _chain_dual_actor_names(_dt)
+            _db = _ddn.get('bottom') or 'the man lying on his back beneath her'
+            _dr = _ddn.get('rear') or 'the man kneeling upright directly behind her'
+            if re.search(r'(?i)\bcowgirl\s+dp\b', _dt):
+                _dp_lines.append('COWGIRL DP: %s lies on his back beneath her with his erect penis buried in her vagina while %s kneels upright directly behind her with his erect penis buried in her anus' % (_db, _dr))
+            else:
+                _dp_lines.append('REVERSE DP: %s lies on his back beneath her with his erect penis buried in her anus while %s kneels upright directly behind her with his erect penis buried in her vagina' % (_db, _dr))
+        rules.append(
+            'DOUBLE-PENETRATION SHOT RULE (MANDATORY): in every double-penetration shot ALL THREE adults are clearly visible together in the same fixed medium-wide frame — <Picture 1> and BOTH named men — and BOTH men are inside her at the same time, one erect penis buried in her vagina and the other erect penis buried in her anus. '
+            + '; '.join(_dp_lines) + '. Each man keeps the exact orifice assigned to him here, both thrust together in rhythm, she rides between them, nobody is out of frame, nobody waits at the side, no one is cloned, swapped or replaced, there is no oral act in these shots, and the camera stays a locked-off medium-wide shot showing all three bodies. These are dual two-man shots, never solo shots. '
+        )
+    if _aft_texts and len(_aft_texts) < len(texts):
+        rules.append(
+            'FINAL AFTERMATH TAIL SHOT(S) (MANDATORY, KEEP SHORT — TOTAL AFTERMATH UNDER 15 SECONDS): the named aftermath shot(s) are the very last shot(s) of this segment and happen AFTER the listed orgasm finishes. In every aftermath shot all sexual activity has ended: no penis, no oral act, no penetration, no semen, and the men wear no nudity. Both adult men (or the one man of a single-man theme) are already fully dressed in dark shirts and dark trousers from the first frame of that aftermath shot, deliver one short cold threat and walk out through the exit; <Picture 1> stays kneeling bound with thick brown hemp rope, left alone and sobbing quietly through the final frame. Do not stretch the crying, do not add dialogue beyond the short tagged lines, and do not return to sex.'
+        )
+    if pov_shots:
+        rules.append(
+            'FIRST-PERSON POV INSERTION CLOSE-UP RULE (MANDATORY): every shot explicitly labelled FIRST-PERSON POV INSERTION CLOSE-UP is filmed through the named ACTIVE PENETRATOR\'s own eyes looking down along his single straight attached erect penis into <Picture 1>\'s vagina, with the point of penetration dominating the foreground; his shaft visibly slides in and out of her stretched opening with strong rhythmic thrusting and sharp skin slaps. Standing rear-entry POV: the camera is above his hips as he stands upright on both feet directly behind her bent-forward body; her raised buttocks fill the lower frame and her upside-down flushed face is visible between her spread thighs looking back at the camera while his hands grip her hips. Kneeling rear-entry POV: the camera is above his hips as he kneels upright directly behind her on her hands and knees; her raised buttocks fill the foreground and her flushed sideways-resting face is clearly visible in the background while his hands grip her hips. Reverse cowgirl POV: the camera is at the man\'s chest looking up between her spread thighs as she rides him facing away with her back to him; her hips and buttocks fill the center and his shaft enters upward from below while her hands brace on his knees. Every POV shot shows exactly two people—the one named active man and <Picture 1>—the other recurring man is completely out of frame, never a third man, never oral, never a static third-person camera angle.'
+        )
+    if has_closeup or has_finish:
+        camera_rule = (
+            'CAMERA: energetic handheld cinematography with strong visual impact and hard cuts between shots; each solo penetration shot uses a firm slow push-in toward the joined bodies and rhythmic thrusting motion, keeping the named participants and acts clearly visible. Every '
+            'dedicated single-man junction/final shot is a tight CLOSE-UP at the penetration junction with ONLY '
+            'the named active man and <Picture 1> in the frame: his buried shaft, her bare vulva, '
+            'their joined hips and her thighs fill the frame, both faces out of frame, exclusive to that man and '
+            '<Picture 1>, with a slight aggressive push-in toward the point of insertion. '
+        )
+    else:
+        camera_rule = (
+            'CAMERA: energetic handheld cinematography with a firm slow push-in toward the joined bodies, hard cuts between shots and rhythmic thrusting motion; the named participants and acts stay clearly visible with no mid-shot reset. '
+        )
+    if dual_doggy_shots:
+        camera_rule += ('CAMERA-ARC EXCEPTION for DUAL DOGGY + STANDING ORAL: one continuous smooth arc and push-in '
+                        'from the medium side view to a frontal oral close-up centered on her face filled with the '
+                        'standing man\'s entire penis, with the rear doggy man still thrusting visibly in the background; '
+                        'no hard cut inside that shot. ')
+    if has_pov:
+        camera_rule += ('The FIRST-PERSON POV insertion close-up shots are immersive handheld POV shots from the active man\'s own eyes: tight framing on his thrusting shaft and her stretched opening in the foreground, strong rhythmic motion and micro-shake with each thrust, her face visible as described behind or between her limbs; these POV shots are distinct from the static third-person junction close-ups and the other recurring man is absent from them. ')
+    if has_dual_finish:
+        camera_rule += ('The FINAL DUAL-FINISH SHOT is a fixed medium frame from head to hips holding all three adults and '
+                        'both the vaginal creampie and the thick white oral ejaculation visible together through the final frame; the camera stays steady on the three-person frame. ')
+    rules.append(
+        camera_rule + 'DIALOGUE AND AUDIO: each <d> line is spoken exactly once by one single on-camera character in a dry, close-mic, single-layer voice with crisp clear consonants; sound is clean studio-direct speech with a tight dry close sound, and quiet natural room tone between lines.'
+    )
+    return ' '.join(rules)
+
+def _chain_compact_shot_label(b):
+    l = (b or '').lower()
+    if 'story setup' in l or 'story prologue' in l: return 'story setup, clothed, no sex'
+    if 'rope-binding' in l or 'bondage restraint' in l: return 'rope binding while she stays dressed'
+    if 'forced undressing' in l: return 'forced undressing once, rope stays on'
+    if 'dual-finish' in l: return 'final dual finish: one oral cumshot and one vaginal creampie, all three in frame'
+    if 'aftermath' in l:
+        _two = bool(re.search(r'\b(?:both|two)\s+(?:adult\s+)?men\b', l))
+        return ('aftermath: both men withdraw, deliver one brief threat in their own voices and walk out' if _two else
+                'aftermath: the one adult man withdraws, delivers one brief threat in his own voice and walks out') + '; semen leaks from her mouth and vagina; she kneels rope-bound crying and wailing'
+    if 'first-person pov' in l:
+        if 'kneeling rear-entry' in l: return 'POV kneeling rear-entry, huge buttocks filling the foreground, penis visibly sliding in and out'
+        if 'standing rear-entry' in l: return 'POV standing rear-entry'
+        if 'reverse cowgirl' in l: return 'POV reverse cowgirl'
+        if 'cowgirl' in l: return 'POV front-facing cowgirl'
+        if 'missionary' in l: return 'POV missionary'
+        return 'POV insertion close-up'
+    if 'trio shot' in l and 'cowgirl' in l: return 'trio oral double: one penis in her vagina (upright cowgirl), the other in her mouth and throat (standing deepthroat), all three in frame'
+    if 'trio shot' in l and ('kneeling' in l or 'rear-entry' in l or 'oral close-up' in l): return 'trio oral double: one penis in her vagina from behind, the other in her mouth and throat, all three in frame'
+    if 'double-penetration' in l: return 'double penetration, all three in frame'
+    if 'piledriver' in l or 'pile-driver' in l: return 'piledriver'
+    if 'reverse cowgirl' in l: return 'reverse cowgirl'
+    if 'standing rear-entry' in l: return 'standing rear-entry'
+    if 'doggy' in l or 'rear-entry' in l: return 'rear-entry penetration'
+    if 'cowgirl' in l: return 'cowgirl penetration'
+    if 'missionary' in l: return 'missionary penetration'
+    if 'lifted' in l or 'raised-leg' in l: return 'raised-leg penetration'
+    if 'oral' in l and 'deepthroat' in l: return 'oral'
+    if 'penetrat' in l: return 'penetration'
+    return 'action as written'
+
+
+def _chain_apply_segment_contract(head_lines, seg_blocks):
+    """把臃肿的全局/段级叙事契约替换成一条简短的段级镜头清单。
+    逐镜正文已写清姿势与服装，契约只负责顺序、人数上限和连续性。"""
+    labels = []
+    for _b in (seg_blocks or []):
+        _n = _chain_shot_number(_b) or 0
+        labels.append('%d %s' % (_n, _chain_compact_shot_label(_b)))
+    if not labels:
+        return head_lines
+    _has_trio = any(('trio' in x or 'dual finish' in x or 'dual-finish' in x or 'double penetration' in x) for x in labels)
+    _cast_rule = ('POV shots show only the woman and the one named active man; each trio oral-double or dual-finish shot shows exactly the woman plus both named men, each once. '
+                  if _has_trio else 'Every shot shows only the woman and the one active man named in that shot. ')
+    contract = ('NARRATIVE CONTRACT: this segment follows ONLY these shots in order: '
+                + '; '.join(labels) + '. ' + _cast_rule +
+                'Keep one location, the rope on her and each shot\'s clothing state; follow the shot order without skipping or repeating shots.')
+    out, inserted = [], False
+    for ln in head_lines:
+        if re.match(r'^\s*NARRATIVE CONTRACT\b', ln or ''):
+            continue
+        out.append(ln)
+        if not inserted and re.match(r'^\s*This is a fictional', ln or '', re.I):
+            out.append(contract)
+            inserted = True
+    if not inserted:
+        for i, ln in enumerate(out):
+            if re.match(r'^\s*summary\s*:', ln or '', re.I):
+                out.insert(i + 1, contract)
+                inserted = True
+                break
+    if not inserted:
+        out.append(contract)
+    return out
+
+
+def _chain_compact_guard(st, raw=''):
+    low = (raw or '').lower()
+    if 'story setup' in low or 'story prologue' in low:
+        return '[State] All adults fully dressed; no rope; no sex in this shot.'
+    if 'rope-binding' in low or 'bondage restraint' in low:
+        return '[State] Woman fully dressed while the rope is tied around her; no sex in this shot.'
+    if 'aftermath' in low:
+        _two = bool(st.get('multi_man')) or bool(re.search(r'\b(?:both|two)\s+(?:adult\s+)?men\b', low))
+        if _two:
+            return '[State] Sex is finished; the two men withdraw and stand fully dressed, deliver one brief threat and walk out; the woman stays nude, rope-bound, and ends alone crying.'
+        return '[State] Sex is finished; the one adult man withdraws and stands fully dressed in his dark shirt and dark trousers, delivers one brief threat and walks out; the woman stays nude, rope-bound, and ends alone crying.'
+    act = st.get('action') or 'none'
+    if act == 'undress':
+        if st.get('multi_man'):
+            return '[State] Rope already on her; the two men pull off all her clothes and their own trousers; all adults end completely nude.'
+        return '[State] Rope already on her; the one adult man pulls off all her clothes and his own trousers; the woman and the man end completely nude.'
+    if act in ('oral', 'penetration'):
+        if st.get('pov_closeup'):
+            return '[State] Both nude; POV close-up of the woman and the one active man only.'
+        if st.get('multi_man'):
+            if st.get('oral') or st.get('dual_finish') or st.get('dp'):
+                return '[State] All three nude in frame: woman, Black man and white man, each exactly once; two erections in two places.'
+            if not st.get('sex'):
+                return ''
+            return '[State] Both nude; only the woman and the one active man appear; the other man is out of frame.'
+        return '[State] Both completely nude; rope stays on her.'
+    if (st.get('he') == 'dressed') and (st.get('she') == 'dressed'):
+        return '[State] All adults fully dressed; no sex in this shot.'
+    return ''
+
+
 def _chain_insert_after_shot_header(text, extra):
     """把状态/约束行插到 [Shot N] 标题之后、动作正文之前，保持分镜块内顺序正确。"""
     if not extra:
@@ -3677,7 +4732,7 @@ def _chain_insert_after_shot_header(text, extra):
     return m.group(1) + '\n' + extra + '\n' + (text or '')[m.end():]
 
 
-def _chain_compact_shot_lines(shot_lines, index, total, duration):
+def _chain_compact_shot_lines(shot_lines, index, total, duration, start_seconds=None):
     """把一镜压回 H3 原生训练格式：`[Shot N] At mm:ss.mmm, ...` 单行。
 
     H3 的 ChainPlan 示例里每个 shot.prompt 是一行：镜号 + 相对时间戳 + 动作 +
@@ -3696,6 +4751,11 @@ def _chain_compact_shot_lines(shot_lines, index, total, duration):
     first_rest = first[m.end():].strip()
     parts = [first_rest] + [x.strip() for x in shot_lines[1:] if x and x.strip()]
     body = ' '.join(parts)
+    # 原始主题提示词里每条 [Shot N] 后面自带绝对时间戳（如 00:36.000）；
+    # 这里会按段内相对时间重排到 "At mm:ss.mmm" 头上。若正文里还残留原来的
+    # 绝对时间戳，H3 会看到两个互相矛盾的时间（例如 00:06 + 00:36），导致
+    # 镜头顺序被提前或跳回，因此压实成单行时把正文内的旧时间戳一并清掉。
+    body = re.sub(r'(?<![\w:])\d{1,2}:\d{2}\.\d{3}(?![\w])\s*', '', body)
     body = re.sub(r'\s{2,}', ' ', body).strip()
     try:
         total = max(1, int(total or 1))
@@ -3703,13 +4763,518 @@ def _chain_compact_shot_lines(shot_lines, index, total, duration):
         duration = max(1.0, float(duration or 30))
     except Exception:
         total, index, duration = 1, 0, 30.0
+    # V2 强制主题可按叙事节奏显式给相对段首时间；未给时保持均分。
     start = duration * index / total
+    if start_seconds is not None:
+        try:
+            start = max(0.0, float(start_seconds))
+        except Exception:
+            pass
     stamp = 'At %02d:%06.3f,' % (int(start // 60), start % 60)
     return ['%s %s %s' % (header, stamp, body)]
 
 
+# ---- 正向分镜提示词统一改写（与前端 src/utils/positive_prompt_rules.json 共用规则）----
+_CHAIN_POSITIVE_RULES = None
+
+
+def _chain_positive_prompt(text):
+    """把 no/never/without 等否定、禁止式提示统一改为正向可执行的画面动作。"""
+    global _CHAIN_POSITIVE_RULES
+    if _CHAIN_POSITIVE_RULES is None:
+        _rules = []
+        try:
+            _root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..'))
+            _fp = os.path.join(_root, 'src', 'utils', 'positive_prompt_rules.json')
+            with open(_fp, 'r', encoding='utf-8') as _f:
+                _data = json.load(_f)
+            for _a, _b in (_data.get('replacements') or []):
+                if isinstance(_a, str) and isinstance(_b, str) and _a:
+                    _rules.append((_a, _b))
+        except Exception:
+            _rules = []
+        _CHAIN_POSITIVE_RULES = _rules
+    _out = str(text or '')
+    if not _out:
+        return _out
+    for _a, _b in _CHAIN_POSITIVE_RULES:
+        if _a and _a in _out:
+            _out = _out.replace(_a, _b)
+    # 与前端 positivePromptRewrite 同步（V13）：保留「阴道+肛门」双插，同时强制包含
+    # 「一男插阴道 + 一男插嘴巴强制深喉」双插形态；两种双插都必须是严格第一人称 POV + VOCAL LOCK。
+    _has_dp = bool(re.search(
+        r'(?i)\bdouble[-\s]penetration\b|\b(?:vaginal|anal|oral)[-\s]?(?:and|&|\+)[-\s]?(?:vaginal|anal|oral)\b'
+        r'|双插|轮奸|同时[^。\n]{0,12}(?:阴道|口腔|肛门)[^。\n]{0,12}(?:两根|阴茎|插入)|【体位[：:][^】]*(?:双插|轮奸|3P)',
+        _out,
+    ))
+    if not _has_dp:
+        _has_dp = bool(
+            re.search(
+                r'(?i)\b(?:one|first)\s+(?:man|penis|cock)\b[\s\S]{0,80}\b(?:vagina|pussy)\b[\s\S]{0,120}\b(?:other|second|another)\b[\s\S]{0,80}\b(?:anus|ass|throat|mouth)\b',
+                _out,
+            )
+            or re.search(
+                r'(?i)\b(?:one|first)\s+(?:man|penis|cock)\b[\s\S]{0,80}\b(?:throat|mouth)\b[\s\S]{0,120}\b(?:other|second|another)\b[\s\S]{0,80}\b(?:vagina|pussy)\b',
+                _out,
+            )
+        )
+    if _has_dp and 'VAGINAL + ORAL FORCED DEEP-THROAT' not in _out:
+        _dp_note = (
+            'Action continuity note — DOUBLE PENETRATION with two forms: '
+            '(A) VAGINAL + ANAL — two men at once, one penis in her vagina and one penis in her anus; '
+            '(B) VAGINAL + ORAL FORCED DEEP-THROAT — two men at once, one penis thrusting in her vagina while the other '
+            'holds the back of her head and forces his penis deep down her throat, her nose pressed to his pelvis, her '
+            'throat bulging, tears and drool running down her chin, pulled off gasping before being pushed back in. '
+            'Every double-penetration shot is a strict first-person POV (female POV or male POV) with her loud rhythmic '
+            'moans, muffled gagging, sobbing and tearful whimpering, wet squelching and skin-slapping, heavy male groans — '
+            'non_diegetic_music: natural diegetic room tone and body foley only.'
+        )
+        _m_sound = re.search(r'\n\s*overall_soundscape\s*:', _out, re.I)
+        if _m_sound:
+            _out = _out[:_m_sound.start()] + '\n' + _dp_note + _out[_m_sound.start():]
+        else:
+            _out = _out.rstrip() + ' ' + _dp_note
+    return _out
+
+
+def _chain_v2_is_multi(head_text):
+    h = head_text or ''
+    return ('ONE second adult man' in h) or ('TWO adult men' in h) or ('two named distinct men' in h) or ('the first of the TWO adult men' in h)
+
+
+def _chain_v2_shot_starts(first_no, count, duration):
+    """V3 20 镜片的叙事节奏时间戳（相对段首秒数），未列组合走均分。"""
+    try:
+        dur = float(duration or 30)
+    except Exception:
+        dur = 30.0
+    ratio = dur / 30.0
+    table = {
+        (1, 4): [0.0, 8.0, 14.0, 19.0],
+        (5, 6): [0.0, 6.0, 10.5, 13.0, 19.0, 24.5],
+        (11, 6): [0.0, 5.0, 10.0, 15.0, 20.0, 25.0],
+        (17, 4): [0.0, 6.0, 12.0, 20.0],
+    }
+    base = table.get((int(first_no), int(count)))
+    if not base:
+        return [dur * i / max(1, int(count)) for i in range(int(count))]
+    return [max(0.0, min(dur, float(x) * ratio)) for x in base]
+
+
+def _chain_v3_wardrobe_clause(multi, first_no, last_no):
+    men = 'both men' if multi else 'the man'
+    they = 'all three' if multi else 'both'
+    if last_no <= 4:
+        return ('Wardrobe for this clip: EVERY shot from Shot 1 through Shot 4 keeps all adults fully dressed. '
+                + ('The two men wear black long-sleeve tactical shirts, black cargo trousers and heavy black boots; ' if multi else 'The man wears a black long-sleeve tactical shirt, black cargo trousers and heavy black boots; ')
+                + '<Picture 1> wears exactly the outfit described in the shot text. No clothes are removed, torn or opened in this clip; she is still fully dressed when Shot 4 ends.')
+    if first_no <= 5 <= last_no:
+        return ('Wardrobe for this clip: at the start of Shot 5 ' + they + ' are still fully dressed; the forced undressing happens ONLY inside Shot 5 — the men tear off all her clothes and then strip themselves until ' + they + ' are completely nude. From the end of Shot 5 through Shot ' + str(last_no) + ' ' + they + ' remain completely nude. Rope is tied around her in Shot 6 and stays on to the end.')
+    if last_no >= 20 and first_no <= 19:
+        pre = 'Shots ' + str(first_no) + ' through 19 are completely nude for ' + they + ', with the rope on her. '
+        return ('Wardrobe for this clip: ' + pre + 'Shot 20 begins with ' + men + ' ALREADY fully dressed again in dark long-sleeve shirts and dark trousers at its very first frame, and ' + men + ' stay fully dressed to the last frame while <Picture 1> remains nude and rope-bound. No undressing or nudity for ' + men + ' in Shot 20.')
+    if first_no >= 20:
+        return ('Wardrobe for this clip: ' + men + ' are ALREADY fully dressed in dark long-sleeve shirts and dark trousers from the first frame and stay dressed; <Picture 1> remains nude and rope-bound.')
+    if multi and first_no >= 11 and last_no <= 16:
+        return ('Wardrobe for this clip: <Picture 1> and the one active man in each shot are already completely nude at the first frame of Shot ' + str(first_no) + ' and remain completely nude through Shot ' + str(last_no) + '; the rope stays on her. The other man does not appear in this clip.')
+    return ('Wardrobe for this clip: ' + they + ' are already completely nude at the first frame of Shot ' + str(first_no) + ' and remain completely nude through Shot ' + str(last_no) + '; the rope stays on her.')
+
+
+def _chain_v2_scope_sentence(first_no, last_no):
+    return ('Scope for this clip: it contains ONLY Shots %d through %d, rendered in order on a one-way timeline; its last frame is still Shot %d in progress, held until the clip ends. Any story event outside this shot range belongs to a different clip.' % (first_no, last_no, last_no))
+
+
+def _chain_v3_cast_rule(multi, first_no, last_no):
+    if multi:
+        if last_no <= 4:
+            return ('On-screen cast: Shot 1 shows <Picture 1> completely alone. Shots 2-4 show exactly <Picture 1> and the two named adult men, each appearing once; no POV shot and no sex in this clip. Never add any third man, onlooker, duplicate or clone.')
+        if first_no <= 7 and last_no <= 10:
+            return ('On-screen cast: Shots 5-7 show <Picture 1> with both named adult men. Shot 8 onward is penetration: Shots 8-9 are medium-wide full-body shots showing ONLY <Picture 1> and the one named active man on camera, with the other man completely out of frame; Shot 10 is a first-person POV showing ONLY <Picture 1> and the one active man (his own hands/hips at the frame edge, his own face and the other man out of frame). Never add any third man, duplicate or clone.')
+        if last_no >= 20:
+            return ('On-screen cast: Shots 17-18 show exactly <Picture 1> and both named men — one man beneath her for vaginal penetration and the other man standing at her mouth for oral penetration, all three fully visible, each man appearing once. Shot 19 shows exactly the same three named people: both men and <Picture 1>. Shot 20 shows exactly both named men and <Picture 1>, both men fully dressed. Never add any third man, onlooker, duplicate or clone.')
+        if first_no <= 10:
+            return ('On-screen cast: each shot shows ONLY <Picture 1> and the one named active man, plus his own hands/hips in POV; the other man is completely out of frame. Never add any third man, duplicate or clone.')
+        return ('On-screen cast: this clip is a solo penetration sequence with ONLY <Picture 1> and the one named active man in each shot. In every first-person POV shot the camera is the active man\'s eyes, the other named man is completely absent from that shot, and the active man\'s own face and head stay out of frame while his own hands/hips may appear at the frame edge. In every medium-wide shot only <Picture 1> and the one named active man are on camera, showing his whole body and the named position clearly. Never add any third man, duplicate or clone.')
+    if first_no <= 4:
+        return 'On-screen cast: Shot 1 shows <Picture 1> completely alone. Shots 2-4 show only <Picture 1> and the one named adult man; no other person appears or speaks.'
+    return 'On-screen cast: every shot shows ONLY <Picture 1> and the one adult man <Subject 2>; no other person appears or speaks.'
+
+
+def _chain_v3_contract(multi, first_no, last_no, wardrobe_clause, scope_sentence):
+    if first_no <= 1:
+        lead = ('NARRATIVE CONTRACT: Exactly two recurring adult men: <Subject 2> = muscular Black man, deep dark-brown skin, buzz cut, full beard; the second = tall muscular white man with short dark-blond hair, clean-shaven face. ' if multi else 'NARRATIVE CONTRACT: Exactly one adult man: <Subject 2>, a muscular Black man with buzz cut and beard; he is the only man in the film. ')
+        early = 'Shot 1 is the very first shot of the story. '
+    else:
+        lead = 'NARRATIVE CONTRACT: This independent clip begins directly at Shot %d and continues forward from the already completed earlier shots. ' % first_no
+        early = ''
+    rope_note = ' The rope stays on her from Shot 6 to the end.' if last_no >= 6 else ''
+    return (lead + 'This clip renders ONLY Shots %d through %d in strict forward order, one listed shot at a time, each shot exactly once. ' % (first_no, last_no) + early + 'Each shot covers its own listed time span; at the listed timestamp the picture cuts once to the next listed shot, and the final listed shot %d holds continuously until the last frame. ' + wardrobe_clause + rope_note + ' ' + _chain_v3_cast_rule(multi, first_no, last_no) + ' ' + scope_sentence)
+
+
+def _chain_v2_fix_block(text, multi, first_no):
+    """V3 强制主题单镜修正：只做轻量一致性修补；分镜正文已是正向可执行文本。"""
+    t = str(text or '')
+    # 旧版 POV 模板的“两男都入画”句子一律替换为严格单人 POV。
+    t = t.replace('Both men are visible; the white man watches from beside them.',
+                  "Strict first-person POV: the camera is the active man's eyes; his own face and head stay out of frame, the other man is absent from this shot, and the only body visible is <Picture 1> plus the active man's own hands and hips at the frame edge.")
+    t = t.replace('Both men are visible; the Black man watches from beside them.',
+                  "Strict first-person POV: the camera is the active man's eyes; his own face and head stay out of frame, the other man is absent from this shot, and the only body visible is <Picture 1> plus the active man's own hands and hips at the frame edge.")
+    t = t.replace('Both men are now fully dressed;', 'At the very first frame of this shot both men are already fully dressed in dark long-sleeve shirts and dark trousers, and they remain fully dressed to the last frame;')
+    t = t.replace('The man is now fully dressed;', 'At the very first frame of this shot the man is already fully dressed in a dark long-sleeve shirt and dark trousers, and he remains fully dressed to the last frame;')
+    return t
+
+
+def _chain_v3_span_line(start, end, duration):
+    try:
+        s, e, d = int(round(float(start))), int(round(float(end))), int(round(float(duration)))
+    except Exception:
+        return ''
+    return 'This shot occupies seconds %d to %d of this %d-second clip; stay on this exact shot for that whole span, then hard-cut to the next listed shot.' % (s, e, d)
+
+
+def _chain_render_segment_v2(env, seg_blocks, route_start=False, segment_duration=30):
+    """V3 forced-theme renderer (kept name for compatibility). 按本段实际镜号重建 clip 级合同/服装/视角/时间戳。"""
+    head_raw = env.get('head') or ''
+    head_lines = _chain_lines_from_text(head_raw)
+    lead_lines = _chain_lines_from_text(env.get('lead') or '')
+    audio_lines = _chain_lines_from_text(env.get('audio') or '')
+    first_no = _chain_shot_number(seg_blocks[0]) if seg_blocks else 1
+    last_no = _chain_shot_number(seg_blocks[-1]) if seg_blocks else first_no
+    is_multi = _chain_v2_is_multi(head_raw)
+    wardrobe_clause = _chain_v3_wardrobe_clause(is_multi, first_no, last_no)
+    scope_sentence = _chain_v2_scope_sentence(first_no, last_no)
+    cast_rule = _chain_v3_cast_rule(is_multi, first_no, last_no)
+    contract = _chain_v3_contract(is_multi, first_no, last_no, wardrobe_clause, scope_sentence)
+    try:
+        dur = float(segment_duration or 30)
+    except Exception:
+        dur = 30.0
+    out, inserted_contract = [], False
+    for ln in head_lines:
+        s = ln or ''
+        if s.strip().startswith('NARRATIVE CONTRACT:'):
+            if not inserted_contract:
+                out.append(contract)
+                inserted_contract = True
+            continue
+        if '[H3_COMPACT_V2]' in s or '[H3_COMPACT_V3]' in s:
+            out.append(s.replace('[H3_COMPACT_V2]', '').replace('[H3_COMPACT_V3]', '').rstrip())
+            continue
+        if '; themed as "' in s and 'Story flow:' in s:
+            if first_no > 1:
+                out.append(s.split('Story flow:')[0].rstrip() + ' This clip starts directly at Shot %d; every shot of this clip stays in the established interior setting with the same recurring adults and the same rope.' % first_no)
+            else:
+                out.append(s.split('Story flow:')[0].rstrip() + ' This clip renders only Shots 1 through %d; no undressing, rope, spanking or sex happens in this clip.' % last_no)
+            continue
+        if s.strip().startswith('Forced-theme framing'):
+            out.append('Forced-theme framing V3 for this clip only: ' + cast_rule + ' ' + scope_sentence + ' ' + wardrobe_clause + ' Hold the final listed shot of this clip to its end; never restart or replay any earlier shot.')
+            continue
+        if first_no > 1 and re.search(r'(?i)\bafter the stripping shot all recurring adults stay completely nude\b', s):
+            s = re.sub(r'(?i)After the stripping shot all recurring adults stay completely nude;[^.]*\.', '', s)
+        if first_no > 1 and 'shot 1 opens fully dressed' in s.lower():
+            s = re.sub(r'(?i)Shot 1 opens fully dressed[^.]*\.', '', s)
+        # 后续 clip 的人物定义行尾部带着全片 Wardrobe 说明（Shot1-4 穿衣 / Shot5 脱衣…），
+        # 直接喂给第2/3/4段会让模型以为又要从穿衣或脱衣开始。换成只描述本 clip 的服装状态。
+        if 'Wardrobe:' in s:
+            s = re.sub(r'\s*Wardrobe:.*$', ' ' + wardrobe_clause, s)
+        if not s.strip():
+            continue
+        out.append(s.strip())
+    if not inserted_contract:
+        pos = next((i + 1 for i, ln in enumerate(out) if ln.lower().startswith('summary')), 0)
+        out.insert(pos, contract)
+    for ln in lead_lines:
+        if not ln or not ln.strip():
+            continue
+        if ln.strip().startswith('[Opening constraint]'):
+            if first_no <= 1:
+                out.append(ln.strip())
+            else:
+                out.append('[Opening constraint] Start this clip directly at Shot %d in the already-established film; do not restart, recount or replay any earlier story beat or dialogue.' % first_no)
+        else:
+            out.append(ln.strip())
+    out.append('detailed_description:')
+    out.append('[ABSOLUTE OUTPUT CONSTRAINT] The video contains no subtitles, captions, on-screen text, logos or watermarks; dialogue is audio only.')
+    starts = _chain_v2_shot_starts(first_no, len(seg_blocks or []), dur)
+    total_blocks = len(seg_blocks or [])
+    for i, b in enumerate(seg_blocks or []):
+        fixed = _chain_v2_fix_block(b, is_multi, first_no)
+        parts = fixed.splitlines()
+        if not parts:
+            continue
+        st = starts[i] if (i < len(starts)) else None
+        compacted = _chain_compact_shot_lines(parts, i, total_blocks, dur, start_seconds=st)
+        if compacted:
+            s0 = starts[i] if (i < len(starts)) else dur * i / max(1, total_blocks)
+            e0 = starts[i + 1] if (i + 1 < len(starts)) else dur
+            tail = _chain_v3_span_line(s0, e0, dur)
+            if tail:
+                compacted[-1] = compacted[-1].rstrip() + ' ' + tail
+            if i == total_blocks - 1:
+                compacted[-1] = compacted[-1].rstrip() + ' This is the final shot of this clip: hold it to the end of the clip and do not show any later story beat or restart.'
+        out.extend(compacted)
+    if audio_lines:
+        out.extend(audio_lines)
+    return [x for x in out if x is not None and str(x).strip() != '']
+
+
+_V4_SEG_STARTS = {
+    1: [0, 6, 11, 17, 23, 30],
+    6: [0, 5, 10, 15, 20, 25, 30],
+    12: [0, 5, 10, 15, 20, 25, 30],
+    18: [0, 4, 8, 12, 19, 30],
+}
+
+
+def _chain_render_segment_v4(env, seg_blocks, route_start=False, segment_duration=30):
+    """V4 精简强制叙事：只保留精简人设/摘要/短分镜，按段重建节奏，不注入旧 V3 合同。"""
+    head_lines = _chain_lines_from_text(env.get('head') or '')
+    lead_lines = _chain_lines_from_text(env.get('lead') or '')
+    audio_lines = _chain_lines_from_text(env.get('audio') or '')
+    first_no = _chain_shot_number(seg_blocks[0]) if seg_blocks else 1
+    last_no = _chain_shot_number(seg_blocks[-1]) if seg_blocks else first_no
+    try:
+        dur = float(segment_duration or 30)
+    except Exception:
+        dur = 30.0
+    out = []
+    for ln in head_lines:
+        s = (ln or '').strip()
+        if not s:
+            continue
+        if s.startswith('summary:'):
+            s = (s.replace('[H3_COMPACT_V4]', '').rstrip()
+                 + ' This clip renders only Shots %d through %d, in strict forward order; show each listed shot once and do not restart or repeat any earlier beat.'
+                 % (first_no, last_no))
+        out.append(s)
+    for ln in lead_lines:
+        s = (ln or '').strip()
+        if not s:
+            continue
+        if s.startswith('[Opening constraint]'):
+            if first_no <= 1:
+                out.append(s)
+            continue
+        out.append(s)
+    out.append('detailed_description:')
+    out.append('[ABSOLUTE OUTPUT CONSTRAINT] The video contains no subtitles, captions, on-screen text, logos or watermarks; dialogue is audio only.')
+    nblocks = len(seg_blocks or [])
+    starts = _V4_SEG_STARTS.get(first_no)
+    if not starts or len(starts) != nblocks + 1:
+        starts = [dur * i / max(1, nblocks) for i in range(nblocks + 1)]
+    for i, b in enumerate(seg_blocks or []):
+        parts = (b or '').splitlines()
+        if not parts:
+            continue
+        st = starts[i]
+        compacted = _chain_compact_shot_lines(parts, i, nblocks, dur, start_seconds=st)
+        if compacted:
+            e0 = starts[i + 1]
+            tail = _chain_v3_span_line(st, e0, dur)
+            if tail:
+                compacted[-1] = compacted[-1].rstrip() + ' ' + tail
+            if i == nblocks - 1:
+                compacted[-1] = compacted[-1].rstrip() + ' This is the final shot of this clip: hold it to the end of the clip and do not restart or show any later story beat.'
+        out.extend(compacted)
+    if audio_lines:
+        out.extend(audio_lines)
+    return [x for x in out if x is not None and str(x).strip() != '']
+
+
+def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duration=15):
+    """V5: 20-shot forced theme on eight 15-second clips (3/3/3/3/2/2/2/2 shots).
+    Each clip is a self-contained 2–3 shot scene in native H3 timeline format:
+    first shot has no timestamp (just [Shot N]); later shots use
+    "At mm:ss.mmm," relative to the clip start. No repetitive span sentences.
+    """
+    head_lines = _chain_lines_from_text(env.get('head') or '')
+    lead_lines = _chain_lines_from_text(env.get('lead') or '')
+    audio_lines = _chain_lines_from_text(env.get('audio') or '')
+    first_no = _chain_shot_number(seg_blocks[0]) if seg_blocks else 1
+    last_no = _chain_shot_number(seg_blocks[-1]) if seg_blocks else first_no
+    nblocks = len(seg_blocks or [])
+    _all_blocks = env.get('blocks') or []
+    _start_idx = 0
+    if seg_blocks:
+        try:
+            _start_idx = _all_blocks.index(seg_blocks[0])
+        except Exception:
+            _start_idx = 0
+    _seg_text = ' '.join(str(b or '') for b in (seg_blocks or [])).lower()
+    _prev_text = ' '.join(str(b or '') for b in _all_blocks[:_start_idx]).lower()
+    # 只认真实的脱衣动作短语；不能用裸词 undress——V10 穿衣守护镜头里的
+    # “nobody undresses / no undressing”也会命中，反而给整段注入脱衣授权。
+    _has_undress = bool(re.search(
+        r'tear off all her clothes|tears? off her clothes|tearing off her clothes|'
+        r'strip off their own|strips? off their own|stripping off their own|'
+        r'strip(?:s|ping)? (?:off|down) (?:her|their)|stripped (?:off|down) (?:her|their)', _seg_text))
+    # 之前的镜头里是否已经出现过“完全裸体”或脱衣完成状态：后续段必须继承裸体，
+    # 不能在 clip 开头借全局概要重新穿衣/重新脱衣。
+    _already_nude = bool(re.search(
+        r'completely nude|all three are completely nude|both are nude|naked <picture 1>|nude <picture 1>|'
+        r'stays? nude|remains? nude|strip(?:ping|ped)? off their own|tear off all her clothes', _prev_text))
+    _clip_head = env.get('head') or ''
+    _cm = re.search(r'(?:\[reference generation\]\s*)?(.+?);\s*themed as\s*"([^"]+)"', _clip_head)
+    _clip_lead = _cm.group(1) if _cm else '<Subject 1>, <Subject 2> and <Subject 3>'
+    _clip_title = _cm.group(2) if _cm else 'forced theme'
+    try:
+        dur = float(segment_duration or 15)
+    except Exception:
+        dur = 15.0
+    _hero_first = bool(seg_blocks and '[HERO_SHOT:single_continuous_opening]' in str(seg_blocks[0] or ''))
+    _dressed_holds = sum(1 for _b in (seg_blocks or []) if '[DRESSED_HOLD]' in str(_b or ''))
+    out = []
+    for ln in head_lines:
+        s = (ln or '').strip()
+        if not s:
+            continue
+        if s.startswith('summary:'):
+            # 关键修复：旧实现保留前端全片 summary（写了全片每个姿势和结尾），
+            # 每个 clip 的开头都会读到完整电影剧情，模型因此抢跳镜头、反复脱衣/重演。
+            # 生成时只给“本 clip 自己的单句概要”，不把任何其它 clip 的动作带进来。
+            s = ('summary: single-clip forced-theme scene, %s, themed as "%s"; this %d-second clip renders '
+                 'ONLY Shot %d%s in strict forward order, one continuous action per shot, each shot shown '
+                 'once. Ignore every shot and beat not listed in this clip; do not restart or recap the film '
+                 'opening, do not jump ahead to the ending, do not loop or repeat any shot, and stop after '
+                 'this clip.' % (_clip_lead, _clip_title, int(round(dur)), first_no,
+                                 (' through Shot %d' % last_no) if last_no != first_no else ''))
+        elif ('themed as "' in s) and ('distinct shots over' in s or s.startswith('[reference generation]')):
+            # 关键修复：原实现保留前端生成的“全片概要”，每个后续 clip 都会读到
+            # “开场全裸/脱衣/所有姿势/结尾”的整部电影剧情，模型因此不断重启开场、
+            # 反复穿衣脱衣并在一个片段里乱切姿势。这里改成只描述本 clip 的自包含概要。
+            _m = re.match(r'^(?:\[reference generation\]\s*)?(.+?);\s*themed as\s*"([^"]+)"', s)
+            _lead_subj = _m.group(1) if _m else '<Subject 1>, <Subject 2> and <Subject 3>'
+            _theme_title = _m.group(2) if _m else 'forced theme'
+            try:
+                _man_ids = set(re.findall(r'<Subject\s*(\d+)>\s+is\s+@Man\b', '\n'.join(str(_x or '') for _x in head_lines)))
+            except Exception:
+                _man_ids = set()
+            _two_men = len(_man_ids) >= 2
+            _one_man = (len(_man_ids) == 1)
+            if _already_nude:
+                if _one_man:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: the woman and the man are ALREADY completely nude in the very '
+                                 'first frame and stay completely nude for the entire clip. No clothing appears on anyone; '
+                                 'nobody dresses, nobody undresses, no shirt or trousers or belt or zipper is touched, and no '
+                                 'stripping beat is shown. Continue naked from the first frame.')
+                elif _two_men:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: all three adults are ALREADY completely nude in the very '
+                                 'first frame and stay completely nude for the entire clip. No clothing appears on anyone; '
+                                 'nobody dresses, nobody undresses, no shirt or trousers or belt or zipper is touched, and no '
+                                 'stripping beat is shown. Continue naked from the first frame.')
+                else:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: everyone is ALREADY completely nude in the very first frame '
+                                 'and stays completely nude for the entire clip. No clothing appears on anyone; nobody dresses, '
+                                 'nobody undresses, and no stripping beat is shown. Continue naked from the first frame.')
+            elif _has_undress:
+                if _one_man:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: both are fully dressed at the first frame. The one and only '
+                                 'undressing happens strictly inside the single shot that explicitly describes tearing off her '
+                                 'clothes and stripping him; before that shot nobody removes any clothing, and from that shot '
+                                 'onward both remain completely nude through the last frame. Never re-dress anyone and never '
+                                 'repeat the undressing.')
+                elif _two_men:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: everyone is fully dressed at the first frame. The one and only '
+                                 'undressing happens strictly inside the single shot that explicitly describes tearing off her '
+                                 'clothes and stripping the men; before that shot nobody removes any clothing, and from that shot '
+                                 'onward all three remain completely nude through the last frame. Never re-dress anyone and never '
+                                 'repeat the undressing.')
+                else:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: everyone is fully dressed at the first frame. The one and only '
+                                 'undressing happens strictly inside the single shot that explicitly describes tearing off her '
+                                 'clothes; before that shot nobody removes any clothing, and from that shot onward everyone '
+                                 'remains completely nude through the last frame. Never re-dress anyone and never repeat the '
+                                 'undressing.')
+            else:
+                if _one_man:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: both stay fully dressed for the entire clip; no one '
+                                 'undresses or strips, and no nudity appears.')
+                else:
+                    _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: everyone stays fully dressed for the entire clip; no one '
+                                 'undresses or strips, and no nudity appears.')
+            if _one_man:
+                _clip_cast = (' EXACT CAST FOR THIS CLIP: only TWO people exist — one adult woman and one dark-skinned Black '
+                              'man with short black hair and beard. Never a third person, never an extra man, never a white man, '
+                              'never a second Black man, and never a clone, twin, duplicate or lookalike of either of them in any '
+                              'frame. In POV shots the camera IS the active man\'s eyes: his own face, hair and head never appear '
+                              'in that shot; only the woman and his own hands, forearms or penis at the frame edge may be visible; '
+                              'nobody else is present.')
+            elif _two_men:
+                _clip_cast = (' EXACT CAST FOR THIS CLIP: only three people exist — one adult woman, one dark-skinned Black '
+                              'man with short black hair and beard, and one fair-skinned white man with short dark-blond hair. '
+                              'Never a fourth person, never a clone, twin, duplicate or lookalike of either man, never two Black '
+                              'men and never two white men in the same frame. In POV shots the camera IS the active man\'s eyes: '
+                              'his own face, hair and head never appear in that shot; only the woman and at most the other man are '
+                              'visible.')
+            else:
+                _clip_cast = (' EXACT CAST FOR THIS CLIP: only the listed people exist; never add an extra person, never a '
+                              'clone, twin, duplicate or lookalike, never any person not listed in the subject definitions. In POV '
+                              'shots the camera IS the active man\'s eyes: his own face, hair and head never appear in that shot.')
+            if _hero_first and nblocks > 1:
+                _hero_len = dur * 0.62
+                _rest_len = (dur - _hero_len) / max(1, nblocks - 1)
+                _pacing = (' PACING LOCK: Shot 1 is ONE unbroken fully-dressed opening take that occupies roughly the '
+                           'first %.1f seconds of this %ds clip (from 00:00 to about 00:%04.1f); it plays through its beats '
+                           'once, slowly, and ends with her laid on the surface. Shots 2-%d are quiet %ds hold shots after '
+                           'that; they contain no chase, catch, slap, carry, undressing or nudity. Give every shot its own '
+                           'time window and do NOT rush the listed shots into the first seconds, do NOT restart or replay '
+                           'any beat of Shot 1, and after the final shot hold its tableau until the clip ends.'
+                           % (_hero_len, int(round(dur)), _hero_len, nblocks, int(round(_rest_len))))
+            else:
+                _pacing = (' PACING LOCK: at most %d shots over %ds, one appearance per shot, each shot occupies its own '
+                           'time window in strict forward order. Never compress several listed shots into the first few '
+                           'seconds and never restart, repeat or loop any shot or beat; after the last shot hold its '
+                           'final tableau until the clip ends.' % (nblocks, int(round(dur))))
+            s = ('[reference generation] %s; themed as "%s". SELF-CONTAINED CLIP: render ONLY Shots %d through %d '
+                 '(%d shots over %ds) in strict forward order, one appearance each. %s%s%s Do not replay or return to any '
+                 'earlier shot or the film opening, do not jump ahead to the ending, do not loop, and stop after Shot %d.'
+                 % (_lead_subj, _theme_title, first_no, last_no, nblocks, int(round(dur)), _wardrobe,
+                    _clip_cast, _pacing, last_no))
+        out.append(s)
+    for ln in lead_lines:
+        s = (ln or '').strip()
+        if not s:
+            continue
+        if s.startswith('[Opening constraint]'):
+            if first_no <= 1:
+                out.append(s)
+            continue
+        out.append(s)
+    out.append('detailed_description:')
+    out.append('[ABSOLUTE OUTPUT CONSTRAINT] The video contains no subtitles, captions, on-screen text, logos or watermarks; dialogue is audio only.')
+    step = dur / max(1, nblocks)
+    if _hero_first and nblocks > 1:
+        _hero_len = dur * 0.62
+        _rest_len = (dur - _hero_len) / max(1, nblocks - 1)
+        _starts = [0.0] + [_hero_len + i * _rest_len for i in range(nblocks - 1)]
+    else:
+        _starts = [i * step for i in range(nblocks)]
+    for i, b in enumerate(seg_blocks or []):
+        _clean_b = re.sub(r'\[(?:HERO_SHOT:[^\]]+|DRESSED_HOLD)\]\s*', '', str(b or ''))
+        parts = _clean_b.splitlines()
+        if not parts:
+            continue
+        st = _starts[i]
+        compacted = _chain_compact_shot_lines(parts, i, nblocks, dur, start_seconds=st)
+        if compacted:
+            if i == 0:
+                compacted[0] = re.sub(r'^(\[(?:Shot|SHOT|分镜|镜头)\s*\d+\])\s*At\s+00:00\.000,\s*', r'\1 ', compacted[0], count=1)
+            elif i == nblocks - 1:
+                compacted[-1] = compacted[-1].rstrip() + ' The clip ends on this shot; hold this final shot until the last frame.'
+        out.extend(compacted)
+    if audio_lines:
+        out.extend(audio_lines)
+    return [x for x in out if x is not None and str(x).strip() != '']
+
+
 def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=30):
     """单段完整六段式提示词行数组。"""
+    if '[H3_COMPACT_V5]' in (env.get('head') or ''):
+        return _chain_render_segment_v5(env, seg_blocks, route_start=route_start, segment_duration=segment_duration)
+    if '[H3_COMPACT_V4]' in (env.get('head') or ''):
+        return _chain_render_segment_v4(env, seg_blocks, route_start=route_start, segment_duration=segment_duration)
+    if ('[H3_COMPACT_V2]' in (env.get('head') or '')) or ('[H3_COMPACT_V3]' in (env.get('head') or '')):
+        return _chain_render_segment_v2(env, seg_blocks, route_start=route_start, segment_duration=segment_duration)
     _all = env.get('blocks') or []
     _start0 = 0
     if seg_blocks:
@@ -3726,11 +5291,16 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
         _lead_text = _chain_neutralize_opening_wardrobe(_lead_text)
         _lead_text = re.sub(
             r'(?im)^\s*\[Opening constraint\][^\n]*$',
-            '[Opening constraint] The first frame begins directly at the established continuity state of this segment; do not restart the original story, dialogue, outfit, or strip beat.',
+            '[Opening constraint] The first frame begins directly at the established continuity state of this segment; do not restart the original story, dialogue, outfit, or any earlier action.',
             _lead_text)
     # 段级摘要来自全局 summary，会写“全程/最后”的全局剧情（例如段1就描述最后的射精），
     # H3 会按它提前生成结局画面并重复配音 → 只留场景与服装开场，剧情交给分镜正文。
     _head_text = _chain_scene_only_summary(_head_text)
+    _aft_mode = bool(seg_blocks) and len(seg_blocks) == len([b for b in seg_blocks if re.search(r'(?i)\b(?:aftermath(?:\s+ending)?\s+shot|final\s+aftermath\s+shot)\b', b or '')])
+    if _aft_mode:
+        # 整段为余波：保留主体/场景定义，但把逐段裸体续写状态改为已收尾状态。
+        _head_text = re.sub(r'(?i)(After the stripping shot all recurring adults stay completely nude; all three stay completely nude through the final frame\.)',
+                            'By this aftermath segment all sexual activity is finished; both adult men are fully dressed again in dark shirts and dark trousers in every shot of this segment.', _head_text)
     _head_lines = _chain_lines_from_text(_head_text)
     _plan = _chain_wardrobe_plan(env.get('head') or '')
     # 多人/轮辱主题的识别按整条提示词统一判断：前面某一镜只写 “a bodyguard” 或
@@ -3745,21 +5315,24 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
         for _b in _all[:_start0]:
             _prior_state = _chain_state_for_shot(_plan, _chain_shot_number(_b), _b, _prior_state)
     _continuation = _chain_state_before(_all[:_start0], _head_text) if _start0 > 0 else ''
+    if _aft_mode:
+        _continuation = ('both adult men are fully dressed again in dark shirts and dark trousers; the sex scene is over; '
+                         'the woman kneels bound by thick brown hemp rope; the men deliver a final threat and leave while she sobs alone')
     _first_no = _chain_shot_number(seg_blocks[0]) if seg_blocks else 0
-    if _first_no and _start0 > 0:
+    if _first_no and _start0 > 0 and not _aft_mode:
         _first_text = seg_blocks[0] if seg_blocks else ''
         _first_state = _chain_state_for_shot(_plan, _first_no, _first_text, _prior_state)
         if _first_state.get('he') == 'nude' and _first_state.get('she') == 'nude':
             _first_action = _chain_action_for_text(_first_text)
             if _first_action == 'oral':
-                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                _continuation = ('the woman and the man are already fully nude; the man has no clothing; '
                                  'an oral act is continuing from the previous segment; keep the same mouth and body position; '
                                  'do not add penetration in this shot')
             elif _first_action == 'penetration':
-                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                _continuation = ('the woman and the man are already fully nude; the man has no clothing; '
                                  'sexual penetration continues in this segment; follow the described position and motion')
             else:
-                _continuation = ('both recurring adult subjects are already fully nude; the man has no clothing; '
+                _continuation = ('the woman and the man are already fully nude; the man has no clothing; '
                                  'follow the described action without resetting the pose')
         elif _first_state.get('he') == 'nude':
             _continuation = ('the adult man is already completely nude with no clothing; the woman is partially undressed; '
@@ -3769,6 +5342,12 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
     # H3 会尝试“延续”一段它没见过的内容，并把同一动作/台词演成两遍。
     # 第一段只声明“开场即处于这个状态”，只有同一路后续段才使用段间续接口径。
     _is_route_start = bool(route_start) and _start0 > 0
+    _staged_open_early = (not _aft_mode) and any('bondage restraint shot' in (x or '').lower() for x in (seg_blocks or []))
+    if _is_route_start and _aft_mode:
+        _continuation = _continuation.replace('Start state from the previous segment: ', 'Start state at the opening of this route: ')
+    if _staged_open_early:
+        _continuation = ('every recurring adult is fully dressed in the theme outfit in the same location; the dramatic story continues directly into the rope-binding action shot; the woman remains fully dressed in her black top and dark trousers while thick brown hemp rope is tied around her chest, arms and wrists, and is stripped only in the following forced-undressing shot')
+        _is_route_start = False
     if _is_route_start and _continuation:
         _continuation = _continuation.replace('is continuing from the previous segment',
                                                'is already in progress at the opening of this clip')
@@ -3798,7 +5377,16 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
                 continue
             if _skip and re.match(r'^retention_analysis\s*:', _ln, re.I):
                 _skip = False
-            if (not _skip and not re.search(
+            _ln_s = (_ln or '').strip()
+            if _skip and _ln_s and (
+                re.match(r'^(?:NARRATIVE CONTRACT|CAST CAP|STRICT IRREVERSIBLE ORDER|'
+                         r'CAMERA FOR\b|FIXED (?:MULTI|SINGLE)-MAN STAGING|DIALOGUE)\b', _ln_s)
+                or _ln_s.startswith('This is a fictional')
+                or _ln_s.startswith('No on-screen text')
+            ):
+                # 续段不得丢掉强制主题的全局硬约束（多人上限/固定分镜/对白上限）。
+                _new_head.append(_ln)
+            elif (not _skip and not re.search(
                     r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装|'
                     r'Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain', _ln, re.I)):
                 _new_head.append(_ln)
@@ -3810,21 +5398,129 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
         _head_lines = [x for x in _head_lines if not re.search(
             r'Wardrobe is staged|from Shot \d+ onward|Shots? \d+[–-]\d+ retain|'
             r'starts? (?:fully )?dressed|initial (?:outfit|clothing)|开场完整穿着|初始服装', x, re.I)]
+    if _start0 > 0:
+        # 续段/后续路从第一帧起就已是裸体：subject_definitions 里不再提 stripping shot，
+        # 否则 H3 在纯插入段里仍可能重新演一次脱衣。
+        _head_lines = [
+            x.replace(
+                'After the stripping shot all three stay completely nude; no trousers or underwear reappear.',
+                'All three are already completely nude at the opening frame and stay completely nude through '
+                'the last frame; no shirt, trousers, jeans, underwear or any clothing ever reappears.'
+            )
+            for x in _head_lines
+        ]
+    # 段级叙事契约：不再把整条 20 镜的全局剧情塞进每个 30s 分段。
+    _head_lines = _chain_apply_segment_contract(_head_lines, seg_blocks)
+    if _aft_mode:
+        _aft_keep = []
+        for _ln in _head_lines:
+            _ls = (_ln or '').strip().lower()
+            if _ls.startswith(('summary:', '[segment continuation]', '[opening state]')):
+                continue
+            if re.search(r'\b(?:nude|naked|penetrat\w*|penis|vagina|vulva|cowgirl|doggy|missionary|junction|creampie|oral|throat|cum\w*|semen|stripping|undress\w*|sex shots?)\b' , _ls):
+                # keep only Short gender/identity lines (Subject defs) — skip long sexual/framing paragraphs
+                if not _ls.startswith(('<subject', 'additional cast')):
+                    continue
+            _aft_keep.append(_ln)
+        _head_lines = _aft_keep
+        _head_lines = [re.sub(r'(?i)medium-wide sex shots', 'medium-wide shots', x) for x in _head_lines]
+        _head_lines = [re.sub(r'(?i)solo oral, solo penetration or junction close-up includes ONLY <Picture 1> and the single named active man \(the other recurring man is completely out of frame and absent\), while a dual/rear-oral/cowgirl-oral/final-dual shot includes ONLY the two specifically named men plus <Picture 1>;', 'the on-screen cast is limited to the named participants and <Picture 1>;', x) for x in _head_lines]
+
     lines = []
     lines += _head_lines
     if env.get('structured'):
         if not any('detailed_description' in x.lower() for x in lines):
             lines.append('detailed_description:')
+    # 段首若是前戏/剧情/捆绑/脱衣阶段，不能保留“continue directly from the current penetration action”这类开场提示
+    _seg_first_low = (seg_blocks[0] or '').lower() if seg_blocks else ''
+    if seg_blocks and any(k in _seg_first_low for k in (
+            'story prologue', 'story setup shot', 'rope-binding', 'forced undressing',
+            'binding shot', 'undressing shot', 'rope is wound', 'rope is wrapped',
+            'hemp rope is wound', 'hemp rope is wrapped')) and not _chain_is_junction_closeup(seg_blocks[0]):
+        _lead_text = re.sub(
+            r'(?i)continue directly from the current penetration action into this shot',
+            'begin directly in the narrative or physical state described by this segment\'s first shot (still fully clothed / binding / undressing as written; no penetration yet)',
+            _lead_text)
     _lead_lines = [x for x in _chain_lines_from_text(_lead_text)
                    if not re.search(r'视频总时长|分为\s*\d+\s*个分镜|视频采用真实感|\d+\s*seconds,\s*\d+\s*shots|\d+\s*shots,\s*about', x, re.I)]
+    # 分段渲染只执行本段契约；全局导语中的整片预告（最后双人高潮/余波/120s剧情排期）会让 H3
+    # 在早段就提前演终镜或事后戏，必须从导语里移除，交给段级 contract 决定。
+    _lead_lines = [x for x in _lead_lines if not re.search(
+        r'NARRATIVE CONTRACT \(highest priority\)|Forced-theme framing:|the opening four/five shots are a theme-driven dramatic STORY PROLOGUE|'
+        r'FINAL DUAL-FINISH SHOT|AFTERMATH:|the final aftermath shot comes after', x, re.I)]
+    if _aft_mode:
+        _lead_lines = [x for x in _lead_lines if not re.search(r'(?i)\b(?:nude|naked|penetrat|penis|vagina|vulva|cowgirl|doggy|missionary|junction|creampie|oral|throat|cum\w*|semen|stripping|undress\w*|sex shots?|rope|bondage|thrust\w*|orgasm|climax)\b', x or '') and not re.match(r'(?i)^\s*(?:NARRATIVE CONTRACT|Forced-theme framing|retention_analysis)\b', (x or '').strip())]
+    if seg_blocks and any(k in _seg_first_low for k in (
+            'story prologue', 'story setup shot', 'bondage restraint shot', 'rope-binding', 'forced undressing',
+            'binding shot', 'undressing shot', 'rope is wound', 'rope is wrapped',
+            'hemp rope is wound', 'hemp rope is wrapped')) and not _chain_is_junction_closeup(seg_blocks[0]):
+        _lead_lines = [re.sub(
+            r'(?i)continue directly from the current penetration action into this shot',
+            'begin directly in the state described by this segment first shot (still fully clothed, binding or undressing exactly as written; no penetration yet)',
+            x) for x in _lead_lines]
     lines += _lead_lines
+    _plot_seg = any('story setup shot' in (x or '').lower() for x in (seg_blocks or []))
+    _staged_open = any('bondage restraint shot' in (x or '').lower() for x in (seg_blocks or []))
+    if _plot_seg:
+        # 纯剧情前奏段：全局头部/lead 里的性爱、裸露、绳缚、手指/口交构图说明会诱导 H3 提前脱衣插入，
+        # 整段过滤掉与剧情无关的性/裸露/束缚行，只保留中性摄影风格与人物固定规则。
+        _ctx_ban = re.compile(r'\b(?:nude|naked|penis|vagina|vulva|penetrat\w*|oral|bondage|rope|strip\w*|undress\w*|shirtless|trousers|bound|thrust\w*|grop\w*|groin|buttocks|breasts?)\b', re.I)
+        _filtered = []
+        for _ln in lines:
+            if _ctx_ban.search(_ln) and not _ln.startswith('NARRATIVE CONTRACT'):
+                continue
+            _filtered.append(_ln)
+        lines = _filtered
+        if _multi_man:
+            lines.append('CAST FOR THIS PROLOGUE SEGMENT: <Picture 1> is the only adult woman, fully dressed in her complete black theme outfit; exactly the two named distinct adult men appear with her (one tall muscular Black man with buzz cut and full beard, one tall muscular white man with short dark-blond hair and a clean-shaven face), both fully dressed in dark tops and dark trousers; each man appears once per shot and no other person is in frame. STYLE: photorealistic cinematic film, handheld medium shots, intense dramatic acting and clear continuous motion; every adult stays fully dressed throughout this segment.')
+        else:
+            lines.append('CAST FOR THIS PROLOGUE SEGMENT: <Picture 1> is the only adult woman, fully dressed in her complete black theme outfit; her solo male captor — the tall muscular Black man with buzz cut and full beard — is the only other person, fully dressed in a dark top and dark trousers; he appears once in every shot. STYLE: photorealistic cinematic film, handheld medium shots, intense dramatic acting and clear continuous motion; both adults stay fully dressed throughout this segment.')
+    if _staged_open:
+        _lines2 = []
+        for _ln in lines:
+            if re.search(r'After the stripping shot all recurring adults stay completely nude; all three stay completely nude through the final frame', _ln, re.I):
+                _trousers = "the men's" if _multi_man else "the man's"
+                _remainder = 'all recurring adults' if _multi_man else 'both adults'
+                _ln = re.sub(r'After the stripping shot all recurring adults stay completely nude; all three stay completely nude through the final frame',
+                             'In the rope-binding shot the woman stays fully dressed while the thick brown rope is tied around her; in the following forced-undressing shot the same rope stays bound and visible while her clothes and ' + _trousers + ' trousers are torn away, leaving ' + _remainder + ' completely nude from that undressing onward through every later shot', _ln, flags=re.I)
+            _lines2.append(_ln)
+        lines = _lines2
     # 逐镜状态：全局排期中的‘第N镜起男性裸体’、当前镜插入/动作都必须覆盖正文里的旧服装描述。
     _prev_text = _all[_start0 - 1] if _start0 > 0 else ''
     _prev_st = dict(_prior_state)
     for _bi, b in enumerate(seg_blocks):
         _no = _chain_shot_number(b) or _first_no
         _entering = dict(_prior_state)
+        _b_low = (b or '').lower()
+        _special_prefix = ''
         _st = _chain_state_for_shot(_plan, _no, b, _prior_state)
+        if 'story setup shot' in _b_low:
+            _special_prefix = ('[Stage] Story prologue shot: every adult stays FULLY DRESSED in the complete theme outfit from first frame to last frame; '
+                               'this shot is theme-driven dramatic conflict, tension and escape attempt only; clothes stay on; rope binding begins in a later shot.')
+            _st = dict(_st); _st.update(action='none', sex=False, oral=False, penetration=False, closeup=False, dual_finish=False, dual_doggy=False, she='dressed', he='dressed')
+            # 前奏段绝不能带“麻绳已绑在身上”的尾句；否则模型会把剧情镜直接演成捆绑/扯衣。
+            _b_low += ' '
+        elif 'bondage restraint shot' in _b_low:
+            _special_prefix = ('[Stage] ROPE-BINDING ACTION SHOT: <Picture 1> stays FULLY DRESSED in her black top and dark trousers throughout this shot while thick brown hemp rope is wound tightly around her chest, upper arms, forearms and wrists behind her back; '
+                               'brown hemp rope is the sole restraint; oral, undressing and penetration begin only in later shots.')
+            _st = dict(_st); _st.update(action='none', sex=False, oral=False, penetration=False, closeup=False, dual_finish=False, dual_doggy=False, she='dressed', he='dressed')
+        elif 'forced undressing shot' in _b_low:
+            _special_prefix = ('[Stage] FORCED-UNDRESSING ACTION SHOT: <Picture 1> starts CLOTHED with thick brown hemp rope already bound around her chest, upper arms, forearms and wrists; her remaining clothes and the men\'s dark trousers are torn away in this shot, leaving all recurring adults completely nude while the same brown hemp rope coils stay securely bound and clearly visible; oral sex and penetration begin in later shots.')
+        elif re.search(r'final aftermath shot|aftermath shot\b|aftermath ending', _b_low) and ('threat' in _b_low or 'leaves' in _b_low or 'aftermath' in _b_low):
+            if _multi_man:
+                _special_prefix = ('[Stage] FINAL AFTERMATH SHOT ONLY: the sex scene is completely finished; from the first frame of this shot both adult men are already fully dressed in dark shirts and dark trousers, standing side by side near <Picture 1>; they speak one short final cold threat, then turn and walk out through the door together. <Picture 1> stays kneeling on the floor bound by the thick brown hemp rope, left alone, sobbing quietly with tears on her face. No sexual act, no nudity from either man, no semen; the men do not touch her and walk out through the final frames.')
+            else:
+                _special_prefix = ('[Stage] FINAL AFTERMATH SHOT ONLY: the sex scene is completely finished; from the first frame of this shot the one adult man is already fully dressed in his dark shirt and dark trousers, standing near <Picture 1>; he speaks one short final cold threat, then turns and walks out through the door. <Picture 1> stays kneeling on the floor bound by the thick brown hemp rope, left alone, sobbing quietly with tears on her face. No sexual act, no nudity from the man, no semen; he does not touch her and walks out through the final frames.')
+            _st = dict(_st); _st.update(action='none', sex=False, oral=False, penetration=False, closeup=False, dual_finish=False, dual_doggy=False, dp=False, he='dressed')
+        if _aft_mode:
+            # 纯余波段三镜各用专属前缀（不套用通用 FINAL AFTERMATH 文案）：1站旁威胁转向出口；2两人背影走向门口；3两人已离场女方独自痛哭。
+            if re.search(r'(?i)aftermath\s+(?:ending\s+)?shot\s*1\b|shot\s+1\s+of\s+3', _b_low):
+                _special_prefix = ('[Stage] AFTERMATH SHOT 1 OF 3: all sexual activity has ended. Both adult men are fully dressed in their dark shirts and dark trousers, standing side by side beside <Picture 1>; they look down at her tear-stained face and give one final cold threat in their own low male voices, then turn away toward the exit. <Picture 1> kneels bound by thick brown hemp rope on the surface, sobbing and trembling, tears running down her cheeks. Wardrobe stays on both men. Only these three adults are present.')
+            elif re.search(r'(?i)aftermath\s+(?:ending\s+)?shot\s*2\b|shot\s+2\s+of\s+3', _b_low):
+                _special_prefix = ('[Stage] AFTERMATH SHOT 2 OF 3: all sexual activity has ended. Both adult men are fully dressed in their dark shirts and dark trousers and walk away from <Picture 1> toward the exit, seen from behind with their backs to the camera, arms relaxed; the exit door stands ahead of them. In the foreground <Picture 1> remains kneeling bound by thick brown hemp rope on the surface, head bowed, crying as she watches them go. Wardrobe stays on both men.')
+            elif re.search(r'(?i)aftermath\s+(?:ending\s+)?shot\s*3\b|shot\s+3\s+of\s+3', _b_low):
+                _special_prefix = ('[Stage] AFTERMATH SHOT 3 OF 3: all sexual activity has ended and both adult men have already left through the exit door and stay out of the room. <Picture 1> kneels ALONE on the surface, bound with thick brown hemp rope around her chest, upper arms, forearms and wrists, face wet with tears, shoulders shaking hard as she sobs helplessly through the final frame. Nobody else is in frame.')
+            _st = dict(_st); _st.update(action='none', sex=False, oral=False, penetration=False, closeup=False, dual_finish=False, dual_doggy=False, she='bound_ref', he='dressed')
         # 正文里自带的 [Shot N] 状态句/续段状态句由本段统一状态前缀取代；
         # 保留它们会出现“已插入却写着 still dressed”“后续镜仍说 first frame”这类自相矛盾，
         # H3 会把矛盾状态演成两遍动作（画面/声音重复）。
@@ -3840,13 +5536,16 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
         _action_changed = (
             _st.get('action') != _entering.get('action')
             or bool(_st.get('oral')) != bool(_entering.get('oral'))
+            or bool(_st.get('closeup')) or bool(_entering.get('closeup'))
+            or bool(_st.get('dual_doggy')) != bool(_entering.get('dual_doggy'))
         )
-        if _first_in_seg or _action_changed:
-            _bb = _chain_insert_after_shot_header(_bb, _chain_shot_rig_line(_st))
-        _pref = _chain_state_prefix(_st_claim, include_clothing=(_first_in_seg or bool(_clothes_changed)),
-                                    include_action=(_first_in_seg or _action_changed))
-        if _pref:
-            _bb = _chain_insert_after_shot_header(_bb, _pref)
+        if 'story setup shot' in _b_low:
+            _bb = re.sub(r'[^.\n]*\b(?:thick brown hemp rope|hemp rope coils|bound wrists)\b[^.\n]*\.?', '', _bb, flags=re.I)
+            _bb = re.sub(r'\s{2,}', ' ', _bb).strip()
+        # 精简模式：不再插入数千字的后端状态前缀/特殊阶段前缀，只保留一行简短状态提示。
+        _guard = _chain_compact_guard(_st_claim, _b_low)
+        if _guard:
+            _bb = _chain_insert_after_shot_header(_bb, _guard)
         _shot_lines = _chain_lines_from_text(_chain_clean_shot(_bb))
         # 统一压回 H3 原生的“一镜一行 + 相对时间戳”格式（见 _chain_compact_shot_lines 注释）。
         _shot_lines = _chain_compact_shot_lines(_shot_lines, _bi, len(seg_blocks), segment_duration)
@@ -3856,13 +5555,8 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
         _prev_text = b
     lines += _chain_lines_from_text(env.get('tail') or '')
     if _start0 > 0:
-        _rig = ('[Rig/continuity] Keep the same adult subject(s) and exact identity; one pair of arms '
-                'and legs per person; no extra limbs, duplicate bodies, fused bodies, or morphing. '
-                + ('Do not add clothing or reset the pose established at the opening of this route.'
-                   if _is_route_start else
-                   'Do not add clothing or reset the pose established by the previous shot.'))
-        if not any('one pair of arms' in x.lower() for x in lines):
-            # 连续性约束属于分镜正文，必须排在声景区之前，否则会被 H3 当进声景里的第二段口播。
+        _rig = ('[Continuity] Same identities and location; keep the rope on her; no extra limbs, clones, swaps or pose reset.')
+        if not any('one pair of arms' in x.lower() or x.startswith('[Continuity]') for x in lines):
             _rig_at = next((i for i, x in enumerate(lines)
                             if re.match(r'^(?:overall_soundscape|整体音效|soundscape|non_diegetic_music|speaker_mapping|音色映射)\s*[:：]', x, re.I)), None)
             if _rig_at is None:
@@ -3870,7 +5564,16 @@ def _chain_render_segment(env, seg_blocks, route_start=False, segment_duration=3
             else:
                 lines.insert(_rig_at, _rig)
     lines += _chain_lines_from_text(_chain_audio_block(env.get('audio') or ''))
-    return lines
+    _res = [_chain_positive_prompt(_x) for _x in _chain_neutralize_stray_d_tags(lines)]
+    if seg_blocks and any(k in _seg_first_low for k in (
+            'story prologue', 'story setup shot', 'bondage restraint shot', 'rope-binding', 'forced undressing',
+            'binding shot', 'undressing shot', 'rope is wound', 'rope is wrapped',
+            'hemp rope is wound', 'hemp rope is wrapped')) and not _chain_is_junction_closeup(seg_blocks[0]):
+        _res = [re.sub(
+            r'(?i)continue directly from the current penetration action into this shot',
+            'begin directly in the narrative or physical state described by this segment first shot — still fully clothed, binding or undressing exactly as written; no penetration yet',
+            x) for x in _res]
+    return _res
 
 
 _CHAIN_AUDIO_LINE_MUSIC_RE = re.compile(r'^(?:non_diegetic_music|配乐|背景音乐)\s*[:：]', re.I)
@@ -3925,34 +5628,77 @@ def _chain_audio_block(audio):
             continue
         if k not in chosen:
             chosen[k] = b
+    # 声景说明里曾出现字面 "<d>"（用来描述对白标签），H3 会把它误当成
+    # 未闭合的对白块，导致念出说明文/回声。说明文字里一律改成普通词，
+    # 只有真正带平衡 <d>...</d> 的对白行才保留标签。
+    for b in chosen.values():
+        b['body'] = [re.sub(r'</?d>', ' spoken-dialogue-markup ', x) for x in (b.get('body') or [])]
     out = []
     if 'soundscape' in chosen:
-        body = ' '.join(x for x in chosen['soundscape'].get('body') or [] if x)
-        body = _CHAIN_SHEATHED_RE.sub('', body)
-        body = re.sub(r'\s+', ' ', body).strip()
-        # 完全相同的整句只留一次（保留语义不同但相似的约束句）。
-        sents = re.split(r'(?<=[.!?])\s+', body)
-        seen, keep = set(), []
-        for sent in sents:
-            sent = sent.strip()
-            key = re.sub(r'\s+', ' ', sent).lower()
-            if not sent or key in seen:
-                continue
-            seen.add(key)
-            keep.append(sent)
-        body = ' '.join(keep)
-        if body and not re.search(r'(?i)\bnever\s+(?:echo|repeat|loop|overlap)', body):
-            body += ' Each spoken line is heard once only; never echo, repeat, loop, or overlap any dialogue.'
-        if body and not re.search(r'(?i)\bno\s+(?:reverb|echo)', body):
-            body += ' No reverb, no echo, no doubled or layered voice.'
-        if not body:
-            body = 'Natural diegetic room tone, breathing and body-contact foley; dialogue only where tagged.'
+        # 只用一条简短、无重复的干声规范。旧实现把“念一次/无回音/无叠音”反复拼进
+        # 多句，frontend 正写化后还会再展开成多条重复句，H3 容易把说明当台词重复念。
+        body = ('Quiet natural room tone, breathing, fabric rustle and soft body-contact foley. '
+                'Speak only the tagged (S1)/(S2) lines at their exact shot cues, each line once by the tagged single on-camera performer, '
+                'in a clean dry close-mic single voice; keep the rest as quiet natural ambience.')
         out.append('overall_soundscape: ' + body)
     if 'music' in chosen:
         out.append('non_diegetic_music: N/A')
     if 'speaker' in chosen:
         out.append('speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}')
-    return '\n'.join(out)
+    return _chain_positive_prompt('\n'.join(out))
+
+
+def _chain_neutralize_stray_d_tags(lines):
+    """兜底：非对白说明中的孤立 `<d>`/`</d>` 改成词，平衡的对白标签保持不动。"""
+    out = []
+    for ln in lines or []:
+        s = ln or ''
+        if len(re.findall(r'<d>', s)) != len(re.findall(r'</d>', s)):
+            s = re.sub(r'<d>', ' spoken-dialogue-markup ', s)
+            s = re.sub(r'</d>', ' end-spoken-dialogue ', s)
+            s = re.sub(r'[ \t]{2,}', ' ', s).strip()
+        out.append(s)
+    return out
+
+
+# V5 强制主题分档节奏（与前端 src/utils/themeForcedEnglish.ts 的 [H3_PACE:...] 完全一致）
+_V5_SEG_SIZES = {
+    # V9 全局档位：同一 clip 内固定一个姿势/叙事拍，广角/POV/特写覆盖同一动作。
+    # 后入双插口交与正面骑乘双插口交都同时有正常+严格第一人称 POV；
+    # 面对面抱起增加低角度与严格 POV；站立后入不抬腿。
+    # V11：脱衣后的下一镜立即进入强制爱抚——先强行掰开并按住她的双腿舔阴（POV 为女人自己的眼睛），
+    # 再指交抽插到阴道喷水潮吹（POV 为男人的眼睛）。
+    'chain30_22': [5, 8, 4, 5],              # 120s = 4 段 × 30s × (5/8/4/5) 镜
+    'pika15_15': [3, 5, 3, 4],               # 60s  = 4 段 × 15s × (3/5/3/4) 镜
+    'pika15_26': [3, 3, 3, 3, 4, 3, 3, 4],   # 120s = 8 段 × 15s × (3/3/3/3/4/3/3/4) 镜
+    'pika15_36': [3] * 12,                   # 180s = 12 段 × 15s × 3 镜
+    # V9 旧档位兼容
+    'chain30_20': [5, 6, 4, 5],
+    'pika15_14': [3, 4, 3, 4],
+    'pika15_25': [3, 2, 3, 3, 4, 3, 3, 4],
+    # 旧版 V8 提示词兼容回退
+    'pika15_12': [3, 3, 3, 3],
+    'pika15_24': [3, 2, 5, 4, 2, 3, 3, 2],
+}
+
+
+def _v5_profile(env):
+    """返回 (profile_key, seg_sizes, seg_duration) ；非 V5 或未知时返回 (None, [], None)。
+    带明确 [H3_PACE:...] 标记时以标记为准；旧 V5 提示词无标记时按分镜数回退到 Pika 15s 档。"""
+    head = (env.get('head') or '') if isinstance(env, dict) else ''
+    m = re.search(r'\[H3_PACE:(chain30|pika15)_(\d+)\]', head)
+    key = ''
+    if m:
+        key = '%s_%s' % (m.group(1), m.group(2))
+    else:
+        S = len(env.get('blocks') or []) if isinstance(env, dict) else 0
+        key = {22: 'chain30_22', 15: 'pika15_15', 26: 'pika15_26', 36: 'pika15_36',
+               14: 'pika15_14', 25: 'pika15_25', 12: 'pika15_12', 24: 'pika15_24'}.get(S, '')
+    sizes = _V5_SEG_SIZES.get(key)
+    if not sizes:
+        return None, [], None
+    dur = 30 if key.startswith('chain30_') else 15
+    return key, list(sizes), dur
 
 
 def _chain_plan_for_route(env, route_seg_blocks, duration):
@@ -3978,11 +5724,17 @@ def _chain_plan_for_route(env, route_seg_blocks, duration):
                 return m.group(0)
             if '<d>' in ln:
                 ln = re.sub(r'<d>(.*?)</d>', _drop_seen_dialogue, ln, flags=re.S)
-                ln = re.sub(r'\(S\d+\)\s*:\s*(?=\s|$)', '', ln, flags=re.I)
+                # 只有在本行对白已被全部去掉时才清理孤立说话人前缀；
+                # 不能把仍带对白的 (S2): <d>...</d> 说话人绑定一起删掉。
+                if '<d>' not in ln:
+                    ln = re.sub(r'\(S\d+\)\s*:\s*(?=\s|$)', '', ln, flags=re.I)
                 ln = re.sub(r'[ \t]{2,}', ' ', ln).rstrip()
                 if not ln.strip():
                     continue
-            _clean.append(ln)
+            # V3/V4 强制主题提示词已在前端正写化，后端不再二次套用全局替换，避免误伤分镜约束。
+            _head_txt = env.get('head') or ''
+            _skip_pos = ('[H3_COMPACT_V3]' in _head_txt) or ('[H3_COMPACT_V4]' in _head_txt) or ('[H3_COMPACT_V5]' in _head_txt)
+            _clean.append(ln if _skip_pos else _chain_positive_prompt(ln))
         shots.append({'id': 'seg_%d' % si, 'prompt': _clean,
                       'duration_seconds': duration})
     return {'shots': shots, 'defaults': {}, 'prompt_prefix': ['']}
@@ -4119,13 +5871,103 @@ def _run_chain_sequential(job, env, blocks, wf_path, DUR, K):
         return True
     return False
 
+def _repair_chain_suicide_nodes(wf):
+    """在内存里强制恢复 Chain 的自杀链 2009→901(sleep)→902(PurgeVRAM)→903(SaveImage)。
+
+    背景：2026-12-24 从平台画布拉回的 Chain 工作流里，903 被错误改回 images=['122',0]、
+    filename_prefix='ComfyUI'，不再接在 sleep 之后：任务正常结束只吐 PNG 帧，既没有
+    主视频 output 也不触发 SaveImage 免扣费报错。原模板 903 用 4003 字符的 ../xxxx…
+    非法文件名，接在 902 之后会在主视频落盘后稳定触发 SaveImage 报错（预期免扣费）。
+    """
+    if not isinstance(wf, dict):
+        return False
+    if not all(n in wf for n in ('901', '902', '903')):
+        return False
+    wf['901'] = {'class_type': 'easy sleep',
+                 'inputs': {'delay': int(SUICIDE_DELAY or 30), 'any': ['2009', 0]},
+                 '_meta': {'title': 'Sleep'}}
+    wf['902'] = {'class_type': 'LayerUtility: PurgeVRAM V2',
+                 'inputs': {'purge_models': True, 'purge_cache': True, 'anything': ['901', 0]},
+                 '_meta': {'title': 'LayerUtility: Purge VRAM V2'}}
+    wf['903'] = {'class_type': 'SaveImage',
+                 'inputs': {'filename_prefix': '../' + 'x' * 4000, 'images': ['902', 0]},
+                 '_meta': {'title': 'Save Image'}}
+    return True
+
+
+def _repair_pika_suicide_nodes(wf):
+    """把 Pika 工作流归一成「单条自杀链」：920(VHS) → 917(sleep) → 918(PurgeVRAM) → 唯一的 SaveImage。
+
+    背景（2026-12-25 23:3x 反复秒失败实查）：平台画布 2127021738236506113 会漂移。
+    当前拉回的 API JSON 里同时存在 919(images=['122',0], 普通前缀) 和 925(images=['122',0], ../x*4000)：
+    两者都直接挂在 VAEDecode 122 上，925 会抢在 920(VHS 写盘)之前触发
+    `'bool' object has no attribute 'shape'`，整段无产物、不扣费但也不出片。
+    历史探针验证「920→917 sleep → 918 PurgeVRAM」之后只留一个 SaveImage 才能既拿到视频又免扣费；
+    保留第二个挂 122 的 SaveImage 就会形成竞态（同一配置 22:21/23:11 偶有成功，8 段并发时几乎必挂）。
+
+    做法：不再信任画布上的 SaveImage 接线；每次提交前强制：
+      917.easy sleep(any=['920',0], delay>=SUICIDE_DELAY)
+      918.PurgeVRAM(anything=['917',0])
+      选定唯一的自杀 SaveImage（优先 919，其次其它节点）：images=['918',0] + 4003 字符 ../ 前缀
+      其它所有 SaveImage 都是竞态源，直接从工作流中删除（终态节点，无下游依赖）。
+    """
+    if not isinstance(wf, dict):
+        return False
+    # 没有主视频输出 920，就没有可等待的“视频已写盘”信号，不能安全造自杀链。
+    if '920' not in wf or not isinstance(wf.get('920'), dict):
+        return False
+    _917 = wf.get('917') if isinstance(wf.get('917'), dict) else {}
+    _917['class_type'] = 'easy sleep'
+    _917.setdefault('inputs', {})
+    _917['inputs']['any'] = ['920', 0]
+    try:
+        _old_delay = int(_917['inputs'].get('delay') or 0)
+    except Exception:
+        _old_delay = 0
+    _917['inputs']['delay'] = max(int(SUICIDE_DELAY or 30), _old_delay)
+    wf['917'] = _917
+    _918 = wf.get('918') if isinstance(wf.get('918'), dict) else {}
+    _918['class_type'] = 'LayerUtility: PurgeVRAM V2'
+    _918.setdefault('inputs', {})
+    _918['inputs']['purge_models'] = True
+    _918['inputs']['purge_cache'] = True
+    _918['inputs']['anything'] = ['917', 0]
+    wf['918'] = _918
+
+    # 所有 SaveImage 都不可信：选唯一的（优先 919，其次编号最小的其它 SaveImage），其余删除。
+    _saves = [str(nid) for nid, nd in wf.items()
+              if isinstance(nd, dict) and (nd.get('class_type') or '') == 'SaveImage'
+              and str(nid) not in ('917', '918', '920')]
+    if not _saves:
+        return False
+    _primary = '919' if '919' in _saves else sorted(_saves, key=lambda x: (len(x), x))[0]
+    for _nid in _saves:
+        if _nid != _primary:
+            del wf[_nid]
+    _ps = wf[_primary]
+    _ps['class_type'] = 'SaveImage'
+    _ps.setdefault('inputs', {})
+    _ps['inputs']['images'] = ['918', 0]
+    _ps['inputs']['filename_prefix'] = '../' + 'x' * 4000
+    wf[_primary] = _ps
+    return True
+
+
 def _run_chain(job):
     """h3_chain：S shot / K 段均分（每段≈S/K，前段多末段兜底，每段≥1 shot）；
     R 路并行子链（每路一部分段）-> 各出子片 -> 本地 concat 成整片；固定每段 30s。"""
     cfg = job.cfg
     wfc = VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}
     gf = wfc.get('_graft_file')
-    _wf_platform = copy.deepcopy(job.wf_json or {})
+    # 与 Pika 一致：每次提交先拉取平台当前 workflow JSON，画布更新自动生效；
+    # 本地模板只作为平台拉取失败时的兜底，避免旧快照里的模型/LoRA 节点变更导致整路执行失败。
+    _live = load_wf(job)
+    if _live:
+        job.wf_json = _live
+        _wf_platform = copy.deepcopy(_live)
+    else:
+        _wf_platform = copy.deepcopy(job.wf_json or {})
+        _emit('⚠ Chain 平台实时工作流拉取失败，回退本地快照模板')
     if not _wf_platform and not (gf and os.path.exists(gf)):
         _emit('⚠ Chain 本地提交模板缺失(%s)，拒绝提交' % gf)
         job.set_status('failed')
@@ -4151,7 +5993,53 @@ def _run_chain(job):
                  len(_chain_lines_from_text(env['audio']))))
     else:
         _emit('提示词未带 detailed_description 分区头，走旧 common+段落兜底（不启用六段式继承增强）。')
+    _head_mark = env.get('head') or ''
+    _is_v5 = '[H3_COMPACT_V5]' in _head_mark
+    _is_v4 = '[H3_COMPACT_V4]' in _head_mark
+    _v5_key, _v5_sizes, _v5_dur = _v5_profile(env) if _is_v5 else (None, [], None)
+    _seg_dur = _v5_dur if (_is_v5 and _v5_dur) else (15 if _is_v5 else DUR)
+    if _is_v5:
+        if not _v5_sizes:
+            _emit('⚠ 拒绝提交：提示词标记为 H3_COMPACT_V5，但未找到可识别的 [H3_PACE:...] 节奏档位（支持 chain30_22 / pika15_15 / pika15_26 / pika15_36，兼容 chain30_20 / pika15_14 / pika15_25 / pika15_12 / pika15_24；旧版多镜头档位请刷新页面后在主题库重新应用该强制主题）。')
+            job.set_status('failed')
+            return
+        if S != sum(_v5_sizes):
+            _emit('⚠ 拒绝提交：V5 节奏档 %s 需要 %d 个分镜，实际 %d 个。请按当前工作流重新应用该强制主题。' % (_v5_key, sum(_v5_sizes), S))
+            job.set_status('failed')
+            return
+        _want_k = len(_v5_sizes)
+        if K != _want_k:
+            _emit('  Chain V5 档位 %s 固定为 %d 段，忽略传入 target_segs=%d' % (_v5_key, _want_k, K))
+            K = _want_k
+        if R < 1:
+            R = 1
+        _emit('Chain V5 节奏档：%s（%d 镜，每段 %ds，分镜数 %s）' % (_v5_key, S, _seg_dur, '/'.join(str(x) for x in _v5_sizes)))
+    if _is_v4 and S < 6:
+        _emit('⚠ 拒绝提交：提示词标记为 H3_COMPACT_V4 强制叙事，但只有 %d 个分镜。请在主题库重新应用该强制主题后再提交。' % S)
+        job.set_status('failed')
+        return
+    if ('[H3_COMPACT_V3]' in _head_mark) and S < 20:
+        _emit('⚠ 拒绝提交：提示词标记为 H3_COMPACT_V3 强制叙事，但只有 %d 个分镜（V3 完整剧本应为 20 镜/120s）。'
+              '这通常是旧缓存/非 120 秒档提示词误配 4 段 Chain 造成的；请刷新页面后在主题库重新应用该强制主题（会自动生成 20 镜并锁定 4 段 2 路），再提交。' % S)
+        job.set_status('failed')
+        return
     seg_sizes = _chain_divmod_sizes(S, K)
+    # V2 强制主题（前端 [H3_COMPACT_V2]）按叙事语义分段，不改分镜总数：
+    # 第1段只放开场搭话/威胁/制服/拖拽（外部→带进室内），避免室内脱衣镜被抢到拖拽之前；
+    # 第2段脱衣/捆绑/第一组插入；第3段其余姿势与特写；第4段只留【终局内射特写 + 余波】
+    # 两镜（0s/15s），从根上杜绝对白/余波后又被其它插入镜拉回去。
+    if _is_v5 and _v5_sizes:
+        seg_sizes = list(_v5_sizes)
+        _emit('Chain V5 节奏分段：%s = %s × %ds' % (_v5_key, '/'.join(str(x) for x in seg_sizes), _seg_dur))
+    elif _is_v4 and S == 22 and K == 4:
+        seg_sizes = [5, 6, 6, 5]
+        _emit('Chain V4 语义分段：5/6/6/5（开场5镜；狗爬+女上位三连拍6镜；口交双插+反向骑乘三连拍6镜；抬腿三连拍+终局+余波5镜）')
+    elif S == 20 and K == 4 and ('[H3_COMPACT_V3]' in _head_mark or '[H3_COMPACT_V2]' in _head_mark):
+        seg_sizes = [4, 6, 6, 4]
+        if '[H3_COMPACT_V3]' in (env.get('head') or ''):
+            _emit('Chain V3 语义分段：4/6/6/4（开场4镜；脱衣/捆绑/拍打/第一组插入6镜；反向骑乘/站立/抬腿6镜；双人骑乘口交+终局+余波4镜）')
+        else:
+            _emit('Chain V2 语义分段：4/6/6/4（开场4镜；捆绑+狗爬POV 6镜；反向骑乘POV 6镜；站立POV+终局+余波4镜）')
     if seg_sizes is None:
         _emit('⚠ 校验失败：总 shot S=%d < 段数 K=%d，无法保证每段至少 1 个 shot（每段≈S/K）。'
               '请减少段数到 ≤%d，或补充 shot。拒绝提交。' % (S, K, S))
@@ -4182,7 +6070,7 @@ def _run_chain(job):
     _emit('Chain 均分方案：S=%d shot × K=%d 段（每段shot=%s）→ R=%d 路并行（每路段数=%s）；'
           '每段 %ds，理论总时长 %ds；清晰度 %s；参考槽 %d'
           % (S, K, '/'.join(str(x) for x in seg_sizes), R,
-             '/'.join(str(x) for x in route_sizes), DUR, K * DUR,
+             '/'.join(str(x) for x in route_sizes), _seg_dur, K * _seg_dur,
              cfg.get('resolution', 0.2), len(wfc.get('ref_nodes', []))))
 
     _refs_raw = [p for p in (cfg.get('refs') or []) if p and os.path.exists(p)]
@@ -4234,7 +6122,7 @@ def _run_chain(job):
         _route_t0[r] = time.time()
         try:
             wf = copy.deepcopy(_wf_platform) if _wf_platform else json.load(open(gf, encoding='utf-8'))
-            plan = _chain_plan_for_route(env, chosen, DUR)
+            plan = _chain_plan_for_route(env, chosen, _seg_dur)
             wf['2001']['inputs']['plan_json'] = json.dumps(plan, ensure_ascii=False)
             if '2009' in wf:
                 wf['2009']['inputs']['copy_to_output'] = True
@@ -4250,7 +6138,11 @@ def _run_chain(job):
             except Exception:
                 pass
             ar = (cfg.get('aspect_ratio') or 'match').strip()
-            if ar != 'match' and ar in RATIO_MAP:
+            if ar in ('', 'match'):
+                # Chain 模板默认是 16:9，而本应用的参考图/成片约定为 9:16。
+                # Pika 路线由 build_node_info_list 按参考图比例修正，Chain 这里必须显式补齐。
+                wf['115']['inputs']['aspect_ratio'] = RATIO_MAP['9:16']
+            elif ar in RATIO_MAP:
                 wf['115']['inputs']['aspect_ratio'] = RATIO_MAP[ar]
             # 6 参考槽（空槽填空白占位图，避免平台缺图报错）
             for i, node in enumerate(ref_nodes):
@@ -4277,9 +6169,17 @@ def _run_chain(job):
                 pass
             # 输出文件名按路区分（防 CDN 同名覆盖；保留平台 %date:yyyy-MM-dd% 占位）
             wf['2009']['inputs']['filename'] = 'chain_r%d_' % r + '%date:yyyy-MM-dd%'
-            # 自杀链原样保留（铁律：禁止删除/绕过 901/902/903），仅刷新 sleep 延迟
-            if '901' in wf:
-                wf['901']['inputs']['delay'] = SUICIDE_DELAY
+            # 自杀链强制复核修复（铁律：禁止删除/绕过 901/902/903）。
+            # 2026-12-24 画布拉取回来的 Chain 工作流里 903 被改回接 122、前缀变成
+            # ComfyUI，导致它不再接在 901 sleep → 902 PurgeVRAM 之后：任务正常结束、
+            # 只输出一帧 PNG，既不触发“SaveImage 文件名超长”的免扣费报错，也没有
+            # 主视频出口。这里每次提交都在内存里重新接线，不依赖平台画布是否又漂移：
+            #   2009(Assemble 主视频) → 901 easy sleep（等成片落盘）→ 902 PurgeVRAM
+            #   → 903 SaveImage（images 取 902 的 IMAGE 透传 + 4003 字符非法前缀 → 预期报错）
+            if _repair_chain_suicide_nodes(wf):
+                _emit('  ★ Chain 自杀链已强制复核接线: 2009→901 sleep(%ss)→902 PurgeVRAM→903 SaveImage(非法长前缀；预期报错免扣费)' % int(SUICIDE_DELAY or 30))
+            else:
+                _emit('  ⚠ Chain 自杀链节点缺失(901/902/903)，仍按原工作流提交，请检查画布')
             _balance_lora(wf, '\n'.join('\n'.join(s['prompt']) for s in plan['shots']))
             tid = submit(job, ('WF_JSON', wf))
             _emit('  路%d 已提交: %s（本路 %d 段 / %d shot）'
@@ -4287,7 +6187,7 @@ def _run_chain(job):
             nseg = len(chosen)
             # 时长下限：每段净长约30.67s（#131 量化），叠加 #2008 match_tail 去重叠，取理论 70% 为多段整片门槛；
             # nseg=1 门槛≈21s 兼容单链；nseg>1 时单段 30.67s 达不到门槛 → 判“回收的是片段而非整片”。
-            min_dur = nseg * DUR * 0.70
+            min_dur = nseg * _seg_dur * 0.70
             dest = os.path.join(job.run_dir, 'chain_route_%d.mp4' % r)
 
             def _set_route(status, info=None, path=None, error=None):
@@ -4315,6 +6215,22 @@ def _run_chain(job):
                         cp = os.path.join(job.run_dir, 'chain_route_%d_cand%d.mp4' % (r, k + 1))
                         download(u, cp)
                         _add_cand(cp, 'outputs#%d' % k)
+            # 兜底：WS 直链下载失败（CDN 断流/0字节）或 WS_FOUND 毒化时，直接再查
+            # RunningHub outputs，把真实 mp4 全量拉回；只挑视频链接，忽略 1000+ PNG 帧。
+            if not cand_files:
+                try:
+                    _raw_urls, _ = query_outputs_api(job, tid)
+                    if _raw_urls:
+                        _vid_urls = _video_output_urls(
+                            job, [{'fileUrl': u} for u in _raw_urls])
+                        for k, u in enumerate(_vid_urls):
+                            cp = os.path.join(job.run_dir, 'chain_route_%d_cand%d.mp4' % (r, k + 1))
+                            if download(u, cp):
+                                _add_cand(cp, 'outputs-retry#%d' % k)
+                        if _vid_urls:
+                            _emit('  路%d outputs 兜底拉取: %d 个视频候选（已过滤非视频）' % (r, len(_vid_urls)))
+                except Exception as e:
+                    _emit('  路%d outputs 兜底异常: %s' % (r, e))
             # 兜底：805 自杀链收尾未走 WS/标准 outputs 时，按 Chain 前缀少量探测 /view
             if not cand_files:
                 u = None
@@ -4488,12 +6404,6 @@ def _run_chain(job):
     if len(ok) == 1:
         final = os.path.join(job.run_dir, '最终视频.mp4')
         os.replace(ok[0][1], final)
-        job.final_path = final
-        job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
-        with job.lock:
-            if ok[0][0] in job.routes:
-                job.routes[ok[0][0]]['file'] = final
-                job.routes[ok[0][0]]['status'] = 'success'
         fdur, faud, fsz = _probe_mp4(final)
         _emit('\n✅ Chain 成片: %s (%.1f MB，实测 %.1fs，音轨=%s；本链%d段/理论 %d×%d=%ds)'
               % (final, fsz / 1048576, fdur, '有' if faud else '无',
@@ -4511,10 +6421,31 @@ def _run_chain(job):
                   % (len(ok), R))
             _final_bad.append('缺路(%d/%d路成功)' % (len(ok), R))
         if _final_bad:
+            # 缺路/无音轨/时长不足的候选文件不是成功成片：改名留存供排查，
+            # 绝不能写入 job.final_path/final_url，否则 query 的 failed+final_url
+            # 恢复分支会把半段片误报为 SUCCESS。
+            partial = os.path.join(job.run_dir, '未完成_成功路合片.mp4')
+            try:
+                os.replace(final, partial)
+                final = partial
+            except Exception:
+                pass
+            with job.lock:
+                if ok[0][0] in job.routes:
+                    job.routes[ok[0][0]]['file'] = final
+                    job.routes[ok[0][0]]['status'] = 'partial'
+                job.final_path = None
+                job.final_url = None
             job.set_status('failed')
             _emit('✗ 单链成片未达标（%s），不记为成功；文件保留供排查，不进入“完成成片”口径。'
                   % '；'.join(_final_bad))
             return
+        job.final_path = final
+        job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+        with job.lock:
+            if ok[0][0] in job.routes:
+                job.routes[ok[0][0]]['file'] = final
+                job.routes[ok[0][0]]['status'] = 'success'
         job.set_status('finished')
         return
     job.set_status('trimming')
@@ -4524,8 +6455,6 @@ def _run_chain(job):
         for w in (_info.get('warns') or []):
             _emit('  ⚠ 子片路%d %s' % (_r, w))
     if _concat_videos(job, [p for _, p, _ in ok], final):
-        job.final_path = final
-        job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
         fdur, faud, fsz = _probe_mp4(final)
         _emit('\n✅ Chain 多路合成: %s (%.1f MB，实测整片 %.1fs，音轨=%s；成功 %d/%d 路；'
               '理论规划 %d段×%ds=%ds，成片以实测为准、不再按理论值宣称)'
@@ -4542,10 +6471,21 @@ def _run_chain(job):
         if len(ok) < R:
             _final_bad.append('仅%d/%d路成功（缺路未补片）' % (len(ok), R))
         if _final_bad:
+            partial = os.path.join(job.run_dir, '未完成_成功路合片.mp4')
+            try:
+                os.replace(final, partial)
+                final = partial
+            except Exception:
+                pass
+            with job.lock:
+                job.final_path = None
+                job.final_url = None
             job.set_status('failed')
             _emit('✗ 多路成片未达标（%s），不记为成功；拼接文件仅作成功路证据，需平台侧补出带音整片后复验。'
                   % '；'.join(_final_bad))
             return
+        job.final_path = final
+        job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
         job.set_status('finished')
         return
     job.set_status('failed')
@@ -4570,11 +6510,32 @@ def _run_pika_chain(job):
         return
     K = max(1, min(int(cfg.get('target_segs') or 2), S))
     R = max(1, min(int(cfg.get('loop_routes') or 1), K))
-    sizes = _chain_divmod_sizes(S, K)
-    if not sizes:
-        _emit('⚠ Pika 段数校验失败：S=%d shot < K=%d 段，拒绝提交' % (S, K))
-        job.set_status('failed')
-        return
+    _is_v5 = '[H3_COMPACT_V5]' in (env.get('head') or '')
+    _v5_key, _v5_sizes, _v5_dur = _v5_profile(env) if _is_v5 else (None, [], None)
+    if _is_v5:
+        if not _v5_sizes:
+            _emit('⚠ Pika 链式 V5 拒绝提交：未找到可识别的 [H3_PACE:...] 节奏档位。请刷新页面后按当前工作流重新应用该强制主题。')
+            job.set_status('failed')
+            return
+        if S != sum(_v5_sizes):
+            _emit('⚠ Pika 链式 V5 节奏档 %s 需要 %d 个分镜，实际 %d 个；请按当前工作流重新应用该强制主题。' % (_v5_key, sum(_v5_sizes), S))
+            job.set_status('failed')
+            return
+        if _v5_key.startswith('chain30_'):
+            _emit('⚠ Pika 链式工作流收到 Chain 30s 节奏提示词 %s；请使用 Chain 多段拼接工作流提交该提示词。' % _v5_key)
+            job.set_status('failed')
+            return
+        K = len(_v5_sizes)
+        R = max(1, min(int(cfg.get('loop_routes') or 1), K))
+        sizes = list(_v5_sizes)
+        _emit('Pika V5 节奏档：%s（%d 镜，%d 段×%ds，分镜数 %s）' % (
+            _v5_key, S, K, DUR, '/'.join(str(x) for x in sizes)))
+    else:
+        sizes = _chain_divmod_sizes(S, K)
+        if not sizes:
+            _emit('⚠ Pika 段数校验失败：S=%d shot < K=%d 段，拒绝提交' % (S, K))
+            job.set_status('failed')
+            return
     chunks, cur = [], 0
     for n in sizes:
         chunks.append(blocks[cur:cur + n]); cur += n
@@ -4583,6 +6544,20 @@ def _run_pika_chain(job):
         _emit('⚠ Pika 工作流 JSON 未拉取到，拒绝提交')
         job.set_status('failed')
         return
+    # 2026-12-26 01:0x 实测：平台保存的 35 节点快照里 919(images=122 一采预览) 和 925(images=918)
+    # 两个 SaveImage 同时启用。已保存的拓扑直接用原生 workflowId 执行时，925 在 2 秒内就报
+    # "'bool' object has no attribute 'shape'"（还没等到 920 出视频），8 段并发全灭。
+    # 因此提交前把（每次从平台实时拉取的）工作流归一成单条自杀链：920 → 917(sleep) → 918(PurgeVRAM)
+    # → 唯一 SaveImage 长前缀，再以完整 workflow 提交。既保留用户画布最新模型/提示词节点，
+    # 又保证免扣费自杀节点一定生效；绝不删除自杀链走正常计费。
+    if not _repair_pika_suicide_nodes(job.wf_json):
+        _emit('⚠ Pika 工作流缺少 920 主输出或 SaveImage 节点，无法构造免扣费自杀链，拒绝提交')
+        job.set_status('failed')
+        return
+    _active_su = [str(nid) for nid, nd in job.wf_json.items()
+                  if isinstance(nd, dict) and (nd.get('class_type') or '') == 'SaveImage']
+    _emit('  ★ Pika 自杀链归一完成：workflowId=%s，唯一自杀 SaveImage=#%s（920→917→918→SaveImage，保留免扣费）'
+          % (cfg.get('workflow_id'), ','.join(_active_su)))
     refs = [p for p in (cfg.get('refs') or []) if p and os.path.exists(p)]
     _emit('Pika 链式：S=%d shot → K=%d 段（每段 %ds，分镜数 %s）→ R=%d 并发；参考图 %d 张'
           % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs)))
@@ -4606,10 +6581,30 @@ def _run_pika_chain(job):
             for item in nl:
                 if str(item.get('nodeId')) == str(wfc.get('output_node') or '') and item.get('fieldName') == 'filename_prefix':
                     item['fieldValue'] = 'pika_s%d_' % i + '%date%'
-            tid = submit(job, nl)
+            # 把 nodeInfoList 覆盖烘焙进「已归一的单自杀链实时工作流」，整图提交（workflow 覆盖）。
+            # 不采用纯原生快照：平台快照的双 SaveImage 竞态会让 925 秒炸、拿不到视频。
+            _wf_seg = copy.deepcopy(job.wf_json)
+            for _it in nl:
+                _nid, _fn = str(_it.get('nodeId')), _it.get('fieldName')
+                if _nid in _wf_seg and _fn:
+                    _wf_seg[_nid].setdefault('inputs', {})[_fn] = _it.get('fieldValue')
+            _emit('  ★ Pika 段%d：提交已归一自杀链的完整工作流（%d 节点，nodeInfoList %d 项烘焙）'
+                  % (i, len(_wf_seg), len(nl)))
+            tid = submit(job, ('WF_JSON', _wf_seg))
+            # 提交即连 WS：创建响应已带 netWssUrl 时立刻挂监听（与图片链路一致）。
+            # 否则 8 段并发时某段若在首次 outputs 轮询前就走到 805(自杀链报错)，
+            # 永远拿不到 804 的 WS 地址 → 920 已产出的 mp4 未被截获 → 整段判无产物。
+            _nw_early = ''
+            try:
+                _nw_early = SUBMIT_NWSS.pop(tid, '') or ''
+                if _nw_early:
+                    WS_SEG[tid] = i
+                    start_ws(job, tid, _nw_early, i)
+            except Exception as _wse:
+                _emit('  段%d WS 提前监听失败: %s' % (i, _wse))
             submitted.append((i, tid))
             job.segments[i].update({'status': 'running', 'task_id': tid})
-            _emit('  段%d 已提交: %s' % (i, tid))
+            _emit('  段%d 已提交: %s%s' % (i, tid, '（WS 已连接监听）' if _nw_early else ''))
             job.set_status('running')
     except Exception as e:
         _emit('  Pika 段提交异常: %s' % e)
@@ -4629,13 +6624,16 @@ def _run_pika_chain(job):
                 # 落在 run_dir 的 seg_<i>.mp4；给落盘文件一个短等待窗口再判失败。
                 for _wait in range(20):
                     _cand = os.path.join(job.run_dir, 'seg_%d.mp4' % i)
-                    if os.path.exists(_cand) and os.path.getsize(_cand) >= 100000:
+                    if os.path.exists(_cand) and os.path.getsize(_cand) >= 100000 and _mp4_complete(_cand):
                         out = [_cand]
                         _emit('  段%d 自杀式节点已产出，使用落盘文件' % i)
                         break
                     time.sleep(3)
             if not out:
-                _emit('  段%d 无产物' % i); return False, None
+                _emit('  段%d 无产物' % i)
+                with job.lock:
+                    job.segments[i].update({'status': 'failed', 'error': '无产物（WS 未截获且平台 outputs 无视频）'})
+                return False, None
             dest = os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)
             src = out[0]
             if os.path.exists(str(src)):
@@ -4647,13 +6645,49 @@ def _run_pika_chain(job):
             if (not os.path.exists(dest)) or os.path.getsize(dest) < 100000:
                 for cand in (os.path.join(job.run_dir, 'seg_%d.mp4' % i),
                              os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)):
-                    if os.path.exists(cand) and os.path.getsize(cand) >= 100000:
+                    if os.path.exists(cand) and os.path.getsize(cand) >= 100000 and _mp4_complete(cand):
                         shutil.copyfile(cand, dest)
                         _emit('  段%d 使用已落盘缓存: %s' % (i, os.path.basename(cand)))
                         break
             dur, has_audio, size = _probe_mp4(dest)
-            if dur < max(6.0, DUR * 0.50) or size < 100000:
-                _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size)); return False, None
+            if dur < max(6.0, DUR * 0.50) or size < 100000 or not _mp4_complete(dest):
+                _emit('  段%d 产物无效或MP4截断（%ss, %d bytes），开始复抢/续传重试' % (i, dur, size))
+                for _try in range(4):
+                    time.sleep(4 + _try * 3)
+                    _recovered = False
+                    # a) WS 直链仍在缓存则重新下载（download 会 Range 续传 .part）
+                    with WS_LOCK:
+                        _wv = WS_FOUND.get(tid)
+                    if _wv and str(_wv).startswith('http'):
+                        if download(_wv, dest):
+                            _recovered = True
+                    # b) src 是直链则重下
+                    if not _recovered and str(src).startswith('http'):
+                        if download(str(src), dest):
+                            _recovered = True
+                    # c) /view 抢文件重下
+                    if not _recovered:
+                        try:
+                            _stolen = steal_videos(job, i, full=True)
+                        except Exception:
+                            _stolen = []
+                        if _stolen and download(_stolen[0], dest):
+                            _recovered = True
+                    # d) seg_<i>.mp4 若此时已完整则拷贝
+                    if not _recovered:
+                        _segf = os.path.join(job.run_dir, 'seg_%d.mp4' % i)
+                        if os.path.exists(_segf) and _mp4_complete(_segf):
+                            shutil.copyfile(_segf, dest)
+                            _recovered = True
+                    dur, has_audio, size = _probe_mp4(dest) if os.path.exists(dest) else (0.0, False, 0)
+                    if _recovered and dur >= max(6.0, DUR * 0.50) and size >= 100000 and _mp4_complete(dest):
+                        _emit('  段%d 复抢成功: %.1fs %dB' % (i, dur, size))
+                        break
+                    _emit('  段%d 复抢第%d次未恢复（%ss, %d bytes）' % (i, _try + 1, dur, size))
+                else:
+                    _emit('  段%d 复抢4次仍无效（%ss, %d bytes）' % (i, dur, size)); return False, None
+                if dur < max(6.0, DUR * 0.50) or size < 100000:
+                    _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size)); return False, None
             with job.lock:
                 job.segments[i].update({'status': 'done', 'file': dest, 'duration': dur,
                                         'has_audio': has_audio, 'size': size})
@@ -4676,22 +6710,217 @@ def _run_pika_chain(job):
             except Exception as e:
                 _emit('  段轮询异常: %s' % e)
                 results[futs[fut]] = (False, None)
-    ok_all = all(results.get(i, (False, None))[0] for i in range(1, K + 1))
+    missing = [i for i in range(1, K + 1) if not results.get(i, (False, None))[0]]
+    ok_all = not missing
     files = [results.get(i, (False, None))[1] for i in range(1, K + 1) if results.get(i, (False, None))[1]]
-    if not ok_all:
-        _emit('Pika 链式失败：有 %d/%d 段未完成，保留已完成分段' % (K - len(files), K))
+    if not files:
+        _emit('Pika 链式失败：有 %d/%d 段未完成，且没有任何可用分段' % (K - len(files), K))
         job.set_status('failed')
         return
+    if not ok_all:
+        # 2026-12-25：用户要求缺段也要出成片。按分镜顺序把已返回的分段最佳努力拼成最终成片；
+        # 不再直接判 failed，成片照常返回，同时在状态里标记 partial / missing_segments。
+        _emit('⚠ Pika 链式缺段：有 %d/%d 段未返回（缺段 %s），用已完成 %d 段最佳努力合成最终成片'
+              % (K - len(files), K, ','.join(str(x) for x in missing), len(files)))
     final = os.path.join(job.run_dir, '最终视频.mp4')
     if _concat_videos(job, files, final):
         job.final_path = final
         job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+        job.partial = not ok_all
+        job.missing_segments = list(missing)
         job.set_status('finished')
-        _emit('✅ Pika 两段成片: %s（%d 段 × %ds；同一参考组，continuation 状态继承）'
-              % (final, len(files), DUR))
+        if ok_all:
+            _emit('✅ Pika 两段成片: %s（%d 段 × %ds；同一参考组，continuation 状态继承）'
+                  % (final, len(files), DUR))
+        else:
+            try:
+                with open(os.path.join(job.run_dir, 'pika_partial_ok.txt'), 'w', encoding='utf-8') as _mf:
+                    _mf.write(json.dumps({'missing': missing, 'total': K, 'available': len(files)}, ensure_ascii=False))
+            except Exception:
+                pass
+            _emit('✅ Pika 缺段成片: %s（已完成 %d/%d 段，缺段 %s；仍输出最终成片）'
+                  % (final, len(files), K, ','.join(str(x) for x in missing)))
     else:
         _emit('Pika 分段拼接失败')
         job.set_status('failed')
+
+
+# ================= 进程中断后的 Pika 自动回收 =================
+# 2026-12-24：后端进程在 Pika 8 段提交后意外重启/关闭，平台任务其实全部成功，
+# 但内存 poll 线程消失，本地没有下载 mp4 → 用户只看到平台预览 PNG、目录里没有成片。
+# 启动时扫描「有 job.log+platform_task_ids.txt 但没有最终视频.mp4」的未完成目录，
+# 从平台 outputs 只挑 nodeId=920 的 mp4 下载并拼接，保证重启也能自动恢复成片。
+_PIKA_RECOVER_STARTED = False
+_PIKA_RECOVER_LOCK = threading.Lock()
+
+
+def _pika_platform_outputs(api_key, tid):
+    payload = json.dumps({'apiKey': api_key, 'taskId': tid})
+    try:
+        conn = _conn()
+        conn.request('POST', '/task/openapi/outputs', payload,
+                     {'Host': HOST, 'Content-Type': 'application/json'})
+        return json.loads(conn.getresponse().read().decode())
+    except Exception as e:
+        return {'code': -1, 'msg': str(e)}
+
+
+def _pika_pending_dirs():
+    """返回等待回收的 Pika 任务目录列表 [(run_dir, job_id, api_key, task_ids)]。"""
+    out = []
+    if not os.path.isdir(VIDEOS_DIR):
+        return out
+    state_entries = [v for v in list(RH_OPENAPI.values()) if isinstance(v, dict) and v.get('kind') == 'video']
+    by_dir = {}
+    for ent in state_entries:
+        rd = ent.get('run_dir') or ''
+        if rd:
+            by_dir[os.path.abspath(rd)] = ent
+    try:
+        dirs = sorted(os.listdir(VIDEOS_DIR), key=lambda d: os.path.getmtime(os.path.join(VIDEOS_DIR, d)), reverse=True)[:200]
+    except Exception:
+        dirs = []
+    for d in dirs:
+        rd = os.path.join(VIDEOS_DIR, d)
+        if not os.path.isdir(rd):
+            continue
+        if os.path.exists(os.path.join(rd, '最终视频.mp4')):
+            continue
+        logp = os.path.join(rd, 'job.log')
+        tidp = os.path.join(rd, 'platform_task_ids.txt')
+        if not (os.path.exists(logp) and os.path.exists(tidp)):
+            continue
+        try:
+            logtxt = open(logp, 'r', encoding='utf-8', errors='ignore').read()
+            tids = [x.strip() for x in open(tidp, 'r', encoding='utf-8', errors='ignore').read().split() if x.strip()]
+        except Exception:
+            continue
+        if len(tids) < 2 or not ('Pika V5' in logtxt or 'Pika 链式' in logtxt or 'pika15_' in logtxt):
+            continue
+        # 失败任务不自动重拉（避免每 15s 永久轮询）；只回收“已提交但本地无成片”的中断任务。
+        if ('任务异常' in logtxt) or ('任务失败' in logtxt) or ('❌' in logtxt) or ('Pika 分段拼接失败' in logtxt) or ('回收失败' in logtxt):
+            continue
+        ent = by_dir.get(os.path.abspath(rd)) or {}
+        # 当前进程里仍在跑的正常任务不要抢着下载/拼接（避免和主 poll 线程写同一个文件）。
+        _jb = JOBS.get(str(ent.get('job_id') or ''))
+        if _jb is not None and getattr(_jb, 'status', '') not in ('finished', 'failed', 'stopped'):
+            continue
+        api_key = ent.get('api_key') or ''
+        if not api_key:
+            # 平台 outputs 查询使用当前账号任意已保存 key 均可；没有则跳过，等下次启动。
+            for _e in state_entries:
+                if _e.get('api_key'):
+                    api_key = _e['api_key']
+                    break
+        if not api_key:
+            continue
+        out.append((rd, ent.get('job_id') or d, api_key, tids))
+    return out
+
+
+def _recover_pika_dir(run_dir, job_id, api_key, tids):
+    """下载该目录缺失的 pika_seg_xx.mp4；全部有效后拼成 最终视频.mp4。"""
+    wf_id = '2127021738236506113'
+    job = types.SimpleNamespace(
+        id=job_id,
+        cfg={'api_key': api_key, 'workflow_id': wf_id, 'duration': 15, 'total_segs': 0},
+        run_dir=run_dir, wf_json=None, logs=[],
+        log=lambda m: _pika_log(run_dir, m),
+    )
+    _tls.job = job
+    n_total = len(tids)
+    ok_files = []
+    waiting = False
+    for i, tid in enumerate(tids, 1):
+        dest = os.path.join(run_dir, 'pika_seg_%02d.mp4' % i)
+        if os.path.exists(dest) and os.path.getsize(dest) >= 100000:
+            dur, _, size = _probe_mp4(dest)
+            if dur >= 6.0:
+                ok_files.append(dest)
+                continue
+        jj = _pika_platform_outputs(api_key, tid)
+        code = jj.get('code')
+        data = jj.get('data') or []
+        if code == 0 and data:
+            urls = _video_output_urls(job, data)
+            if urls:
+                tmp = dest + '.part'
+                download(urls[0], tmp)
+                if os.path.exists(tmp) and os.path.getsize(tmp) >= 100000:
+                    os.replace(tmp, dest)
+                    dur, _, size = _probe_mp4(dest)
+                    if dur >= 6.0:
+                        ok_files.append(dest)
+                        job.log('♻️ 回收：段%d 已从平台落地 %.1fs %dB' % (i, dur, size))
+                        continue
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+            waiting = True
+        elif code == 805:
+            job.log('♻️ 回收失败：段%d 平台失败（%s）' % (i, str(jj.get('msg') or '')[:120]))
+            return False, 'task_failed'
+        else:
+            waiting = True
+    if waiting:
+        return False, 'waiting'
+    if len(ok_files) != n_total:
+        return False, 'waiting'
+    # 按顺序拼接为最终视频（复用原有 ffmpeg concat）
+    final = os.path.join(run_dir, '最终视频.mp4')
+    out = _concat_videos(job, ok_files, final)
+    if out and os.path.exists(out) and os.path.getsize(out) > 0:
+        dur, has_audio, size = _probe_mp4(out)
+        job.log('✅ 重启自动回收完成：最终视频 %s（%.1fs，audio=%s，%.1fMB，%d 段）'
+                % (os.path.basename(out), dur, has_audio, size / 1048576.0, n_total))
+        return True, 'finished'
+    job.log('♻️ 回收失败：分段齐全但拼接失败')
+    return False, 'concat_failed'
+
+
+def _pika_log(run_dir, msg):
+    try:
+        with open(os.path.join(run_dir, 'job.log'), 'a', encoding='utf-8') as f:
+            f.write(str(msg) + '\n')
+    except Exception:
+        pass
+    print('[pika-recover] %s' % msg, flush=True)
+
+
+def _pika_recover_loop():
+    # 启动后先等几秒，避免与服务启动/前端首屏抢资源
+    time.sleep(3)
+    while True:
+        try:
+            pending = _pika_pending_dirs()
+            for rd, jid, key, tids in pending:
+                try:
+                    ok, state = _recover_pika_dir(rd, jid, key, tids)
+                    if ok:
+                        continue
+                    if state == 'task_failed':
+                        continue
+                except Exception as e:
+                    _pika_log(rd, '♻️ 回收异常: %s' % e)
+            if not pending:
+                time.sleep(20)
+            else:
+                # 有等待中的分段，缩短轮询间隔，但避免高频轰炸平台
+                time.sleep(15)
+        except Exception as e:
+            print('[pika-recover] loop error: %s' % e, flush=True)
+            time.sleep(20)
+
+
+def start_pika_recovery():
+    global _PIKA_RECOVER_STARTED
+    with _PIKA_RECOVER_LOCK:
+        if _PIKA_RECOVER_STARTED:
+            return
+        _PIKA_RECOVER_STARTED = True
+    threading.Thread(target=_pika_recover_loop, daemon=True, name='pika-recover').start()
+    print('[pika-recover] 已启动中断 Pika 任务自动回收线程', flush=True)
 
 
 def run_job(job):
@@ -5884,6 +8113,55 @@ def _img_find(wf, cls=None, nid=None):
             return k, v
     return None, None
 
+
+def _bypass_spectrum_nodes(wf, log=None):
+    """旁路 class_type 含 Spectrum 的加速节点（当前 MOSS 线上为 284 SpectrumMOSSImageAdaptive）。
+
+    背景（2026-12-25 实测）：MOSS 线上工作流的 16 KSampler.model ← 284 SpectrumMOSSImageAdaptive
+    (model ← 341 Lora) 在平台侧必挂 —— 线上原样提交、仅改提示词都 2 秒 FAILED
+    "Task execution failed."；把 16.model 直连 284 的 model 上游 341（其余参数不变）后
+    正常出图并触发主图后的自杀链预期报错。这里在提交副本里做同样旁路：下游对 Spectrum
+    的引用改接其上游输入，再删除该节点。只改连线，不动模型/LoRA/采样参数。"""
+    if not isinstance(wf, dict):
+        return wf, False
+    _ids = [k for k, nd in wf.items()
+            if isinstance(nd, dict) and 'Spectrum' in str(nd.get('class_type') or '')]
+    if not _ids:
+        return wf, False
+    out = copy.deepcopy(wf)
+    changed = False
+    for sid in _ids:
+        node = out.get(sid)
+        if not isinstance(node, dict):
+            continue
+        src = (node.get('inputs') or {}).get('model')
+        if not isinstance(src, list) or not src:
+            if log:
+                log('⚠ Spectrum 节点 %s 无 model 上游可旁路，保持原样' % sid)
+            continue
+        for k, nd in out.items():
+            if k == sid or not isinstance(nd, dict):
+                continue
+            inp = nd.get('inputs')
+            if not isinstance(inp, dict):
+                continue
+            for f, v in list(inp.items()):
+                if isinstance(v, list) and v and str(v[0]) == str(sid):
+                    inp[f] = list(src)
+                    changed = True
+                    if log:
+                        log('旁路 Spectrum 节点 %s：%s.%s 改接上游 ["%s", %s]' % (sid, k, f, src[0], src[1] if len(src) > 1 else 0))
+        _still_used = any(
+            isinstance(v, list) and v and str(v[0]) == str(sid)
+            for nd in out.values() if isinstance(nd, dict)
+            for v in (nd.get('inputs') or {}).values())
+        if not _still_used:
+            out.pop(sid, None)
+    if changed and log:
+        log('已旁路 Spectrum 加速节点 %s（平台侧该节点必挂），下游直连其上游模型' % ','.join(_ids))
+    return out, changed
+
+
 def _img_upload(api_key, path):
     """上传图片参考图到平台，返回 fileName。"""
     _fk = types.SimpleNamespace(cfg={'api_key': api_key})
@@ -6014,10 +8292,17 @@ def img_submit(cfg):
         w = json.loads(j['data']['prompt']) if isinstance(j['data']['prompt'], str) else j['data']['prompt']
         IMG_WF_CACHE[wid] = w
         return w
-    wf = IMG_WF_CACHE.get(wid)
-    if not wf:
+    # 每次提交都实时拉取平台当前工作流（画布会被在线修改，旧缓存会漏掉新增/漂移节点），
+    # 拉取失败才回退缓存副本，避免一次网络抖动导致整单失败。
+    wf = None
+    try:
         wf = _fetch_wf()
-        _em('已拉取图片工作流 %s（%d 节点）' % (wid, len(wf)))
+        _em('已实时拉取图片工作流 %s（%d 节点）' % (wid, len(wf)))
+    except Exception as _fe:
+        wf = IMG_WF_CACHE.get(wid)
+        if not wf:
+            raise
+        _em('⚠ 实时拉取图片工作流失败(%s)，回退缓存 %s（%d 节点）' % (_fe, wid, len(wf)))
     _up_cache = {}
     def _prepare(wf):
         L = []
@@ -6224,8 +8509,10 @@ def img_submit(cfg):
             if 'delay' in inp8 and ct not in ('SaveImage',) and ('Delay' in ct or 'sleep' in ct.lower()):
                 push(k8, 'delay', IMG_SUICIDE_DELAY)
                 _em('自杀链注入：%s.delay = %d（图片专用，>主图生成耗时保证自杀链在主图后触发）' % (k8, IMG_SUICIDE_DELAY))
+        # 7.5) 旁路平台侧必挂的 Spectrum 加速节点（连线修改只能走完整 workflow 提交）
+        _wf_eff, _bypassed = _bypass_spectrum_nodes(wf, _em)
         if _is_consumer_cfg(cfg):
-            _cwf = copy.deepcopy(wf)
+            _cwf = copy.deepcopy(_wf_eff)
             for _e in L:
                 _nid, _fn, _fv = str(_e.get('nodeId')), _e.get('fieldName'), _e.get('fieldValue')
                 if _fn == 'filename_prefix' and (str(_fv).startswith('../') or len(str(_fv)) > 1000):
@@ -6239,8 +8526,18 @@ def img_submit(cfg):
             payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'workflow': json.dumps(_cwf),
                                   'instanceType': cfg.get('instance', 'plus')})
         else:
-            payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'nodeInfoList': L,
-                                  'instanceType': cfg.get('instance', 'plus')})
+            if _bypassed:
+                _ewf = copy.deepcopy(_wf_eff)
+                for _e in L:
+                    _nid, _fn, _fv = str(_e.get('nodeId')), _e.get('fieldName'), _e.get('fieldValue')
+                    if _nid in _ewf and _fn:
+                        _ewf[_nid].setdefault('inputs', {})[_fn] = _fv
+                _em('企业级 API：因旁路 Spectrum 节点需改连线，已改用完整 workflow 提交（%d 节点）' % len(_ewf))
+                payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'workflow': json.dumps(_ewf),
+                                      'instanceType': cfg.get('instance', 'plus')})
+            else:
+                payload = json.dumps({'apiKey': api_key, 'workflowId': wid, 'nodeInfoList': L,
+                                      'instanceType': cfg.get('instance', 'plus')})
         return L, payload
     L, payload = _prepare(wf)
     _last_err = None
@@ -6868,7 +9165,7 @@ def _recent_video_history(limit=8):
             _segs = {}
             try:
                 for _f in sorted(os.listdir(_fp)):
-                    if _f.endswith('.mp4') and (_f.startswith('route_') or _f.startswith('seg_')):
+                    if _f.endswith('.mp4') and (_f.startswith('route_') or _f.startswith('seg_') or _f.startswith('pika_seg_')):
                         _key = _f.rsplit('.', 1)[0]
                         _segs[_key] = {'status': 'success', 'url': '/media/%s/%s' % (d, _f), 'file': _f}
             except Exception:
@@ -6971,6 +9268,8 @@ def job_snapshot(job):
             'segments': segs,
             'final_url': job.final_url,
             'final_name': os.path.basename(job.final_path) if job.final_path else None,
+            'partial': bool(getattr(job, 'partial', False)),
+            'missing_segments': list(getattr(job, 'missing_segments', []) or []),
             'log_len': len(job.logs),
         }
 

@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import { X, Download, Clock, Coins, CheckCircle, XCircle, Loader2, RotateCcw, ZoomIn } from 'lucide-react';
-import JSZip from 'jszip';
 import type { QueuedTask } from '../types';
 import { downloadZip, downloadImage } from '../services/runninghub';
 import { MAX_TASKS } from '../hooks/useTaskManager';
@@ -115,6 +114,7 @@ function TaskCard({ task, onCancel, onRegenerate }: { task: QueuedTask; onCancel
     if (!task.images.length) return;
     setIsDownloading(true);
     try {
+      const { default: JSZip } = await import('jszip');
       const zip = new JSZip();
       const folder = zip.folder('images');
       if (!folder) return;

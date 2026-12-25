@@ -1,5 +1,7 @@
-import { buildLinearPanelBeats, cleanPanelText, detectLinearPanelAct, detectWardrobe, formatTime, plotDialogueLine, wardrobeWord } from './themeVideoPrompt';
+import { buildLinearPanelBeats, cleanPanelText, detectLinearPanelAct, detectLinearSexPosition, detectWardrobe, formatTime, plotDialogueLine, wardrobeWord } from './themeVideoPrompt';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
+import { applyPovVisualUpgrade, durationPovRequirement } from '../utils/povVisualUpgrade';
+import { R18_DURATION_POSES, computePanelShotCount, buildPanelDurationExtras } from '../utils/eroticDurationBeats';
 
 /**
  * MiniMax-H3 提示词引擎（中文版）
@@ -149,15 +151,20 @@ export interface H3PromptOptions {
 // ─── 工具函数 ────────────────────────────────────────────────────────────────
 
 /** 计算分镜数量（基于时长和内容类型）
- * R18 内容固定使用 6 段式结构
+ * R18 内容按时长分级：视频越长，剧情节点/插入姿势/POV 越多
+ * （15s→5, 30s→9, 60s→11, 120s→18, 180s→24, 240s→30，与后端 DEFAULT_SHOT_COUNT_BY_DURATION 对齐）
  * 普通内容根据时长决定
  */
 function computeShotCount(duration: number, r18: boolean): number {
   if (r18) {
-    // R18 内容固定 6 段式：出场 → 前戏 → 剧情 → 激情开始 → 高潮性爱 → 收尾
-    if (duration <= 5) return 4;  // 极短视频最少 4 段
-    if (duration <= 8) return 5;  // 短视频用 5 段
-    return 6; // 标准使用 6 段式
+    if (duration <= 5) return 4;
+    if (duration <= 8) return 5;
+    if (duration <= 15) return 5;
+    if (duration <= 30) return 9;
+    if (duration <= 60) return 11;
+    if (duration <= 120) return 18;
+    if (duration <= 180) return 24;
+    return 30;
   }
   // 普通内容
   if (duration <= 8) return 2;
@@ -307,11 +314,20 @@ function buildShotsFromImagePrompt(
       segments = normalizeEroticSegments(segments, shotCount);
     }
   } else if (r18) {
-    // R18 内容且无有效场景描述：使用 R18 预设模板
-    segments = R18_SIX_SEGMENT_TEMPLATES.slice(0, shotCount).map(t => t.description);
-    while (segments.length < shotCount) {
-      const base = R18_SIX_SEGMENT_TEMPLATES[segments.length % R18_SIX_SEGMENT_TEMPLATES.length].description;
-      segments.push(`${base} (continued action, changed camera angle)`);
+    // R18 内容且无有效场景描述：按时长使用差异化预设模板
+    if (shotCount <= R18_SIX_SEGMENT_TEMPLATES.length) {
+      segments = R18_SIX_SEGMENT_TEMPLATES.slice(0, shotCount).map(t => t.description);
+    } else {
+      const head = R18_SIX_SEGMENT_TEMPLATES.slice(0, 2).map(t => t.description);   // 出场 + 前戏
+      const tail = R18_SIX_SEGMENT_TEMPLATES.slice(4).map(t => t.description);      // 高潮 + 收尾
+      const poseCount = Math.max(0, shotCount - head.length - tail.length);
+      const poses: string[] = [];
+      for (let i = 0; i < poseCount; i++) {
+        const pose = R18_DURATION_POSES[i % R18_DURATION_POSES.length];
+        const round = Math.floor(i / R18_DURATION_POSES.length);
+        poses.push(round === 0 ? pose : `${pose} Same position continues, now faster and rougher, with a changed camera angle and deeper rhythm.`);
+      }
+      segments = [...head, ...poses, ...tail];
     }
   } else if (themeEntry) {
     // 主题检测到但 LLM 漂移 → 使用安全主题片段
@@ -719,7 +735,8 @@ export function generateH3Prompt(options: H3PromptOptions = {}): string {
     music ?? buildMusic(),
   ];
 
-  return parts.join('\n\n');
+  const prompt = parts.join('\n\n');
+  return r18 ? applyPovVisualUpgrade(prompt, { duration, force: true }) : prompt;
 }
 
 /**
@@ -1061,7 +1078,8 @@ export function assembleH3Prompt(
   ];
 
   const basePrompt = parts.join('\n\n');
-  return prependConstraint ? `${prependConstraint}\n\n${basePrompt}` : basePrompt;
+  const upgraded = applyPovVisualUpgrade(basePrompt, { duration });
+  return prependConstraint ? `${prependConstraint}\n\n${upgraded}` : upgraded;
 }
 
 /**
@@ -1126,7 +1144,18 @@ export function buildPanelH3Prompt(
   const preferredLocations = locationCandidates.filter((s) => /^(?:in|inside|at)\b/i.test(s));
   const sceneLocation = (preferredLocations.length ? preferredLocations : locationCandidates).slice(0, 2).join(', ') || 'the same location, lighting and props as the first frame';
   const [beat1, beat2, beat3] = buildLinearPanelBeats(panel, index, total, { honorPanelAct: true });
-  const times = [0, duration / 3, (duration * 2) / 3].map(formatTime);
+  // 时长分级：越长分镜越多（15s=3 → 30s=4 → 60s=6 → 120s=9 → 180s=11 → 240s=12），
+  // 只在显式性行为/口交分镜里增加不同的插入姿势与口交节拍，非露骨分镜保持 3 镜。
+  const panelShotCount = isSex || isOral ? computePanelShotCount(duration) : 3;
+  const panelHasPenetration = isSex && (
+    detectLinearSexPosition(panel) !== 'generic'
+    || /【体位[：:]|penetrat|insert|thrust|fuck\b|vagina|pussy|\bsex\b|后入|插入|抽插|性交|做爱|性爱/i.test(text)
+  );
+  const extraBeats = panelShotCount > 3
+    ? buildPanelDurationExtras(panelHasPenetration || !isOral, isOral, panelShotCount - 3)
+    : [];
+  const beatTexts = [beat1, beat2, ...extraBeats, beat3];
+  const times = beatTexts.map((_, i) => formatTime((i * duration) / beatTexts.length));
 
   const phase = isFinal
     ? 'finale — complete this panel\'s action and reaction without introducing a new act'
@@ -1182,20 +1211,19 @@ export function buildPanelH3Prompt(
   subjectLines.push(`<Subject 3> is @Scene — ${sceneLocation}; keep the same location, lighting and props in every shot.`);
 
   const hasDialogue = /[“"「].{1,80}[”"」]|台词[:：]|<d>/.test(`${zh} ${en}`);
-  const shots = [
-    `[Shot 1] At ${times[0]}, ${beat1}`,
-    `[Shot 2] At ${times[1]}, ${beat2}`,
-    `[Shot 3] At ${times[2]}, ${beat3}${closingLine ? ` ${closingLine}` : ''}${buildUpTail}`,
-  ];
+  const shots = beatTexts.map((beat, i) => {
+    const isClosingShot = i === beatTexts.length - 1;
+    return `[Shot ${i + 1}] At ${times[i]}, ${beat}${isClosingShot ? `${closingLine ? ` ${closingLine}` : ''}${buildUpTail}` : ''}`;
+  });
   const spoken = /<d>[\s\S]*?<\/d>/.test(shots.join('\n'));
   const soundLine = spoken
-    ? `${isSex ? 'room tone, fabric friction, skin contact, breathing and synchronized vocal reactions' : 'room tone, natural ambient sounds, subtle movement and breathing'}. Only the short lines inside <d>...</d> are spoken; no narration, no gibberish.`
-    : `${isSex ? 'room tone, fabric friction, skin contact and breathing' : 'room tone, natural ambient sounds, subtle movement and breathing'} only; no spoken lines, no narration, no gibberish.`;
+    ? `${isSex ? 'room tone, fabric friction, skin contact, breathing, loud rhythmic female moans and gasps, broken sobbing and tearful whimpering, wet squelching, skin-slapping, heavy male groans, synchronized vocal reactions' : 'room tone, natural ambient sounds, subtle movement and breathing'}. Only the short lines inside <d>...</d> are spoken; no narration, no gibberish.`
+    : `${isSex ? 'room tone, fabric friction, skin contact and breathing, loud rhythmic female moans and gasps, broken sobbing and tearful whimpering, wet squelching and skin-slapping, heavy male groans' : 'room tone, natural ambient sounds, subtle movement and breathing'} only; no spoken lines, no narration, no gibberish.`;
   const speakerLine = hasDialogue && spoken
     ? `\nspeaker_mapping: ${hasMale ? '{(S1): the adult woman; (S2): the adult man}' : '{(S1): the adult woman}'}`
     : '';
 
-  return `subject_definitions:
+  const prompt = `subject_definitions:
 ${subjectLines.join('\n')}
 summary:
 [reference generation] ${storyLine}${/[.!?…]$/.test(storyLine) ? '' : '.'} Panel ${index + 1}/${total}; ${phase}. One continuous ${duration}-second scene; identity, clothing state and location remain continuous from the first frame.
@@ -1207,4 +1235,7 @@ ${shots.join('\n')}
 Each shot continues the previous action.
 overall_soundscape: ${soundLine}${speakerLine}
 non_diegetic_music: None`;
+  return isSex || isOral
+    ? applyPovVisualUpgrade(prompt, { duration, force: true })
+    : prompt;
 }

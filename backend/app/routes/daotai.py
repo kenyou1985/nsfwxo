@@ -20,6 +20,7 @@ import subprocess
 import shutil
 import uuid
 import time
+import types
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -45,6 +46,79 @@ router = APIRouter(prefix='/api/daotai', tags=['daotai'])
 
 # 仅接受纯文件名（防路径穿越）
 _SAFE = re.compile(r'^[\w\-. ()%]+$')
+_REF_UPLOAD_DIR = os.path.join(rh.WEB_ROOT, 'image', '_uploads')
+_REF_UPLOAD_MIME = {
+    'image/jpeg': ('jpg', 'jpg'),
+    'image/jpg': ('jpg', 'jpg'),
+    'image/png': ('png', 'png'),
+    'image/webp': ('webp', 'webp'),
+    'image/gif': ('gif', 'gif'),
+    'image/bmp': ('bmp', 'bmp'),
+}
+
+
+@router.post('/upload')
+async def daotai_upload_ref(request: Request):
+    """本地后端代传参考图到 RunningHub（复用生成链路已验证的 legacy upload 接口）。
+
+    前端 v2 `/openapi/v2/media/upload/binary` 走 Bearer，部分账号/区域 Key 会被上游拒绝
+    且返回里只有 `msg` 没有 `message`，旧代码因此只显示泛化的 Image upload failed。
+    这里统一走 `/task/openapi/upload`（apiKey + fileType=input + file），成功后返回
+    RunningHub fileName（生成必需）以及本地可访问的预览 URL。
+    """
+    try:
+        auth = (request.headers.get('authorization') or '').strip()
+        key = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        key = key or os.environ.get('DAOTAI_API_KEY') or os.environ.get('RUNNINGHUB_API_KEY') or ''
+        if not key:
+            return {'code': -1, 'message': '缺少 API Key，请先在右上角设置 RunningHub Key', 'msg': '缺少 API Key'}
+        raw = await request.body()
+        if len(raw) < 64:
+            return {'code': -1, 'message': '上传文件为空或不是有效图片', 'msg': '上传文件为空或不是有效图片'}
+        if len(raw) > 30 * 1024 * 1024:
+            return {'code': -1, 'message': '图片过大（上限 30MB）', 'msg': '图片过大（上限 30MB）'}
+        ctype = (request.headers.get('content-type') or 'image/jpeg').split(';')[0].strip().lower()
+        if ctype not in _REF_UPLOAD_MIME:
+            ctype = 'image/jpeg'
+        ext, file_type = _REF_UPLOAD_MIME[ctype]
+        os.makedirs(_REF_UPLOAD_DIR, exist_ok=True)
+        name = 'ref_%d_%s.%s' % (int(time.time() * 1000), uuid.uuid4().hex[:10], ext)
+        fp = os.path.join(_REF_UPLOAD_DIR, name)
+        try:
+            with open(fp + '.part', 'wb') as f:
+                f.write(raw)
+            os.replace(fp + '.part', fp)
+        except Exception as e:
+            return {'code': -1, 'message': '保存参考图失败: %s' % e, 'msg': str(e)}
+        fk = types.SimpleNamespace(cfg={'api_key': key})
+        try:
+            file_name = await asyncio.to_thread(rh.upload_file, fk, fp)
+        except Exception as e:
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+            msg = 'RunningHub 上传失败: %s' % str(e)[:400]
+            return {'code': -1, 'message': msg, 'msg': msg}
+        base = str(request.base_url).rstrip('/')
+        download_url = f'{base}/api/daotai/upload-media/{urllib.parse.quote(name)}'
+        return {'code': 0, 'message': 'success', 'data': {
+            'fileName': file_name, 'download_url': download_url,
+            'type': file_type, 'size': str(len(raw)),
+        }}
+    except Exception as e:
+        msg = '上传处理异常: %s' % str(e)[:300]
+        return {'code': -1, 'message': msg, 'msg': msg}
+
+
+@router.get('/upload-media/{name}')
+def daotai_upload_media(name: str):
+    if not _SAFE.match(name or '') or not name.startswith('ref_'):
+        return JSONResponse(status_code=400, content={'error': 'invalid name'})
+    fp = os.path.join(_REF_UPLOAD_DIR, name)
+    if not os.path.isfile(fp):
+        return JSONResponse(status_code=404, content={'error': 'not found'})
+    return FileResponse(fp)
 
 
 def _video_ref_value(u: str):
@@ -284,6 +358,109 @@ def _platform_task_state(tid: str, api_key: str):
         return (None, '')
 
 
+def _read_pika_partial_marker(run_dir: str):
+    """读取缺段成片标记（pika_partial_ok.txt）；没有/损坏返回 None。"""
+    try:
+        with open(os.path.join(run_dir, 'pika_partial_ok.txt'), 'r', encoding='utf-8') as f:
+            d = json.load(f)
+            if isinstance(d, dict):
+                return {'missing': [int(x) for x in (d.get('missing') or [])],
+                        'total': int(d.get('total') or 0),
+                        'available': int(d.get('available') or 0)}
+    except Exception:
+        pass
+    return None
+
+
+def _pika_partial_merge(run_dir: str, job=None):
+    """Pika 链式缺段最佳努力合成：按分镜顺序拼接已落盘的 pika_seg_*.mp4。
+
+    返回 (最终成片路径 | None, 缺段列表)。
+    正常 _run_pika_chain 在缺段时会写 pika_partial_ok.txt；旧的已失败任务没有标记，
+    这里用 job.segments / platform_task_ids.txt / job.log 的「有 x/y 段未完成」推断总段数。
+    """
+    try:
+        import glob as _glob
+        # 收集已完成分段：优先 pika_seg_N.mp4；若某段只有原生 seg_N.mp4（平台窗口延迟落盘），也纳入合成。
+        by_idx = {}
+        for p in sorted(_glob.glob(os.path.join(run_dir, 'pika_seg_*.mp4'))):
+            m = re.search(r'pika_seg_(\d+)\.mp4$', os.path.basename(p))
+            if not m:
+                continue
+            try:
+                if os.path.getsize(p) > 100000:
+                    by_idx[int(m.group(1))] = p
+            except OSError:
+                pass
+        for p in sorted(_glob.glob(os.path.join(run_dir, 'seg_*.mp4'))):
+            m = re.search(r'seg_(\d+)\.mp4$', os.path.basename(p))
+            if not m:
+                continue
+            idx = int(m.group(1))
+            if idx in by_idx:
+                continue
+            try:
+                if os.path.getsize(p) > 100000:
+                    by_idx[idx] = p
+            except OSError:
+                pass
+        present = set(by_idx.keys())
+        paths = [by_idx[i] for i in sorted(by_idx)]
+        if not paths:
+            return None, []
+        marker = _read_pika_partial_marker(run_dir)
+        missing = []
+        total = 0
+        if marker:
+            total = int(marker.get('total') or 0)
+        if job is not None and total <= 0:
+            try:
+                seg_keys = [int(k) for k in (job.segments or {}).keys()]
+                if seg_keys:
+                    total = max(total, max(seg_keys))
+            except Exception:
+                pass
+        try:
+            with open(os.path.join(run_dir, 'platform_task_ids.txt'), 'r', encoding='utf-8') as f:
+                total = max(total, len([x for x in f.read().split() if x.strip()]))
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(run_dir, 'job.log'), 'r', encoding='utf-8') as f:
+                mm = re.findall(r'有\s*(\d+)\s*/\s*(\d+)\s*段未(?:完成|返回)', f.read())
+                if mm:
+                    total = max(total, int(mm[-1][1]))
+        except Exception:
+            pass
+        if total >= max(present or {0}):
+            # 以当前真实落盘为准重算缺段：平台延迟落盘/补拉成功的段会自动并入，不再误报缺段。
+            missing = [i for i in range(1, total + 1) if i not in present]
+        elif marker:
+            missing = list(marker.get('missing') or [])
+        out = os.path.join(run_dir, '最终视频.mp4')
+        merge_job = job
+        if merge_job is None:
+            merge_job = types.SimpleNamespace(run_dir=run_dir, cfg={}, wf_json=None, logs=[])
+        # 已有成片只有在标记与当前分段集合完全一致时才复用；有新段到达则重新合成。
+        ok = (os.path.exists(out) and os.path.getsize(out) > 100000
+              and marker is not None
+              and int(marker.get('available') or 0) == len(paths)
+              and list(marker.get('missing') or []) == missing)
+        if not ok:
+            ok = bool(rh._concat_videos(merge_job, paths, out)) and os.path.exists(out) and os.path.getsize(out) > 100000
+        if not ok:
+            return None, missing
+        try:
+            with open(os.path.join(run_dir, 'pika_partial_ok.txt'), 'w', encoding='utf-8') as mf:
+                mf.write(json.dumps({'missing': missing, 'total': total or len(paths),
+                                     'available': len(paths)}, ensure_ascii=False))
+        except Exception:
+            pass
+        return out, missing
+    except Exception:
+        return None, []
+
+
 def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str = ''):
     """容器重启兜底：内存 Job 丢失时，扫描 run_dir 把已落盘的最终视频（>1MB）返回。
 
@@ -301,9 +478,35 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str =
                 _prompt = _pf.read()
         except Exception:
             pass
+        _joblog = ''
+        try:
+            with open(os.path.join(run_dir, 'job.log'), 'r', encoding='utf-8') as _jf:
+                _joblog = _jf.read()
+        except Exception:
+            pass
+        _bad_chain = any(_m in _joblog for _m in (
+            '单链成片未达标', '多路成片未达标', '不记为成功'))
+        # Pika 链式缺段：按用户要求最佳努力把已返回段拼成最终成片返回 SUCCESS（带 partial 标记）。
+        _pika_partial = any(m in _joblog for m in ('Pika 链式失败', 'Pika 链式缺段', '段未完成'))
+        _partial_meta = None
+        if _pika_partial:
+            _out, _missing = _pika_partial_merge(run_dir, None)
+            if _out:
+                _partial_meta = {'missing': _missing}
+            else:
+                _reason = ''
+                for _ln in reversed(_joblog.splitlines()):
+                    if ('段未完成' in _ln) or ('缺段' in _ln) or ('无产物' in _ln) or ('段' in _ln and '失败' in _ln):
+                        _reason = _ln.strip()
+                        break
+                return {'status': 'FAILED', 'taskId': tid,
+                        'message': '视频任务未完成（缺少可用分段，无法合成最终成片）' + ('：' + _reason[:220] if _reason else '')}
         cands = []
         for _fn in os.listdir(run_dir):
             if not _fn.endswith('.mp4'):
+                continue
+            # 未达标的候选合片只供排查，不能当作可交付成片恢复成功。
+            if _fn.startswith('未完成_'):
                 continue
             _fp = os.path.join(run_dir, _fn)
             try:
@@ -311,6 +514,8 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str =
             except OSError:
                 continue
             if _sz < 1 * 1024 * 1024:   # < 1MB 视为截断
+                continue
+            if _bad_chain and _fn == '最终视频.mp4':
                 continue
             # 优先级排序：最终视频(0) > route_N(1) > seg_N(2) > 其他(3)
             if _fn == '最终视频.mp4':
@@ -323,6 +528,14 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str =
                 _prio = 3
             cands.append((_prio, _sz, _fn))
         if not cands:
+            if _bad_chain:
+                _reason = ''
+                for _ln in reversed(_joblog.splitlines()):
+                    if '未达标' in _ln or '不记为成功' in _ln or '不能标记完成' in _ln:
+                        _reason = _ln.strip()
+                        break
+                return {'status': 'FAILED', 'taskId': tid,
+                        'message': '视频任务未达标，仅保留部分片段供排查' + ('：' + _reason[:220] if _reason else '')}
             # 没有落盘视频时不要无条件报 PROCESSING：平台任务已失败就必须报失败，
             # 否则前端会一直转圈（用户看到的“后端已完成，前端还显示生成中”）。
             _ptids = [tid]
@@ -346,9 +559,36 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str =
         _fn = cands[0][2]
         _dir = os.path.basename(run_dir)
         u = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_fn)}')
-        return {'status': 'SUCCESS', 'video_url': u, 'output': {'video_url': u}, 'url': u,
-                'prompt': _prompt, 'restored': True,
-                'message': '容器重启后从 run_dir 恢复（>1MB 视为有效产物）'}
+        # 重启恢复时也把每段视频返回给前端（分段预览/历史），优先 Pika 分段。
+        _seg_files = sorted(f for f in os.listdir(run_dir)
+                            if f.endswith('.mp4') and f.startswith('pika_seg_'))
+        if not _seg_files:
+            _seg_files = sorted(f for f in os.listdir(run_dir)
+                                if f.endswith('.mp4') and (f.startswith('route_') or f.startswith('seg_')))
+        _videos = []
+        _segments = []
+        for _i, _sf in enumerate(_seg_files, 1):
+            try:
+                if os.path.getsize(os.path.join(run_dir, _sf)) <= 1024:
+                    continue
+            except OSError:
+                continue
+            _su = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_sf)}')
+            _videos.append(_su)
+            _segments.append({'index': _i, 'url': _su, 'file': _sf, 'status': 'success'})
+        _resp = {'status': 'SUCCESS', 'video_url': u, 'final_url': u,
+                 'videos': _videos, 'segments': _segments,
+                 'output': {'video_url': u, 'final_url': u, 'videos': _videos, 'segments': _segments},
+                 'url': u,
+                 'prompt': _prompt, 'restored': True,
+                 'message': '容器重启后从 run_dir 恢复（>1MB 视为有效产物）'}
+        if _partial_meta is not None:
+            _pm = list(_partial_meta.get('missing') or [])
+            _resp['partial'] = bool(_pm)
+            _resp['missing_segments'] = _pm
+            _resp['message'] = (('部分分段未返回到本地（缺段 %s），已用已完成分段最佳努力合成最终成片'
+                                 % ','.join(str(x) for x in _pm)) if _pm else '全部分段已完成并合成最终成片')
+        return _resp
     except Exception as e:
         return {'status': 'FAILED', 'message': '扫描 run_dir 失败: %s' % e}
 
@@ -400,6 +640,19 @@ async def query_task(request: Request):
     stt = snap.get('status')
     # 平台任务 ID（与 RunningHub 后台一致）：前端用它显示/写历史/找回。
     _ptids = snap.get('platform_task_ids') or []
+    # 链式任务的分段完整性：只要 snapshot 里登记了分段且存在未 done/success 的段，
+    # 就禁止执行“失败/缺成片时自动把所有 seg_*.mp4 拼成最终成片并报 SUCCESS”的兜底。
+    # （Pika 8 段缺 seg7 时，旧逻辑会把 seg_1..6+seg_8 拼成 105s 的 7 段假成片）
+    _seg_map = snap.get('segments') or {}
+    _seg_incomplete = [str(k) for k, v in _seg_map.items()
+                       if (not isinstance(v, dict)) or v.get('status') not in ('done', 'success')]
+    _job_text = '\n'.join(str(x) for x in (job.logs or []))
+    try:
+        with open(os.path.join(job.run_dir, 'job.log'), 'r', encoding='utf-8') as _jf2:
+            _job_text += '\n' + _jf2.read()
+    except Exception:
+        pass
+    _pika_partial = any(m in _job_text for m in ('Pika 链式失败', 'Pika 链式缺段', '段未完成'))
 
     def _with_ids(d):
         if _ptids:
@@ -407,6 +660,32 @@ async def query_task(request: Request):
             d['taskId'] = _ptids[0]
             d['platform_task_ids'] = list(_ptids)
         return d
+
+    def _pika_partial_success(out_path, missing):
+        _dir = os.path.basename(job.run_dir) if job.run_dir else ''
+        _u = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(out_path))}')
+        _vids = []
+        try:
+            import glob as _glob
+            _seen = set()
+            for _rp in sorted(_glob.glob(os.path.join(job.run_dir, 'pika_seg_*.mp4'))):
+                if os.path.getsize(_rp) > 100000:
+                    _seen.add(os.path.basename(_rp))
+                    _vids.append(_absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_rp))}'))
+            for _rp in sorted(_glob.glob(os.path.join(job.run_dir, 'seg_*.mp4'))):
+                _m = re.search(r'seg_(\d+)\.mp4$', os.path.basename(_rp))
+                if _m and ('pika_seg_%02d.mp4' % int(_m.group(1))) not in _seen and os.path.getsize(_rp) > 100000:
+                    _vids.append(_absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_rp))}'))
+        except Exception:
+            pass
+        _missing = list(missing or [])
+        _is_partial = bool(_missing)
+        _d = {'status': 'SUCCESS', 'video_url': _u, 'final_url': _u, 'url': _u,
+              'videos': _vids, 'partial': _is_partial, 'missing_segments': _missing,
+              'message': ('部分分段未返回（缺段 %s），已用已完成分段最佳努力合成最终成片'
+                          % ','.join(str(x) for x in _missing)) if _is_partial else '全部分段已完成并合成最终成片',
+              'output': {'video_url': _u, 'final_url': _u, 'videos': _vids}}
+        return _with_ids(_d)
 
     if stt == 'finished' and snap.get('final_url'):
         _dir = os.path.basename(job.run_dir) if job.run_dir else ''
@@ -429,17 +708,46 @@ async def query_task(request: Request):
             for _rp in sorted(_glob.glob(os.path.join(job.run_dir, 'route_*.mp4'))):
                 if os.path.getsize(_rp) > 1024:
                     _videos.append(_absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_rp))}'))
+            # Pika 链式（8 段×15s）的每段结果也返回给前端做分段预览/历史。
+            for _rp in sorted(_glob.glob(os.path.join(job.run_dir, 'pika_seg_*.mp4'))):
+                if os.path.getsize(_rp) > 1024:
+                    _videos.append(_absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_rp))}'))
         except Exception:
             pass
         # 去重，保持顺序
         _videos = list(dict.fromkeys(_videos))
-        return _with_ids({'status': 'SUCCESS', 'video_url': u, 'final_url': u,
+        _out = {'status': 'SUCCESS', 'video_url': u, 'final_url': u,
                 'videos': _videos, 'segments': _segments,
                 'prompt': (job.cfg or {}).get('global_prompt') or '',
                 'output': {'video_url': u, 'final_url': u, 'videos': _videos, 'segments': _segments},
-                'url': u})
+                'url': u}
+        _marker = _read_pika_partial_marker(job.run_dir) if job.run_dir else None
+        if snap.get('partial') or _marker:
+            _missing = snap.get('missing_segments') or (_marker.get('missing') if _marker else []) or []
+            _out['partial'] = True
+            _out['missing_segments'] = list(_missing)
+            _out['message'] = ('部分分段未返回到本地（缺段 %s），已用已完成分段最佳努力合成最终成片'
+                               % (','.join(str(x) for x in _missing) or '?'))
+        return _with_ids(_out)
     if stt == 'finished' and not snap.get('final_url'):
         # 段视频已落盘但合并失败：直接在这里补一次 ffmpeg 合并
+        if _pika_partial:
+            _out_path, _missing = _pika_partial_merge(job.run_dir, job)
+            if _out_path:
+                job.final_path = _out_path
+                job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+                job.partial = True
+                job.missing_segments = list(_missing or [])
+                try:
+                    job.set_status('finished')
+                except Exception:
+                    pass
+                return _pika_partial_success(_out_path, _missing)
+            return {'status': 'FAILED',
+                    'message': '视频未合成：分段不完整（缺段 %s），无法最佳努力合成最终成片' % ','.join(_seg_incomplete or ['?'])}
+        if _seg_incomplete:
+            return {'status': 'FAILED',
+                    'message': '视频未合成：分段不完整（缺段 %s），仅保留已完成分段供查看' % ','.join(_seg_incomplete or ['?'])}
         try:
             import glob as _glob
             _paths = sorted(_glob.glob(os.path.join(job.run_dir, 'seg_*.mp4')))
@@ -459,10 +767,23 @@ async def query_task(request: Request):
             _dir = os.path.basename(job.run_dir) if job.run_dir else ''
             _u = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_fu))}')
             return {'status': 'SUCCESS', 'video_url': _u, 'output': {'video_url': _u}, 'url': _u, 'recovered': True}
+        if _pika_partial:
+            # 旧任务兼容：历史 Pika 缺段被判 failed，但 pika_seg_*.mp4 仍在磁盘 → 即时最佳努力合成并返回成片。
+            _out_path, _missing = _pika_partial_merge(job.run_dir, job)
+            if _out_path:
+                job.final_path = _out_path
+                job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+                job.partial = True
+                job.missing_segments = list(_missing or [])
+                try:
+                    job.set_status('finished')
+                except Exception:
+                    pass
+                return _pika_partial_success(_out_path, _missing)
         try:
             import glob as _glob
             _paths = [x for x in sorted(_glob.glob(os.path.join(job.run_dir, 'seg_*.mp4'))) if os.path.getsize(x) > 1024]
-            if _paths:
+            if _paths and not _seg_incomplete and not _pika_partial:
                 _out = os.path.join(job.run_dir, '最终视频.mp4')
                 if rh._concat_videos(job, _paths, _out) and os.path.exists(_out):
                     _dir = os.path.basename(job.run_dir)
@@ -494,7 +815,7 @@ async def query_task(request: Request):
             _dir = os.path.basename(_run_dir) if _run_dir else ''
             if _dir and rh.VIDEOS_DIR and os.path.isdir(os.path.join(rh.VIDEOS_DIR, _dir)):
                 for _fn in sorted(os.listdir(os.path.join(rh.VIDEOS_DIR, _dir))):
-                    if _fn.endswith('.mp4') and (_fn.startswith('seg_') or _fn.startswith('route_')):
+                    if _fn.endswith('.mp4') and (_fn.startswith('seg_') or _fn.startswith('route_') or _fn.startswith('pika_seg_')):
                         _segs.append({
                             'name': _fn,
                             'url': _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_fn)}'),
@@ -980,3 +1301,12 @@ async def image_media(jobdir: str, filename: str):
 async def image_models():
     """导演台图片模型列表（IMG_WF_REGISTRY），供前端引擎切换下拉。"""
     return {'models': rh._img_workflows_json()}
+
+
+# 进程重启/异常退出后，自动把已提交到平台的 Pika 分段拉回本地并拼接成片。
+# 导入 daotai 路由时启动一次（此时 rh 已加载 RH_OPENAPI 状态）。
+try:
+    rh.start_pika_recovery()
+except Exception:
+    import traceback as _tb_rec
+    _tb_rec.print_exc()

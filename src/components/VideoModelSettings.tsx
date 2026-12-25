@@ -16,13 +16,13 @@ const RESOLUTIONS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
 
 export function defaultSettingsForWorkflow(workflowId: DaotaiWorkflowId): VideoModelSettingsValue {
   if (workflowId === '2117221178451431425') {
-    return { workflowId, duration: 30, resolution: 0.2, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
+    return { workflowId, duration: 30, resolution: 0.5, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
   }
   if (workflowId === '2127021738236506113') {
-    // Pika 单次直出 15s；默认一段，禁止默认拼成 30s。
-    return { workflowId, duration: 15, resolution: 0.2, targetSegs: 1, shotsPerSeg: 1, loopRoutes: 2, aspectRatio: '9:16' };
+    // Pika 单次直出 15s；并发路数随目标段数自动匹配（1 段 → 1 路）。
+    return { workflowId, duration: 15, resolution: 0.5, targetSegs: 1, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
   }
-  return { workflowId, duration: 15, resolution: 0.2, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
+  return { workflowId, duration: 15, resolution: 0.5, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
 }
 
 // 同一页面可能有多个 useVideoModelSettings 实例（单格生视频 + 一键出片）。
@@ -33,7 +33,7 @@ const listeners = new Set<(v: VideoModelSettingsValue) => void>();
 function normalizeSettings(parsed: Partial<VideoModelSettingsValue> | null): VideoModelSettingsValue {
   if (parsed && DAOTAI_WORKFLOWS.some(w => w.id === parsed.workflowId)) {
     const base = defaultSettingsForWorkflow(parsed.workflowId as DaotaiWorkflowId);
-    return {
+    const next: VideoModelSettingsValue = {
       ...base,
       duration: Number(parsed.duration) || base.duration,
       resolution: Number(parsed.resolution) || base.resolution,
@@ -42,6 +42,9 @@ function normalizeSettings(parsed: Partial<VideoModelSettingsValue> | null): Vid
       loopRoutes: Math.max(1, Math.min(16, Number(parsed.loopRoutes) || base.loopRoutes)),
       aspectRatio: parsed.aspectRatio === '16:9' ? '16:9' : '9:16',
     };
+    // Pika：并发路数自动跟目标段数一致，不采用历史手动值。
+    if (next.workflowId === '2127021738236506113') next.loopRoutes = next.targetSegs;
+    return next;
   }
   return defaultSettingsForWorkflow(getDefaultDaotaiWorkflow());
 }
@@ -72,12 +75,14 @@ export function useVideoModelSettings() {
       next = {
         ...next,
         duration: next.duration,
-        resolution: Math.max(0.2, Math.min(1, Number(next.resolution) || 0.2)),
+        resolution: Math.max(0.2, Math.min(1, Number(next.resolution) || 0.5)),
         targetSegs: Math.max(1, Math.min(16, Math.round(Number(next.targetSegs) || 1))),
         shotsPerSeg: Math.max(1, Math.min(4, Math.round(Number(next.shotsPerSeg) || 1))),
         loopRoutes: Math.max(1, Math.min(16, Math.round(Number(next.loopRoutes) || 1))),
         aspectRatio: next.aspectRatio === '16:9' ? '16:9' : '9:16',
       };
+      // Pika 的并发路数 = 目标段数（自动匹配，无需手动选择）。
+      if (next.workflowId === '2127021738236506113') next.loopRoutes = next.targetSegs;
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
       listeners.forEach(fn => fn(next));
       return next;
@@ -149,7 +154,17 @@ export function VideoModelSettings({
       )}
       <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
         <span>并发</span>
-        <input type="number" min={1} max={16} value={value.loopRoutes} disabled={disabled} onChange={(e) => onChange({ loopRoutes: Number(e.target.value) })} className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px]" />
+        <input
+          type="number"
+          min={1}
+          max={16}
+          value={value.workflowId === '2127021738236506113' ? value.targetSegs : value.loopRoutes}
+          readOnly={value.workflowId === '2127021738236506113'}
+          disabled={disabled || value.workflowId === '2127021738236506113'}
+          title={value.workflowId === '2127021738236506113' ? 'Pika 并发路数自动匹配目标段数' : undefined}
+          onChange={(e) => onChange({ loopRoutes: Number(e.target.value) })}
+          className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px] disabled:opacity-70"
+        />
       </label>
     </div>
   );

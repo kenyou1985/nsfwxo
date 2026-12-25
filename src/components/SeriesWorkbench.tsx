@@ -26,7 +26,7 @@ interface SeriesWorkbenchProps {
   /** 已上传的参考图（取首张作为系列主角锚定） */
   images: { path: string; preview: string }[];
   imageDna: ImageDnaResult | null;
-  eroticLevel: 'soft' | 'normal' | 'sm';
+  eroticLevel: 'soft' | 'normal' | 'sm' | 'rape' | 'gangbang';
   duration: 15 | 30 | 60 | 120 | 180 | 240;
   /** 系列集数（来自 preset 的 count） */
   count: number;

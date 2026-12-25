@@ -11,6 +11,7 @@
  * 重新泄漏进 H3 提示词。
  */
 import { buildForcedFirstFrameContinuation } from './themeForcedEnglish';
+import { syncH3FinalPrompt } from './positivePromptRewrite';
 
 export type ForcedThemeState = 'clothed' | 'partial' | 'nude' | 'unknown';
 
@@ -41,6 +42,26 @@ export const FORCED_THEME_LABELS = [
   '后巷拖拽强暴',
   '地牢铁链轮奸',
   '审讯室暴力轮辱',
+  '女保镖护送任务遭伏击',
+  '女记者赌场暗访被围猎',
+  '女法医夜班停尸房报复',
+  '女消防员废墟搜救中埋伏',
+  '女佣撞破黑帮交易被灭口',
+  '女运动员更衣室迷药轮辱',
+  '女列车员货运专列被劫持',
+  '女战地记者边境审讯营',
+  '女纹身师被仇家砸店报复',
+  '女模特试衣间假导演迷奸',
+  '女药剂师实验室试药调教',
+  '女驯兽师马戏团铁笼囚调',
+  '女黑客机房断网反制',
+  '女谈判专家人质交换反被扣',
+  '女潜水教练沉船残骸被围困',
+  '女赛车手维修站被对手围堵',
+  '女家教被权势家长下药胁迫',
+  '女大副货轮叛变被囚轮辱',
+  '女摄影师荒野外拍遭雇主围捕',
+  '女登山向导暴雪木屋被劫持',
 ] as const;
 
 const PROFILES: ForcedThemeH3Profile[] = [
@@ -68,7 +89,7 @@ const PROFILES: ForcedThemeH3Profile[] = [
   },
   {
     label: '网约车迷昏劫持',
-    multiMan: false,
+    multiMan: true,
     loc: 'the rural house cellar',
     sceneLocs: ['back seat of a ride-hailing sedan', 'rural house cellar'],
     surface: 'the old mattress beside the cellar trapdoor',
@@ -97,7 +118,7 @@ const PROFILES: ForcedThemeH3Profile[] = [
   },
   {
     label: '后巷拖拽强暴',
-    multiMan: false,
+    multiMan: true,
     loc: 'the rain-wet back alley behind the bar',
     surface: 'the wet ground beside the stacked crates',
     props: 'the rain-slick brick wall, stacked crates, broken pearl necklace on the asphalt and black leather gloves',
@@ -115,6 +136,145 @@ const PROFILES: ForcedThemeH3Profile[] = [
     loc: 'the private concrete interrogation room',
     surface: 'the steel table',
     props: 'the steel handcuffs, black baton, interrogation file scattered on the floor and video camera on a tripod',
+  },  {
+    label: "女保镖护送任务遭伏击",
+    multiMan: true,
+    loc: "the cargo dock warehouse by the harbor",
+    surface: "the stacked wooden shipping crates",
+    props: "her earpiece and handbag, the smuggler ledger, zip ties and leather belt",
+  },
+  {
+    label: "女记者赌场暗访被围猎",
+    multiMan: true,
+    loc: "the VIP room of the casino",
+    surface: "the green felt gambling table",
+    props: "a hidden pen camera, marked playing cards, handcuffs and a champagne bottle",
+  },
+  {
+    label: "女法医夜班停尸房报复",
+    multiMan: true,
+    loc: "the hospital's night-shift morgue",
+    surface: "the stainless-steel autopsy table",
+    props: "the autopsy report, forensic gloves, handcuffs and a tray of instruments",
+  },
+  {
+    label: "女消防员废墟搜救中埋伏",
+    multiMan: true,
+    loc: "a collapsed building ruin after a fire",
+    surface: "the dusty floor beside the rubble",
+    props: "her firefighter helmet and radio, coiled rescue rope, leather belt and flashlight",
+  },
+  {
+    label: "女佣撞破黑帮交易被灭口",
+    multiMan: true,
+    loc: "the private villa wine cellar",
+    surface: "the heavy oak tasting table",
+    props: "the maid tray and white apron, wine bottle, ledger and handcuffs",
+  },
+  {
+    label: "女运动员更衣室迷药轮辱",
+    multiMan: true,
+    loc: "the locked team locker room",
+    surface: "the wooden locker-room bench",
+    props: "her sports bottle, towel, handcuffs and team jersey",
+  },
+  {
+    label: "女列车员货运专列被劫持",
+    multiMan: true,
+    loc: "a locked freight train car",
+    surface: "the wooden cargo pallet",
+    props: "the conductor keys, lantern, rope and freight manifest",
+  },
+  {
+    label: "女战地记者边境审讯营",
+    multiMan: true,
+    loc: "a border interrogation camp tent",
+    surface: "the folding metal cot",
+    props: "her press badge, recorder, zip ties and water bucket",
+  },
+  {
+    label: "女纹身师被仇家砸店报复",
+    multiMan: true,
+    loc: "a closed tattoo parlor",
+    surface: "the padded tattoo chair",
+    props: "the tattoo machine, ink bottles, leather straps and broken glass",
+  },
+  {
+    label: "女模特试衣间假导演迷奸",
+    multiMan: true,
+    loc: "a fashion show fitting room",
+    surface: "the fitting-room bench",
+    props: "the casting camera, garment bag, high heels and spiked drink",
+  },
+  {
+    label: "女药剂师实验室试药调教",
+    multiMan: true,
+    loc: "a locked pharmaceutical laboratory",
+    surface: "the stainless-steel lab bench",
+    props: "the pill tray, medicine bottles, clipboard and handcuffs",
+  },
+  {
+    label: "女驯兽师马戏团铁笼囚调",
+    multiMan: true,
+    loc: "a circus cage behind the big top",
+    surface: "the straw-covered cage floor",
+    props: "the whip, leather collar, iron chain and circus stool",
+  },
+  {
+    label: "女黑客机房断网反制",
+    multiMan: true,
+    loc: "a server room in a data center",
+    surface: "the cold server room floor",
+    props: "her laptop with a cracked screen, network cable, handcuffs and USB key",
+  },
+  {
+    label: "女谈判专家人质交换反被扣",
+    multiMan: true,
+    loc: "an abandoned hotel meeting room",
+    surface: "the long conference table",
+    props: "the briefcase, walkie-talkie, handcuffs and hostage folder",
+  },
+  {
+    label: "女潜水教练沉船残骸被围困",
+    multiMan: true,
+    loc: "a sunken shipwreck cabin underwater",
+    surface: "the tilted cabin floor",
+    props: "her diving mask and air hose, rusted hatch, rope and flashlight",
+  },
+  {
+    label: "女赛车手维修站被对手围堵",
+    multiMan: true,
+    loc: "a desert race pit garage",
+    surface: "the hood of the race car",
+    props: "her racing helmet and gloves, wrench, zip ties and fuel can",
+  },
+  {
+    label: "女家教被权势家长下药胁迫",
+    multiMan: true,
+    loc: "a wealthy family's private study",
+    surface: "the leather study sofa",
+    props: "the textbook and notebook, spiked tea cup, handcuffs and house key",
+  },
+  {
+    label: "女大副货轮叛变被囚轮辱",
+    multiMan: true,
+    loc: "the cargo hold of a freighter",
+    surface: "the wooden cargo crate",
+    props: "the ship logbook, rope, handcuffs and signal flare",
+  },
+  {
+    label: "女摄影师荒野外拍遭雇主围捕",
+    multiMan: true,
+    loc: "an abandoned quarry at dusk",
+    surface: "the flat rock ledge",
+    props: "her camera and telephoto lens, camera bag, rope and flash",
+  },
+  {
+    label: "女登山向导暴雪木屋被劫持",
+    multiMan: true,
+    loc: "a snowbound mountain cabin",
+    surface: "the wooden cabin bed",
+    props: "her climbing rope and carabiner, backpack, thermal blanket and handcuffs",
   },
 ];
 
@@ -164,10 +324,51 @@ export function forcedThemeMaleRoster(themeHint: string): string[] | null {
       return ['the adult male patron in a dark robe', 'his adult male bodyguard in leather armor'];
     case '审讯室暴力轮辱':
       return ['the adult male interrogator in a rolled-sleeve shirt', 'the second adult male strongman in a dark vest'];
+    case '女保镖护送任务遭伏击':
+      return ['the adult male sniper team leader in black tactical gear', 'the adult male second gunman in a dark jacket'];
+    case '女记者赌场暗访被围猎':
+      return ['the adult male casino enforcer in a dark suit', 'the adult male pit boss in a burgundy vest'];
+    case '女法医夜班停尸房报复':
+      return ['the adult male night morgue attendant in navy scrubs', 'the adult male security guard in a black uniform'];
+    case '女消防员废墟搜救中埋伏':
+      return ['the adult male fire crew chief in a soot-stained uniform', 'the adult male second firefighter in a dark helmet'];
+    case '女佣撞破黑帮交易被灭口':
+      return ['the adult male mob boss in a charcoal suit', 'the adult male bodyguard in a black shirt'];
+    case '女运动员更衣室迷药轮辱':
+      return ['the adult male team captain in a dark tracksuit', 'the adult male rival athlete in a navy jersey'];
+
     case '网约车迷昏劫持':
-      return ['the adult male ride-hailing driver in a dark jacket'];
+      return ['the adult male ride-hailing driver in a dark jacket', 'the adult male accomplice lurking in the back seat in a dark cap and jacket'];
     case '后巷拖拽强暴':
-      return ['the adult male attacker in a dark hoodie'];
+      return ['the adult male attacker in a dark hoodie', 'the adult male second attacker in a dark jacket'];
+    case '女列车员货运专列被劫持':
+      return ['the adult male train robber leader in a dark jacket', 'the adult male second robber in a dark work jacket'];
+    case '女战地记者边境审讯营':
+      return ['the adult male militant commander in olive fatigues', 'the adult male armed guard in a dark field jacket'];
+    case '女纹身师被仇家砸店报复':
+      return ['the adult male thug leader in a black leather vest', 'the adult male second thug in a dark jacket'];
+    case '女模特试衣间假导演迷奸':
+      return ['the adult male fake director in a dark blazer', 'the adult male accomplice with a camera in a black shirt'];
+    case '女药剂师实验室试药调教':
+      return ['the adult male lab supervisor in a white coat', 'the adult male security guard in a dark uniform'];
+    case '女驯兽师马戏团铁笼囚调':
+      return ['the adult male circus owner in a red ringmaster coat', 'the adult male ringhand in a black sleeveless shirt'];
+    case '女黑客机房断网反制':
+      return ['the adult male ringleader in a dark hoodie', 'the adult male second enforcer in a black shirt'];
+    case '女谈判专家人质交换反被扣':
+      return ['the adult male lead kidnapper in a dark jacket', 'the adult male second kidnapper in a grey hoodie'];
+    case '女潜水教练沉船残骸被围困':
+      return ['the adult male salvage gang leader in a black wetsuit', 'the adult male second salvager in a dark diving vest'];
+    case '女赛车手维修站被对手围堵':
+      return ['the adult male rival driver in a dark racing suit', 'the adult male mechanic in black overalls'];
+    case '女家教被权势家长下药胁迫':
+      return ['the adult male wealthy patriarch in a tailored suit', 'the adult male second man in a dark shirt'];
+    case '女大副货轮叛变被囚轮辱':
+      return ['the adult male chief engineer in a dark navy work jacket', 'the adult male mutinous sailor in a black work shirt'];
+    case '女摄影师荒野外拍遭雇主围捕':
+      return ['the adult male fake employer in a dark field jacket', 'the adult male second captor in a black hoodie'];
+    case '女登山向导暴雪木屋被劫持':
+      return ['the adult male lead poacher in a dark winter parka', 'the adult male second poacher in a black winter jacket'];
     default:
       return p.multiMan
         ? ['the primary adult man', 'the second adult man']
@@ -245,5 +446,5 @@ export function buildForcedThemeH3Shots(themeHint: string, shotCount: number, ct
     openingShot,
     setting: p.loc,
     surface: p.surface,
-  });
+  }).map((x) => syncH3FinalPrompt(x));
 }

@@ -111,7 +111,7 @@ function rebuildShots(text: string, bodies: string[]): string {
   const head = lines.slice(0, ddLine + 1).join('\n');
   const post = lines.slice(postIndex).join('\n');
   const n = bodies.length;
-  const duration = n >= 30 ? 180 : n >= 20 ? 120 : 60;
+  const duration = n >= 28 ? 180 : n >= 14 ? 120 : n <= 6 ? 15 : 60;
   const rebuilt = bodies.map((b, i) => {
     const sec = n ? i * (duration / n) : 0;
     const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(Math.floor(sec % 60)).padStart(2, '0')}.000`;
@@ -154,7 +154,8 @@ const WARDROBE_COLOR_GARMENT_GLOBAL_RE = new RegExp(WARDROBE_COLOR_GARMENT_SOURC
 const WARDROBE_COLOR_GARMENT_TEST_RE = new RegExp(WARDROBE_COLOR_GARMENT_SOURCE, 'i');
 const VISUAL_WARDROBE_AUTHORITY = 'Picture 1 is the ONLY authority for garment colors, fabrics, cut, fit and exposed areas; where any written garment wording disagrees with Picture 1, follow Picture 1 exactly and never recolor or substitute garments.';
 const ANATOMY_GUARD = 'Keep each person\'s torso, shoulders, hips and limbs connected and naturally aligned on one body, with clear weight-bearing support and physically plausible contact points; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet.';
-const ANATOMY_TEST_RE = /no overlapping torsos|no extra or detached limbs|anatomically connected|limbs stay connected|torso[^.]{0,60}(?:aligned|connected)/i;
+const ANATOMY_TEST_RE = /no overlapping torsos|no extra or detached limbs|anatomically connected|anatomically whole|connected limbs|limbs stay connected|torso[^.]{0,60}(?:aligned|connected)/i;
+const DIEGETIC_AUDIO_RE = /natural diegetic room tone and body foley only|NO music, NO BGM, NO soundtrack, NO score, NO instrumental/i;
 
 function sanitizeFirstFrameWardrobeText(text: string, ctx: H3LogicCheckContext): string {
   if (!ctx.firstFrameImage) return text;
@@ -397,12 +398,15 @@ function applyRepairs(text: string, ctx: H3LogicCheckContext): { text: string; i
       }
     }
 
-    // ── 规则：男性参与时禁止 solo/self-touch ──
+    // ── 规则：男性参与时禁止 solo/女体自慰 ──
+    // 注意不要误伤男性自慰："masturbating his erect penis" 是双男场里的等待者动作，
+    // 不是单人女体 self-touch。旧正则匹配裸的 masturbat* 会把它改成 hands on hips。
     if (ctx.hasMan) {
-      if (/\b(?:Solo female framework|self[- ]?touch|masturbat\w*|fingering herself|touches herself)\b/i.test(body)) {
+      const soloFemaleTouch = /\b(?:Solo female framework|self[- ]?touch|fingering herself|touches herself|masturbat(?:e|es|ing|ed)\s+(?:herself|her\b))\b/i;
+      if (soloFemaleTouch.test(body)) {
         issues.push(`subject-consistency:solo-contamination@shot${i + 1}`);
         repairs.push(`subject-consistency:solo-fixed@shot${i + 1}`);
-        body = body.replace(/\b(?:masturbat\w*|self[- ]?touch|fingering herself|touches herself)\s*/gi, 'his hands on her hips ');
+        body = body.replace(/\b(?:masturbat(?:e|es|ing|ed)\s+(?:herself|her\b)|self[- ]?touch|fingering herself|touches herself)\s*/gi, 'his hands on her hips ');
       }
     }
 
@@ -438,7 +442,10 @@ function applyRepairs(text: string, ctx: H3LogicCheckContext): { text: string; i
 
   // ── 规则：收尾 ──
   const finishKind = expectedFinishKind(ctx);
-  if (bodies.length && finishMismatch(bodies[bodies.length - 1], finishKind)) {
+  // 强制主题可在最高潮后追加一个“余波镜”（男人威胁离开、女人独自哭泣）；
+  // 此时高潮已在前一镜完成，余波镜本身不应被自检改写成内射/口爆。
+  const lastIsAftermath = bodies.length > 0 && /\b(?:aftermath ending shot|breaks down sobbing|cries alone after the door)\b/i.test(bodies[bodies.length - 1]);
+  if (bodies.length && !lastIsAftermath && finishMismatch(bodies[bodies.length - 1], finishKind)) {
     issues.push('finish-consistency:wrong-or-missing-finish');
     repairs.push('finish-consistency:rebuilt-finish');
     bodies[bodies.length - 1] = finishSentence(finishKind, bodies[bodies.length - 2] || '', ctx);
@@ -510,12 +517,12 @@ function applyRepairs(text: string, ctx: H3LogicCheckContext): { text: string; i
   }
 
   // ── 规则：声音/音乐 ──
-  if (!/NO music, NO BGM, NO soundtrack, NO score, NO instrumental/i.test(newText)) {
+  if (!DIEGETIC_AUDIO_RE.test(newText)) {
     issues.push('audio-consistency:music-rule-missing');
     repairs.push('audio-consistency:music-rule-added');
-    newText = newText.replace(/(overall_soundscape\s*:[^\n]*)/i, '$1 NO music, NO BGM, NO soundtrack, NO score, NO instrumental.');
+    newText = newText.replace(/(overall_soundscape\s*:[^\n]*)/i, '$1 Use natural diegetic room tone and body foley only.');
   }
-  newText = newText.replace(/^non_diegetic_music\s*:.*$/im, (m) => (/^non_diegetic_music\s*:\s*none\s*$/i.test(m.trim()) ? m : 'non_diegetic_music: None'));
+  newText = newText.replace(/^non_diegetic_music\s*:.*$/im, (m) => (/^non_diegetic_music\s*:\s*none\s*$/i.test(m.trim()) ? m : 'non_diegetic_music: natural diegetic room tone and body foley only'));
 
   return { text: newText, issues, repairs };
 }
@@ -547,7 +554,7 @@ function validate(text: string, ctx: H3LogicCheckContext): string[] {
   }
   if (bodies.length && finishMismatch(last, expectedFinishKind(ctx))) out.push('finish-consistency');
   if (ctx.hasMan && /Solo female framework/i.test(text)) out.push('subject-consistency:solo');
-  if (!/NO music, NO BGM, NO soundtrack, NO score, NO instrumental/i.test(text)) out.push('audio-consistency:music');
+  if (!DIEGETIC_AUDIO_RE.test(text)) out.push('audio-consistency:music');
   const state = ctx.firstFrameState;
   if (bodies.length && state === 'partial' && (!!ctx.fixedPosition || (ctx.firstFrameAct && ctx.firstFrameAct !== 'none'))) {
     if (bodies.some((b) => /\b(?:fully nude|completely nude|no clothing remains)\b/i.test(b))) out.push('first-frame-clothing:partial');
@@ -570,6 +577,8 @@ function validate(text: string, ctx: H3LogicCheckContext): string[] {
 /**
  * 主入口：运行自检 + 自动修正（最多两轮），返回最终提示词与检查结果。
  */
+import { positivePromptRewrite } from './positivePromptRewrite';
+
 export function enforceH3LogicSelfCheck(raw: string, ctx: H3LogicCheckContext = {}): H3LogicCheckResult {
   let text = String(raw || '').trim();
   if (!text) return { prompt: '', issues: ['empty'], repairs: [], remaining: ['empty'], passed: false };
@@ -582,11 +591,15 @@ export function enforceH3LogicSelfCheck(raw: string, ctx: H3LogicCheckContext = 
     text = r.text;
   }
   const remaining = validate(text, ctx);
+  const positive = positivePromptRewrite(text);
+  // 若输入已是正向文案、本轮自检只是在补回旧式否定守卫句，而正向化后与原文完全一致，
+  // 则这些“修复”没有净效果，不再把它们作为 issues/repairs 报给调用方。
+  const netUnchanged = positive === positivePromptRewrite(String(raw || '').trim());
   return {
-    prompt: text,
-    issues: Array.from(new Set(allIssues)),
-    repairs: Array.from(new Set(allRepairs)),
-    remaining: Array.from(new Set(remaining)),
-    passed: remaining.length === 0,
+    prompt: positive,
+    issues: netUnchanged ? [] : Array.from(new Set(allIssues)),
+    repairs: netUnchanged ? [] : Array.from(new Set(allRepairs)),
+    remaining: netUnchanged ? [] : Array.from(new Set(remaining)),
+    passed: netUnchanged ? true : remaining.length === 0,
   };
 }

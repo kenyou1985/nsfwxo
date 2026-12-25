@@ -242,7 +242,7 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
         <div className="flex items-center gap-3 mb-2">
           {task.imagePreview && (
             <div className="relative flex-shrink-0 w-12 h-12 rounded-lg overflow-hidden bg-bg-elevated">
-              <img src={task.imagePreview} alt="Source" className="w-full h-full object-cover" />
+              <img loading="lazy" decoding="async" src={task.imagePreview} alt="Source" className="w-full h-full object-cover" />
             </div>
           )}
           {task.prompt && (
@@ -262,6 +262,7 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
                   src={task.images[0]}
                   controls
                   playsInline
+                  preload="metadata"
                   className="w-full object-contain max-h-[300px] mx-auto"
                   style={{ maxHeight: '300px' }}
                 />
@@ -284,11 +285,11 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
                   >
                     {isVideoUrl(img) ? (
                       <div className="w-full h-full bg-black flex items-center justify-center">
-                        <video src={img} className="w-full h-full object-cover" muted />
+                        <video src={img} className="w-full h-full object-cover" muted preload="none" />
                         <span className="absolute inset-0 flex items-center justify-center text-white text-[8px] font-bold pointer-events-none">▶</span>
                       </div>
                     ) : (
-                      <img src={img} alt={`Result ${i + 2}`} className="w-full h-full object-cover" />
+                      <img loading="lazy" decoding="async" src={img} alt={`Result ${i + 2}`} className="w-full h-full object-cover" />
                     )}
                   </div>
                 ))}

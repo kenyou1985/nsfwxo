@@ -1,4 +1,7 @@
 import type { GridPanel } from './storage';
+import { syncH3FinalPrompt } from '../utils/positivePromptRewrite';
+import { applyPovVisualUpgrade } from '../utils/povVisualUpgrade';
+import { computePanelShotCount, buildPanelDurationExtras } from '../utils/eroticDurationBeats';
 
 export const cleanPanelText = (value: unknown): string =>
   String(value || '')
@@ -41,7 +44,7 @@ export const buildPanelBeats = (panel: Partial<GridPanel>, index: number, total:
 // Grid and linear video prompts both follow the panel's own plot and the
 // first-frame state. Index-based choreography must never inject nudity/sex into
 // early clothed panels.
-const LINEAR_PENETRATION_PATTERN = /(插入|抽插|内射|交合|性交|做爱|抽送|后入|骑乘位|女上位|传教士|啪啪|进入她|贯穿她|顶入|挺入|插进|深入她|\b(?:penetrat(?:e|es|ed|ing|ion)|intercourse|creampie|fuck(?:ing|ed|s)?|vaginal sex|anal sex|cowgirl|reverse cowgirl|missionary(?: position)?|doggy[- ]style|rear[- ]entry|spooning|enters? (?:her|him)|inside (?:her|him) (?:vagina|pussy|ass|body)|thrust(?:s|ing)? (?:into|inside|deep)|rhythmic thrust(?:s|ing)?|riding (?:him|his))\b)/i;
+const LINEAR_PENETRATION_PATTERN = /(插入|抽插|内射|交合|性交|做爱|抽送|后入|骑乘位|女上位|传教士|啪啪|进入她|贯穿她|顶入|挺入|插进|深入她|\b(?:penetrat(?:e|es|ed|ing|ion)|intercourse|creampie|fuck(?:ing|ed|s)?|vaginal sex|anal sex|cowgirl|reverse cowgirl|missionary(?: position)?|doggy[- ]style|rear[- ]entry|spooning|enters? (?:her|him)|inside (?:her|him) (?:vagina|pussy|ass|body)|thrust(?:s|ing|ed)? (?:into|inside|deep)|thrust(?:s|ing|ed)? (?:his |the )?(?:penis|cock|hips|pelvis|body)? ?(?:deep(?:ly)? )?(?:into|inside) (?:her|his|the) (?:vagina|pussy|anus|ass|mouth|throat)|rhythmic thrust(?:s|ing)?|riding (?:him|his))\b)/i;
 const LINEAR_ORAL_PATTERN = /(口交|口爆|吹箫|舔阴|舔弄下面|吞精|深喉|含住.{0,24}(?:性器|阴茎|吞吐|吮吸)|\b(?:blowjob|fellatio|cunnilingus|deepthroat|deep[- ]throat|oral sex|takes? (?:his|the|a) (?:\w+\s+){0,3}(?:shaft|penis|cock) into her mouth|mouth around (?:his|the|a) (?:\w+\s+){0,3}(?:shaft|penis|cock)|lips sealed around (?:it|him|his shaft)|throat working around (?:him|it)|nose (?:meets|pressing into) his pelvis)\b)/i;
 const LINEAR_INTIMATE_PATTERN = /(亲吻|接吻|吻|拥抱|爱抚|抚摸|前戏|挑逗|脱衣|解衣|褪下|\b(?:kiss(?:es|ing|ed)?|embrace|caress(?:es|ing)?|foreplay|grope|fondle|lick(?:s|ing)?|undress(?:ed|ing)?|strip(?:ping|ped)?|nude|naked|topless|nudity|bare breasts|bare skin|takes? off|slips? off|pulls? off|remove[sd]? (?:her|his|the) (?:clothes|shirt|dress|bra|panties|underwear|pants|skirt|top))\b)/i;
 
@@ -957,8 +960,17 @@ export const buildLinearPanelBeats = (
  */
 export function buildGridH3VideoPrompt(panels: GridPanel[], title = '九宫格分镜'): string {
   const cells = (panels || []).filter(Boolean).slice(0, 9);
-  const beats = cells.flatMap((panel, index) => buildPanelBeats(panel, index, cells.length));
   const hasExplicit = cells.some((panel) => detectLinearPanelAct(panel).explicit);
+  // 时长分级（九宫格总览固定 60 秒）：每格按时长补入更多姿势/口交节拍
+  const gridDuration = 60;
+  const beats = cells.flatMap((panel, index) => {
+    const [b1, b2, b3] = buildPanelBeats(panel, index, cells.length);
+    const act = detectLinearPanelAct(panel);
+    if (!act.explicit && !act.oral) return [b1, b2, b3];
+    const shotCount = computePanelShotCount(gridDuration);
+    const extras = buildPanelDurationExtras(act.explicit, act.oral, Math.max(0, shotCount - 3));
+    return [b1, b2, ...extras, b3];
+  });
   const shotLines = beats.map((text, index) => {
     const time = formatTime((index * 60) / Math.max(1, beats.length));
     return `[Shot ${index + 1}] At ${time}, ${text}`;
@@ -980,7 +992,7 @@ export function buildGridH3VideoPrompt(panels: GridPanel[], title = '九宫格�
     ? 'room tone, fabric friction, skin contact, breathing, natural ambience and the short spoken lines in <d>...</d>'
     : 'room tone, ambient surroundings, fabric movement, footsteps, breathing, natural ambience and the short spoken lines in <d>...</d>';
 
-  return `subject_definitions:
+  const raw = syncH3FinalPrompt(`subject_definitions:
 <Subject 1> is @Woman <Picture 1> — preserve her exact face, hair and body proportions from <Picture 1>; preserve the visible ${stateWord} shown in the frame.
 <Subject 2> is @Scene — ${safeTitle}; keep the same location, lighting and props in every shot.
 
@@ -997,16 +1009,27 @@ Each shot is ONE full-frame cinematic image, cut in order.
 
 overall_soundscape: ${/<d>[\s\S]*?<\/d>/.test(shotLines.join('\n')) ? `${soundscape}. Only the lines inside <d>...</d> are spoken; no narration and no gibberish.` : 'room tone, ambient surroundings, fabric movement and breathing only; no spoken lines, no narration and no gibberish.'}
 ${/<d>[\s\S]*?<\/d>/.test(shotLines.join('\n')) ? 'speaker_mapping: {(S1): the adult woman; (S2): the adult man}' : ''}
-non_diegetic_music: None`;
+non_diegetic_music: None`);
+  return hasExplicit
+    ? applyPovVisualUpgrade(raw, { duration: gridDuration, force: true })
+    : raw;
 }
 
 /** 单格视频提示词：与九宫格总脚本共用同一组 3 个动作 beat，并严格跟随该格首帧衣着状态与剧情。 */
 export function buildGridCellH3Prompt(panel: Partial<GridPanel>, index: number, total = 9, duration = 15): string {
   const totalDuration = Math.max(5, Number(duration) || 15);
-  const beats = buildPanelBeats(panel, index, total);
   const act = detectLinearPanelAct(panel);
+  const fixedOralFocusedCell = (total === 9 || total === 12) && (index === 3 || index === 4 || index === 5);
+  const beatsBase = buildPanelBeats(panel, index, total);
+  const fixedFinaleCell = (total === 9 || total === 12) && index === 8;
+  const extraBeatCount = (act.explicit || act.oral) && !fixedOralFocusedCell && !fixedFinaleCell
+    ? Math.max(0, computePanelShotCount(totalDuration) - 3)
+    : 0;
+  const beats: string[] = extraBeatCount > 0
+    ? [beatsBase[0], beatsBase[1], ...buildPanelDurationExtras(act.explicit, act.oral, extraBeatCount), beatsBase[2]]
+    : beatsBase;
   const action = extractLinearAction(panel).replace(/[.。;；]+$/, '');
-  const times = [0, totalDuration / 3, (totalDuration * 2) / 3];
+  const times = beats.map((_, beatIndex) => (beatIndex * totalDuration) / beats.length);
   const shotLines = beats.map((text, beatIndex) => `[Shot ${beatIndex + 1}] At ${formatTime(times[beatIndex])}, ${text}`);
   const context = panelContext(panel);
   const isFixedFourthPanel = (total === 9 || total === 12) && index === 3;
@@ -1080,7 +1103,7 @@ export function buildGridCellH3Prompt(panel: Partial<GridPanel>, index: number, 
     ? `\nspeaker_mapping: ${hasMan ? '{(S1): the adult woman; (S2): the adult man}' : '{(S1): the adult woman}'}`
     : '';
 
-  return `subject_definitions:
+  const raw = syncH3FinalPrompt(`subject_definitions:
 ${womanSubjectLine}${isFixedFourthPanel ? outfitClause : ''}
 ${manSubject}<Subject 3> is @Scene — ${sceneLine}.
 ${firstFrameAnchorLine}
@@ -1096,5 +1119,8 @@ ${shotLines.join('\n')}
 ${act.explicit || index === total - 1 ? '' : lockRule}
 
 overall_soundscape: ${soundLine}${speakerLine}
-non_diegetic_music: None`;
+non_diegetic_music: None`);
+  return act.explicit || act.oral || isFixedFourthPanel
+    ? applyPovVisualUpgrade(raw, { duration: totalDuration, force: true })
+    : raw;
 }

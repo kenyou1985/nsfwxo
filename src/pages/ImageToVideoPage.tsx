@@ -1,12 +1,8 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { Video, Image as ImageIcon, Wand2, Copy, Check, Loader2, X, Clock, History, Sparkles, ChevronRight, ChevronDown, ChevronUp, Trash2, Clapperboard, Layers, Play } from 'lucide-react';
 import { ImageUploader } from '../components/ImageUploader';
-import {
-  EroticCreationPanel,
-  type EroticDuration,
-  type EroticLevel,
-  type EroticImageRef,
-} from '../components/EroticCreationPanel';
+import type { EroticDuration, EroticLevel, EroticImageRef } from '../components/EroticCreationPanel';
+const EroticCreationPanel = React.lazy(() => import('../components/EroticCreationPanel').then((m) => ({ default: m.EroticCreationPanel })));
 import { GirlfriendSelector } from '../components/GirlfriendSelector';
 import { ParameterSlider } from '../components/ParameterSlider';
 import { ParameterSelect } from '../components/ParameterSelect';
@@ -26,7 +22,7 @@ import { RunningHubModelPicker } from '../components/RunningHubModelPicker';
 const ThemeLibraryPanel = React.lazy(() => import('../components/ThemeLibraryPanel'));
 import type { ThemeEntry } from '../data/themeLibrary';
 import type { RunningHubModelEntry } from '../services/runninghubModelsService';
-import { DaotaiH3Panel } from '../components/DaotaiH3Panel';
+const DaotaiH3Panel = React.lazy(() => import('../components/DaotaiH3Panel').then((m) => ({ default: m.DaotaiH3Panel })));
 import { DAOTAI_WORKFLOWS, getDefaultDaotaiWorkflow, setDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
 const MiniMaxLongVideoV2Page = React.lazy(() => import('./MiniMaxLongVideoV2Page').then(m => ({ default: m.MiniMaxLongVideoV2Page })));
 import { generateH3Prompt } from '../services/h3PromptService';
@@ -1377,7 +1373,7 @@ function MiniMaxH3Panel({
           </span>
         </div>
 
-        <EroticCreationPanel
+        <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">情色创作加载中…</div>}><EroticCreationPanel
           images={mmImages as EroticImageRef[]}
           prompt={mmPrompt}
           disabled={isSubmitting}
@@ -1437,7 +1433,7 @@ function MiniMaxH3Panel({
           onError={onError}
           onSuccess={onSuccess}
           panelName="ImageToVideo-H3"
-        />
+        /></React.Suspense>
 
         <div className="grid grid-cols-5 gap-2">
           {[0, 1, 2, 3, 4, 5, 6, 7, 8].map(idx => {
@@ -2248,7 +2244,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
   const [mmUploading, setMmUploading] = useState(false);
   // 情色创作模式
   const [mmEroticMode, setMmEroticMode] = useState(false);
-  const [mmEroticLevel, setMmEroticLevel] = useState<'soft' | 'normal' | 'sm'>('normal');
+  const [mmEroticLevel, setMmEroticLevel] = useState<'soft' | 'normal' | 'sm' | 'rape' | 'gangbang'>('normal');
   // 图片DNA提取状态（情色创作模式）
   const [mmImageDna, setMmImageDna] = useState<ImageDnaResult | null>(null);
   const [mmDnaLoading, setMmDnaLoading] = useState(false);
@@ -3025,7 +3021,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
 
       {/* 导演台 H3 (det16) — 本地 /api/daotai，任务挂载顶部任务列表 */}
       {videoModel === 'daotai-h3' && (
-        <DaotaiH3Panel
+        <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">导演台加载中…</div>}><DaotaiH3Panel
           workflowId={daotaiWorkflow}
           apiKey={apiKey}
           onError={onError}
@@ -3033,7 +3029,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
           taskListRef={taskListRef}
           initialImage={h3InitialImage}
           initialPrompt={h3InitialPrompt}
-        />
+        /></React.Suspense>
       )}
 
       {/* MiniMax 长视频 V2 UI */}

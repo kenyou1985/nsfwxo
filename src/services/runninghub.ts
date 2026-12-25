@@ -1,4 +1,14 @@
-import JSZip from 'jszip';
+// JSZip 按需加载：旧实现静态 import 会让 ~100KB 的 zip 库进入首屏主包，
+// 而解压/打包只在任务完成时才发生。改为首次使用时动态 import 并缓存模块。
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let _jszipMod: Promise<any> | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function loadJSZip(): Promise<any> {
+  if (!_jszipMod) _jszipMod = import('jszip').then((m: any) => m.default ?? m);
+  return _jszipMod;
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type JSZipInstance = any;
 import type { NodeInfo, RunTaskRequest, TaskResponse, UploadResponse, TaskStatus } from '../types';
 import { openDB, idbGet, idbPut, idbDelete } from './idb';
 
@@ -47,6 +57,7 @@ async function getLocalZipDB(): Promise<IDBDatabase> {
 export async function packImagesAsZip(taskId: string, images: string[]): Promise<string> {
   if (!taskId || images.length === 0) return '';
   const db = await getLocalZipDB();
+  const JSZip = await loadJSZip();
   const zip = new JSZip();
   for (let i = 0; i < images.length; i++) {
     const url = images[i];
@@ -92,10 +103,11 @@ export async function extractImagesFromLocalZip(packedKey: string): Promise<stri
     const db = await getLocalZipDB();
     const entry = (await idbGet(db, LOCAL_ZIP_STORE, packedKey)) as LocalZipEntry | undefined;
     if (!entry || !entry.blob) return [];
+    const JSZip = await loadJSZip();
     const zip = await JSZip.loadAsync(entry.blob);
     const imageExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
     const dataUrls: string[] = [];
-    const nonDirFiles = Object.entries(zip.files).filter(([, f]) => !f.dir);
+    const nonDirFiles = Object.entries(zip.files as Record<string, { dir: boolean; name: string; async: (t: string) => Promise<Blob> }>).filter(([, f]) => !f.dir);
     // Sort by filename so order matches the original image order
     nonDirFiles.sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
     for (const [, file] of nonDirFiles) {
@@ -830,7 +842,8 @@ export async function extractImagesFromZip(zipUrl: string, retries = 2): Promise
           throw new Error('ZIP 文件为空');
         }
 
-        let zip: JSZip;
+        let zip: JSZipInstance;
+        const JSZip = await loadJSZip();
         try {
           zip = await JSZip.loadAsync(arrayBuffer);
           console.log('[extractImagesFromZip] Zip loaded successfully');
@@ -841,7 +854,7 @@ export async function extractImagesFromZip(zipUrl: string, retries = 2): Promise
         const imageExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
         const imageUrls: string[] = [];
 
-        const fileEntries = Object.entries(zip.files);
+        const fileEntries = Object.entries(zip.files as Record<string, { dir: boolean; name: string; async: (t: string) => Promise<Blob> }>);
         console.log('[extractImagesFromZip] Total files in zip:', fileEntries.length);
 
         const nonDirFiles = fileEntries.filter(([, f]) => !f.dir);
@@ -976,7 +989,8 @@ export async function extractImagesFromZipAsDataUrls(zipUrl: string, retries = 2
           throw new Error('ZIP 文件为空');
         }
 
-        let zip: JSZip;
+        let zip: JSZipInstance;
+        const JSZip = await loadJSZip();
         try {
           zip = await JSZip.loadAsync(arrayBuffer);
         } catch (err) {
@@ -986,7 +1000,7 @@ export async function extractImagesFromZipAsDataUrls(zipUrl: string, retries = 2
         const mediaExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.mp4', '.mov', '.webm', '.avi', '.mkv'];
         const dataUrls: string[] = [];
 
-        const nonDirFiles = Object.entries(zip.files).filter(([, f]) => !f.dir);
+        const nonDirFiles = Object.entries(zip.files as Record<string, { dir: boolean; name: string; async: (t: string) => Promise<Blob> }>).filter(([, f]) => !f.dir);
         console.log('[extractImagesFromZipAsDataUrls] Files:', nonDirFiles.map(([name]) => name).join(', '));
 
         for (const [, file] of nonDirFiles) {
@@ -1089,23 +1103,33 @@ export async function uploadImage(
       const timeoutPromise = new Promise<never>((_, reject) => {
         setTimeout(() => reject(new Error(`上传超时（${TIMEOUT_MS / 1000}s）请检查网络`)), TIMEOUT_MS);
       });
-      const fetchPromise = fetch(`${BASE_URL}/media/upload/binary`, {
+      // 统一走后端代传：后端使用与视频生成链路相同的 legacy upload 接口
+      // （/task/openapi/upload），避免部分账号/区域 Key 被 v2 binary 接口拒绝，
+      // 同时把上游真实错误（msg）透出，不再只显示泛化的 Image upload failed。
+      const fetchPromise = fetch('/api/daotai/upload', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          'Content-Type': file.type || 'application/octet-stream',
         },
-        body: formData,
+        body: file,
       });
 
       const response = await Promise.race([fetchPromise, timeoutPromise]);
 
       if (!response.ok) {
-        throw new Error(`Upload failed: HTTP ${response.status}`);
+        let detail = '';
+        try {
+          const errJson = await response.json() as { message?: string; msg?: string; error?: string };
+          detail = errJson.message || errJson.msg || errJson.error || '';
+        } catch { /* ignore non-json */ }
+        throw new Error(detail || `Upload failed: HTTP ${response.status}`);
       }
 
       const data = await response.json() as {
         code: number;
-        message: string;
+        message?: string;
+        msg?: string;
         data?: {
           fileName?: string;
           download_url?: string;
@@ -1115,7 +1139,7 @@ export async function uploadImage(
       };
 
       if (data.code !== 0) {
-        throw new Error(data.message || 'Image upload failed');
+        throw new Error(data.message || data.msg || 'Image upload failed');
       }
 
       const fileName = data.data?.fileName;

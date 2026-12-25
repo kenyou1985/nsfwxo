@@ -1,3 +1,4 @@
+import { syncH3FinalPrompt } from '../utils/positivePromptRewrite';
 /**
  * NDJSON streaming client for the prompt-engine endpoints under
  * /api/prompt/_/stream (underscore = any of: random, expand,
@@ -108,6 +109,7 @@ export async function openNdjsonStream(
           if (line) {
             try {
               const obj = JSON.parse(line) as StreamEvent;
+              syncStreamEndEvent(obj);
               onEvent(obj);
             } catch (parseErr) {
               // Skip malformed lines but don't crash the whole stream.
@@ -122,7 +124,9 @@ export async function openNdjsonStream(
       const tail = buffer.trim();
       if (tail) {
         try {
-          onEvent(JSON.parse(tail) as StreamEvent);
+          const obj = JSON.parse(tail) as StreamEvent;
+          syncStreamEndEvent(obj);
+          onEvent(obj);
         } catch {
           /* ignore */
         }
@@ -135,4 +139,18 @@ export async function openNdjsonStream(
   })();
 
   return { abort: () => controller.abort() };
+}
+
+
+/** 所有流式接口的 end 事件在分发前统一走 H3 收口（正向改写 + 台词去重）。 */
+function syncStreamEndEvent(obj: StreamEvent): void {
+  try {
+    if (!obj || typeof obj !== 'object') return;
+    if (obj.event !== 'end') return;
+    const o = obj as unknown as Record<string, unknown>;
+    for (const k of ['prompt', 'text', 'result', 'content']) {
+      const v = o[k];
+      if (typeof v === 'string' && v.length > 0) o[k] = syncH3FinalPrompt(v);
+    }
+  } catch { /* 收口失败不影响原事件 */ }
 }

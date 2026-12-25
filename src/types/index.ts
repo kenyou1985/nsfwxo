@@ -74,7 +74,7 @@ export interface UploadResponse {
   };
 }
 
-export type TabType = 'txt2img' | 'img2img' | 'img2vid' | 'aiprompt' | 'gptimg2' | 'history' | 'models';
+export type TabType = 'txt2img' | 'img2img' | 'img2vid' | 'aiprompt' | 'gptimg2' | 'history';
 
 export interface ToastMessage {
   id: string;

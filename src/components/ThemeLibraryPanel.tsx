@@ -11,6 +11,8 @@ import {
   type Intensity,
 } from '../data/themeLibrary';
 import { Shuffle, ChevronDown, Check, X, Zap, Clock, Search, Layers, Loader2 } from 'lucide-react';
+import { FORCED_RELATION_FILTERS, getForcedThemeTags, forcedThemeTagClass, matchForcedRelationFilter, type ForcedRelationFilter } from '../utils/forcedThemeLabels';
+import { forcedShotCountForWorkflow, isForcedTheme } from '../utils/themeForcedEnglish';
 
 interface ThemeLibraryPanelProps {
   /** 单个主题应用：填入提示词文本框（原有功能） */
@@ -23,6 +25,8 @@ interface ThemeLibraryPanelProps {
   multiRefMode?: boolean;
   /** 外部强制设置已选主题（如从外部导入时） */
   externalSelected?: ThemeEntry[];
+  /** 当前 H3 工作流：决定强制主题的节奏档位（Chain 30s 段 / Pika 15s 段） */
+  workflowId?: string;
 }
 
 const 时长选项 = [
@@ -42,8 +46,8 @@ function 时长镜头数(时长: 15 | 30 | 60 | 120 | 180): number {
  * 展开预览直接解析「主题转视频提示词」生成的真实 H3 分镜，
  * 这样卡片里看到的镜头数、动作与提交给模型的提示词完全一致（含 120/180 秒扩展）。
  */
-function 提取H3分镜(theme: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): ThemeBeat[] {
-  const text = 主题转视频提示词(theme, 时长);
+function 提取H3分镜(theme: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180, workflowId?: string): ThemeBeat[] {
+  const text = 主题转视频提示词(theme, 时长, workflowId);
   const re = /\[Shot (\d+)\]\s+(\d+:\d+\.\d+)\n([\s\S]*?)(?=\n\[Shot \d+\]|\n\noverall_soundscape:|$)/g;
   const out: ThemeBeat[] = [];
   let m: RegExpExecArray | null;
@@ -60,8 +64,10 @@ export default function ThemeLibraryPanel({
   on上传图片,
   multiRefMode = false,
   externalSelected,
+  workflowId,
 }: ThemeLibraryPanelProps) {
   const [选中分类, set选中分类] = useState<ThemeCategory | '全部'>('全部');
+  const [关系筛选, set关系筛选] = useState<ForcedRelationFilter>('全部');
   const [选中强度, set选中强度] = useState<Intensity | '全部'>('全部');
   const [时长, set时长] = useState<15 | 30 | 60 | 120 | 180>(30);
   const [随机抽取数量, set随机抽取数量] = useState(5);
@@ -71,9 +77,9 @@ export default function ThemeLibraryPanel({
   const [批量进度, set批量进度] = useState(0);
   const [展开预览, set展开预览] = useState<Set<string>>(new Set());
 
-  // 搜索结果时使用搜索词；否则按分类+强度筛选
+  // 搜索结果时使用搜索词；否则按“分类 + 强度 + 强制凌辱关系/人数”筛选。
   const 筛选后的主题 = useMemo(() => {
-    let pool = THEME_LIBRARY;
+    let pool = [...THEME_LIBRARY];
     if (multiRefMode) pool = pool.filter((t) => t.multiRef);
     if (搜索词.trim()) {
       const q = 搜索词.toLowerCase();
@@ -86,9 +92,12 @@ export default function ThemeLibraryPanel({
     } else {
       if (选中分类 !== '全部') pool = pool.filter((t) => t.category === 选中分类);
       if (选中强度 !== '全部') pool = pool.filter((t) => t.intensity === 选中强度);
+      if (选中分类 === '强制凌辱' && 关系筛选 !== '全部') {
+        pool = pool.filter((t) => matchForcedRelationFilter(getForcedThemeTags(t.id, t.category), 关系筛选));
+      }
     }
     return pool;
-  }, [选中分类, 选中强度, 搜索词, multiRefMode]);
+  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode]);
 
   const 分类统计 = useMemo(() => {
     const counts: Record<string, number> = { 全部: THEME_LIBRARY.length };
@@ -117,18 +126,18 @@ export default function ThemeLibraryPanel({
   const 清除已选 = useCallback(() => set已选主题列表([]), []);
 
   const 应用单个主题 = useCallback((theme: ThemeEntry) => {
-    const 提示词 = 主题转视频提示词(theme, 时长);
+    const 提示词 = 主题转视频提示词(theme, 时长, workflowId);
     on应用提示词(提示词, 时长);
-  }, [时长, on应用提示词]);
+  }, [时长, on应用提示词, workflowId]);
 
   const 应用全部已选 = useCallback(() => {
     if (已选主题列表.length === 0) return;
     // 默认填入第一个主题的提示词
-    const firstPrompt = 主题转视频提示词(已选主题列表[0], 时长);
+    const firstPrompt = 主题转视频提示词(已选主题列表[0], 时长, workflowId);
     on应用提示词(firstPrompt, 时长);
     // 同时通知父组件所有主题数据（用于渲染标签切换 UI）
     on单独填入?.(已选主题列表, 时长);
-  }, [已选主题列表, 时长, on应用提示词, on单独填入]);
+  }, [已选主题列表, 时长, on应用提示词, on单独填入, workflowId]);
 
   const 处理批量生成 = useCallback(async () => {
     if (已选主题列表.length === 0) return;
@@ -194,7 +203,7 @@ export default function ThemeLibraryPanel({
 
         {/* 主题总数 */}
         <div className="ml-auto text-xs text-text-tertiary">
-          {搜索词.trim() ? `搜索到 ${筛选后的主题.length} 个` : `共 ${分类统计[选中分类 !== '全部' ? 选中分类 : '全部']} 个主题`}
+          {搜索词.trim() ? `搜索到 ${筛选后的主题.length} 个` : 选中分类 !== '全部' ? `共 ${筛选后的主题.length} 个主题` : `共 ${分类统计.全部} 个主题`}
         </div>
       </div>
 
@@ -204,7 +213,7 @@ export default function ThemeLibraryPanel({
         <input
           type="text"
           value={搜索词}
-          onChange={(e) => { set搜索词(e.target.value); set选中分类('全部'); }}
+          onChange={(e) => { set搜索词(e.target.value); set选中分类('全部'); set关系筛选('全部'); }}
           placeholder="搜索主题名称、描述、场景..."
           className="w-full pl-9 pr-4 py-2 rounded-xl bg-bg-elevated border border-border text-sm text-text-primary placeholder:text-text-tertiary focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
         />
@@ -221,7 +230,7 @@ export default function ThemeLibraryPanel({
       {/* ── 分类标签行 ── */}
       <div className="flex items-center gap-1.5 flex-wrap">
         <button
-          onClick={() => { set选中分类('全部'); set搜索词(''); }}
+          onClick={() => { set选中分类('全部'); set关系筛选('全部'); set搜索词(''); }}
           className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === '全部' ? 'bg-primary text-white border-primary' : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
         >
           全部 ({分类统计.全部})
@@ -229,13 +238,47 @@ export default function ThemeLibraryPanel({
         {THEME_CATEGORIES.map((cat) => (
           <button
             key={cat.key}
-            onClick={() => { set选中分类(cat.key); set搜索词(''); }}
+            onClick={() => { set选中分类(cat.key); set关系筛选('全部'); set搜索词(''); }}
             className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === cat.key ? `bg-primary text-white border-primary` : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
           >
             {cat.label} ({分类统计[cat.key] || 0})
           </button>
         ))}
       </div>
+
+      {/* ── 强制凌辱：关系 / 人数组合筛选 ── */}
+      {选中分类 === '强制凌辱' && !搜索词.trim() && (
+        <div className="flex items-center gap-1.5 flex-wrap rounded-xl border border-fuchsia-100 bg-fuchsia-50/40 px-2.5 py-2">
+          <span className="text-[11px] font-semibold text-text-secondary">关系：</span>
+          {FORCED_RELATION_FILTERS.filter((f) => f === '全部' || f === '强奸' || f === '轮奸').map((filter) => (
+            <button
+              key={filter}
+              onClick={() => set关系筛选(filter)}
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium border transition-all ${
+                关系筛选 === filter
+                  ? 'bg-fuchsia-600 text-white border-fuchsia-600'
+                  : 'bg-white text-text-secondary border-border hover:border-fuchsia-300'
+              }`}
+            >
+              {filter}
+            </button>
+          ))}
+          <span className="text-[11px] font-semibold text-text-secondary ml-2">多人：</span>
+          {FORCED_RELATION_FILTERS.filter((f) => f === '两男两女' || f === '两男一女' || f === '一男两女' || f === '多男一女').map((filter) => (
+            <button
+              key={filter}
+              onClick={() => set关系筛选(filter)}
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium border transition-all ${
+                关系筛选 === filter
+                  ? 'bg-fuchsia-600 text-white border-fuchsia-600'
+                  : 'bg-white text-text-secondary border-border hover:border-fuchsia-300'
+              }`}
+            >
+              {filter}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* ── 强度筛选 ── */}
       <div className="flex items-center gap-2">
@@ -347,8 +390,10 @@ export default function ThemeLibraryPanel({
         ) : (
           筛选后的主题.map((theme) => {
             const 已选 = 已选主题列表.some((t) => t.id === theme.id);
-            const 镜头数 = 时长镜头数(时长);
-            const beats = 展开预览.has(theme.id) ? 提取H3分镜(theme, 时长) : [];
+            const 镜头数 = isForcedTheme(theme, theme.beat60s.map((b) => b.prompt))
+              ? forcedShotCountForWorkflow(时长, workflowId)
+              : 时长镜头数(时长);
+            const beats = 展开预览.has(theme.id) ? 提取H3分镜(theme, 时长, workflowId) : [];
             const intensityColor = INTENSITY_LABELS[theme.intensity];
             const catDef = THEME_CATEGORIES.find((c) => c.key === theme.category);
             // 该主题的日式关键词：优先用主题自己的，否则用分类默认
@@ -378,9 +423,21 @@ export default function ThemeLibraryPanel({
                         {已选 && <Check size={10} className="text-white" />}
                       </div>
                       <div className="flex-1 min-w-0">
-                        <h3 className="text-sm font-bold text-text-primary leading-snug">{theme.title}</h3>
+                        <div className="flex items-center gap-1.5 flex-wrap"><h3 className="text-sm font-bold text-text-primary leading-snug">{theme.title}</h3></div>
                         {theme.multiRef && (
                           <span className="inline-block mt-0.5 text-[9px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">多参考图</span>
+                        )}
+                        {theme.category === '强制凌辱' && (
+                          <div className="flex items-center gap-1 flex-wrap mt-1">
+                            {getForcedThemeTags(theme.id, theme.category).map((tag) => (
+                              <span
+                                key={tag}
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full border font-bold ${forcedThemeTagClass(tag)}`}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
                         )}
                       </div>
                     </div>

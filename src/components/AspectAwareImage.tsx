@@ -140,14 +140,16 @@ export function AspectAwareImage({
           src={src}
           muted
           playsInline
-          className={`w-full h-full object-${objectFit}`}
+          preload="metadata"
+          className={`w-full h-full ${objectFit === 'contain' ? 'object-contain' : 'object-cover'}`}
         />
       ) : (
         <img
           src={src}
           alt={alt}
-          className={`w-full h-full object-${objectFit}`}
+          className={`w-full h-full ${objectFit === 'contain' ? 'object-contain' : 'object-cover'}`}
           loading="lazy"
+          decoding="async"
         />
       )}
     </div>

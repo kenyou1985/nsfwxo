@@ -4,9 +4,11 @@ import { openDB, idbGet, idbGetAll, idbPut, idbDelete, idbClear, idbCount } from
 
 const IMAGE_CACHE_PREFIX = 'img_cache_';
 
-/** Fallback constants used until quota is detected. */
-const FALLBACK_MAX_CACHE_MB = 100;
-const FALLBACK_STORYBOARD_MAX_MB = 500;
+/** Fallback constants used until quota is detected. Hard caps — never let the
+ *  in-browser image cache grow without bound (unbounded IndexedDB/localStorage
+ *  caches are a classic cause of "page used too much memory" reloads). */
+const FALLBACK_MAX_CACHE_MB = 50;
+const FALLBACK_STORYBOARD_MAX_MB = 150;
 
 interface CacheEntry {
   /** 遗留格式：base64 直接存 localStorage（会挤爆 5MB 配额，逐步迁移到 IndexedDB） */
@@ -140,11 +142,14 @@ function evictLRU(targetBytes: number): void {
   const entries = getAllCacheEntries();
   const sorted = Array.from(entries.entries()).sort((a, b) => a[1].cachedAt - b[1].cachedAt);
 
-  let freed = 0;
+  // O(n) 单次扫描：旧实现每删一条就 getTotalCacheSize() 全量重算（O(n²)），
+  // 缓存条目多时淘汰本身就把主线程卡死。改为维护 running total。
+  let total = 0;
+  for (const e of entries.values()) total += e.sizeBytes;
   for (const [key, entry] of sorted) {
-    freed += entry.sizeBytes;
+    if (total <= targetBytes) break;
+    total -= entry.sizeBytes;
     localStorage.removeItem(key);
-    if (getTotalCacheSize() <= targetBytes) break;
   }
 }
 
@@ -524,12 +529,15 @@ async function evictUnifiedCache(targetBytes: number): Promise<void> {
     .filter(([, e]) => e.refCount <= 0)
     .sort(([, a], [, b]) => a.cachedAt - b.cachedAt);
 
-  let freed = 0;
+  // O(n) running-total scan (was O(n²): getUnifiedCacheSize() re-summed
+  // the whole store after every single eviction).
+  let total = 0;
+  for (const e of Object.values(_memStore)) total += e.sizeBytes;
   for (const [key, entry] of entries) {
-    freed += entry.sizeBytes;
+    if (total <= targetBytes) break;
+    total -= entry.sizeBytes;
     delete _memStore[key];
     await _removeFromIDB(key);
-    if (getUnifiedCacheSize() <= targetBytes) break;
   }
 }
 

@@ -985,7 +985,7 @@ export interface ImageDnaResult {
 export interface GenerateH3DnaParams {
   imageUrl: string;
   dna: ImageDnaResult;
-  eroticLevel: 'soft' | 'normal' | 'sm';
+  eroticLevel: 'soft' | 'normal' | 'sm' | 'rape' | 'gangbang';
   duration: 15 | 30 | 60 | 120 | 180 | 240;
   userHint?: string;
   /** 生成条数，默认 1 */
@@ -1185,7 +1185,7 @@ export async function streamGenerateSeriesOutline(
   params: {
     imageUrl: string;
     dna: ImageDnaResult;
-    eroticLevel: 'soft' | 'normal' | 'sm';
+    eroticLevel: 'soft' | 'normal' | 'sm' | 'rape' | 'gangbang';
     duration: 15 | 30 | 60 | 120 | 180 | 240;
     userHint?: string;
     count?: number;
