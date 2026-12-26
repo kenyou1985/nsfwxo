@@ -34009,13 +34009,16 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
   const isLesbian = 主题.category === '女同情欲';
   const isSolo = 主题.category === '纯展示露出';
   const isAlien = 主题.category === '奇异猎奇';
+  // 「轻度」是一道硬边界：只做女性单人唯美展示，不出现任何男性角色、男性声音、
+  // 性爱插入、自慰/高潮或体液描写，与主题分类（户外/运动/轻情色等）无关。
+  const isLight = 主题.intensity === 'light';
   // Use raw beat source so the translation cache keys match exactly.
   // 120s / 180s are extended by the duration-aware English shot builder below.
   let rawBeats = 时长 === 15 ? 主题.beat15s : 时长 === 30 ? 主题.beat30s : 主题.beat60s;
 
   // Female-only themes must not leak male body parts/actions after translation.
   const femaleOnlyCleaning = (s: string): string => {
-    if (!(isLesbian || isSolo)) return s;
+    if (!(isLesbian || isSolo || isLight)) return s;
     return s
       .replace(/[，,；;]?[^，。；;]*?(男性|男主|阴茎|龟头|射精|男女双方|精液)[^，。；;]*/g, '')
       .replace(/；?男女双方全裸/g, '')
@@ -34028,8 +34031,8 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     prompt: femaleOnlyCleaning(b.prompt),
   }));
 
-  const needNudity = 主题是否需要显式裸体(主题);
-  const needMale = !isSolo && !isLesbian && 主题是否需要显式男性主体(主题);
+  const needNudity = !isLight && 主题是否需要显式裸体(主题);
+  const needMale = !isLight && !isSolo && !isLesbian && 主题是否需要显式男性主体(主题);
   // Duration is the source of truth: 15s=6, 30s=9, 60s=9, 120s=20, 180s=30 shots.
   // Partner themes get an explicit non-repeating position program for every
   // penetration shot; solo / lesbian / creature themes keep their translated
@@ -34042,6 +34045,7 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     isSolo,
     isAlien,
     needMale,
+    isLight,
     workflowId,
   });
   const titleEn = englishThemeText(主题.title);
@@ -34181,7 +34185,7 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
       );
       subjectNo += 1;
     }
-  } else if (isLesbian || (主题.multiRef && !isAlien)) {
+  } else if (isLesbian || (!isLight && 主题.multiRef && !isAlien)) {
     subjectDefs.push(
       `<Subject ${subjectNo}> is @Woman 2 <Picture 2> — an adult woman; preserve only her facial features, hairstyle, and hair color.`,
     );
@@ -34222,7 +34226,7 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     isForcedNarrative
       ? `[reference generation] ${lead}; themed as "${titleEn}". Story flow: Shot 1 opens fully dressed at ${forcedOpening}. Shots 1-4 are the fully dressed prologue: walk, oral threat, violent subduing, and the single lift-and-carry into ${forcedSetting}. Shot 5 is the forced undressing in ${forcedSetting}; every shot from 5 to 20 stays in ${forcedSetting}.`
       : `[reference generation] ${lead} in "${titleEn}": ${scenarioEn}`,
-    isSolo ? 'The scene features one consenting adult.' : isLesbian ? 'Both participants are consenting adult women.' : 主题.category === '强制凌辱' ? 'This is a fictional non-consensual coercion scene; all depicted characters are adults.' : 'Both participants are consenting adults.',
+    (isSolo || isLight) ? 'The scene features one consenting adult woman in a solo glamour presentation.' : isLesbian ? 'Both participants are consenting adult women.' : 主题.category === '强制凌辱' ? 'This is a fictional non-consensual coercion scene; all depicted characters are adults.' : 'Both participants are consenting adults.',
     isAlien ? 'Alien, tentacle, or other non-human elements follow the shot description and are not bound to a reference image.' : '',
     needMale
       ? (sequence.mode === 'forced-narrative'
@@ -34302,7 +34306,9 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     ? `Dialogue is performed only for the (S1)/(S2) speaker-tagged spoken lines written in double-angle dialogue markup: clear natural Mandarin Chinese spoken ${spokenVoices || 'by the tagged speakers'}, in a dry acoustically treated room with natural room tone. Each tagged line is spoken exactly once at its own shot cue, in order; never repeat a line, never double or layer the same voice, never echo or reverberate the dialogue, and stop speaking after the final tagged line. No extra speech, narration, or voice-over; the surrounding soundscape instructions are silent text, not spoken content.`
     : 'No spoken dialogue.';
 
-  const ambience = isAlien
+  const ambience = isLight
+    ? 'Soft ambient room tone, gentle breathing, light fabric rustle, and subtle natural movement sounds; all sounds stay in sync with the picture.'
+    : isAlien
     ? 'Ambient room tone, wet organic movement, and low creature resonance; breathing and body sounds stay in sync with the picture.'
     : needNudity
       ? 'Ambient room tone, breathing, fabric rustle, and natural body-contact foley; all sounds stay in sync with the picture. When the woman is being penetrated, she is clearly and continuously heard: loud rhythmic moaning and breathy panting timed to the thrusts, mixed with broken sobbing and tearful crying; never silent, never covered by music.'
@@ -34327,5 +34333,5 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
     soundscape,
     'non_diegetic_music: None',
     speaker,
-  ].filter(Boolean).join('\n\n'));
+  ].filter(Boolean).join('\n\n'), { lightSafe: isLight });
 }

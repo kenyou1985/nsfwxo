@@ -1,5 +1,5 @@
 import ruleSet from './positive_prompt_rules.json';
-import { upgradeH3Cinematography } from './h3Cinematography';
+import { H3_LIGHT_CINEMA_MARKER, upgradeH3Cinematography } from './h3Cinematography';
 
 /**
  * 统一正向改写：把分镜/段级提示词中的否定、禁止式表达替换为正向、可执行的画面动作。
@@ -10,6 +10,8 @@ const REPLACEMENTS = (ruleSet as { replacements: [string, string][] }).replaceme
 export function positivePromptRewrite(input: string): string {
   let out = String(input || '');
   if (!out) return out;
+  // 轻度主题已经标记为柔和展示通道：跳过成人向正向改写与双插补全。
+  if (out.includes(H3_LIGHT_CINEMA_MARKER)) return out;
   for (const [from, to] of REPLACEMENTS) {
     if (from && out.includes(from)) out = out.split(from).join(to);
   }
@@ -42,8 +44,10 @@ export function positivePromptRewrite(input: string): string {
  * 4) 清理因去重留下的空说话人壳 (S1): / (S2): 行。
  * 幂等：重复调用结果不变。
  */
-export function syncH3FinalPrompt(input: string): string {
-  let out = positivePromptRewrite(String(input || ''));
+export function syncH3FinalPrompt(input: string, options?: { lightSafe?: boolean }): string {
+  const raw = String(input || '');
+  const lightSafe = options?.lightSafe === true || raw.includes(H3_LIGHT_CINEMA_MARKER);
+  let out = lightSafe ? raw : positivePromptRewrite(raw);
   if (!out) return out;
   // echo / reverb 类负向词（仅英文提示）
   if (/[A-Za-z]{4,}/.test(out)) {
@@ -63,6 +67,6 @@ export function syncH3FinalPrompt(input: string): string {
   out = out.replace(/(?:^|\n)[ \t]*\(S\d+\):\s*(?=\n|\[Shot|$)/g, (x) => (x.startsWith('\n') ? '\n' : ''));
   out = out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
   // 5) H3 电影摄影升级层：POV/运镜/景别/低照度湿润反光，按镜头内容自适应，幂等。
-  out = upgradeH3Cinematography(out);
+  out = upgradeH3Cinematography(out, { lightSafe });
   return out;
 }

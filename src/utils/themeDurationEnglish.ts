@@ -140,6 +140,38 @@ const SOLO_EXTENSIONS: string[] = [
   'Medium shot: <Picture 1> slowly turns toward the camera one last time, smiling softly as the light catches her skin.',
 ];
 
+/**
+ * 轻度主题（intensity === 'light'）专用：仅保留女性单人唯美展示。
+ * 绝不包含男性、双人、插入、性交、自慰、体液等成人内容；只做电影感、氛围感的
+ * 姿态/镜头/光线展示，避免旧 SOLO_EXTENSIONS 里的露骨自慰镜头污染轻度主题。
+ */
+export const LIGHT_DISPLAY_EXTENSIONS: string[] = [
+  'Full-body beauty shot: <Picture 1> stands in the same setting and turns slowly on the spot, letting the light trace her silhouette, with a calm confident smile toward the lens.',
+  'Medium shot: <Picture 1> walks a few graceful steps toward the camera, fabric swaying with each step, eyes holding the lens.',
+  'Close-up: the camera glides along <Picture 1>\'s collarbone, shoulder and jawline as she tilts her head and gives a soft smile.',
+  'Medium shot: <Picture 1> leans against a nearby surface, one arm raised to touch her hair, highlighting the graceful line of her neck and waist.',
+  'Over-the-shoulder shot: <Picture 1> looks back over her bare shoulder toward the lens, soft light grazing her cheek.',
+  'Full-body shot: <Picture 1> stretches one arm overhead and shifts her pose slowly, elegant and relaxed.',
+  'Close-up: <Picture 1> closes her eyes and takes a slow breath, her lashes and lips catching the rim light.',
+  'Medium shot: <Picture 1> turns in profile against a soft background, one hand resting at her waist.',
+  'Low-angle full-body shot: <Picture 1> steps forward as the camera tilts upward, her confident figure towering gracefully in frame.',
+  'Close-up: <Picture 1> traces the embroidered edge of her garment with her fingertips while watching the lens.',
+  'Medium shot: <Picture 1> sits gracefully on a seat, one leg crossed over the other, leaning forward slightly with a playful look.',
+  'Full-body shot: <Picture 1> stands in profile against a wall, one knee bent, light outlining her posture.',
+  'Close-up: <Picture 1> sweeps a strand of hair behind her ear, soft eye contact and a subtle smile.',
+  'Medium shot: <Picture 1> reclines on a soft surface, propped on one elbow, her free hand resting along her side.',
+  'Close-up: warm light sweeps across <Picture 1>\'s cheek and parted lips as she looks into the lens.',
+  'Full-body shot: <Picture 1> slowly twirls once, letting her outfit fan out around her.',
+  'Medium shot: <Picture 1> rests her chin on her hand and studies the camera with bright eyes.',
+  'Close-up: the lens follows a slow path from <Picture 1>\'s shoulder to her hand as she smooths the fabric.',
+  'Medium shot: <Picture 1> arches her back gently in a relaxed stretch, arms extended, exuding poise.',
+  'Full-body shot: <Picture 1> walks past the lens, glancing back with a warm smile as her hair moves.',
+  'Medium shot: <Picture 1> turns toward the camera one last time, the light catching her skin and outfit.',
+  'Close-up: <Picture 1> playfully raises one shoulder and looks up through her lashes, cheeks aglow.',
+  'Full-body shot: <Picture 1> poses with one hand on her hip and the other brushing her shoulder, balanced and elegant.',
+  'Medium shot: <Picture 1> sits back and lets her gaze drift toward the light, serene and luminous.',
+];
+
 const LESBIAN_EXTENSIONS: string[] = [
   'Medium shot: <Picture 1> and <Picture 2> kiss deeply, both women nude, <Picture 2> sliding a hand down <Picture 1>\'s bare back.',
   'Close-up: <Picture 1> cups <Picture 2>\'s breasts from behind while kissing her shoulder, both bodies pressed together.',
@@ -496,7 +528,7 @@ function buildExtendedStatic(rawPrompts: string[], duration: ThemeDuration, bank
   return injectStaticPov([...head, ...ext, ...tail], povKind, `${seedKey}|pov`);
 }
 
-export type EnglishSequenceMode = 'forced-narrative' | 'partner-positions' | 'extended-static';
+export type EnglishSequenceMode = 'forced-narrative' | 'partner-positions' | 'extended-static' | 'light-display';
 
 export interface BuildEnglishSequenceArgs {
   theme: SequenceTheme;
@@ -506,6 +538,8 @@ export interface BuildEnglishSequenceArgs {
   isSolo: boolean;
   isAlien: boolean;
   needMale: boolean;
+  /** 轻度主题（intensity === 'light'）：强制女性单人、非性爱展示序列。 */
+  isLight?: boolean;
   workflowId?: string;
 }
 
@@ -518,6 +552,18 @@ export interface EnglishSequenceResult {
 export function buildEnglishDurationSequence(args: BuildEnglishSequenceArgs): EnglishSequenceResult {
   const { theme, rawPrompts, duration, isLesbian, isSolo, isAlien, needMale } = args;
   const totalShots = SHOT_COUNT[duration];
+  // 轻度主题永远走单人唯美展示通道：不进入双人插入体位库、不注入性爱 POV、
+  // 不使用露骨自慰扩展库，也不受主题分类（户外/运动等）影响而出现男性。
+  if (args.isLight) {
+    const lines = buildExtendedStatic(
+      rawPrompts,
+      duration,
+      LIGHT_DISPLAY_EXTENSIONS,
+      `${theme.id}|${duration}|light`,
+      'solo',
+    );
+    return { lines: lines.slice(0, totalShots), mode: 'light-display', totalShots };
+  }
   const isPartner = needMale && !isLesbian && !isSolo && !isAlien;
   if (isPartner) {
     if (isForcedTheme(theme, rawPrompts)) {

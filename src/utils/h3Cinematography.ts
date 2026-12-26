@@ -65,6 +65,118 @@ const LIGHT_NOTES = [
   'Lighting: warm side key plus cool rim/backlight, strong contrast, deliberately damp specular highlights on flushed skin, saliva and slick fluids, shallow depth of field.',
 ];
 
+/**
+ * 轻度主题（intensity === 'light'）专用摄影升级层。
+ * 只保留电影感/时尚大片的运镜、景别、构图与光线质感；不出现任何男性角色、
+ * 插入、性交、口交、自慰、高潮或体液描写。
+ */
+export const H3_LIGHT_CINEMA_MARKER = '[H3_LIGHT_CINEMA_V1]';
+
+const LIGHT_GLOW_NOTES = [
+  'Lighting: soft motivated window light as the warm key, a gentle cool rim light tracing her shoulders and silhouette, creamy bokeh and fine film grain.',
+  'Lighting: dim practical lamp with a muted pool of warm light on her face and collarbones, soft shadow falloff, delicate rim highlights on skin and fabric.',
+  'Lighting: warm side key with a cool backlight, elegant contrast, satin sheen on healthy skin and sheer fabric, shallow depth of field.',
+];
+
+const LIGHT_STYLE_BLOCK = `${H3_LIGHT_CINEMA_MARKER} Cinematography direction for the whole sequence — shoot every shot like a high-end fashion and beauty film, never a static photo session. Keep each shot's existing pose, location, wardrobe state, timing and spoken lines unchanged, and upgrade only HOW it is captured:
+(1) Immersion & angle: strict first-person POV puts the lens at the viewer's eye level with a gentle breathing sway; over-the-shoulder framing looks past her bare shoulder toward her face; worm's-eye low angles shoot from floor level with a 24mm wide lens, giving her figure an elegant, commanding presence.
+(2) Shot sizes & detail: alternate full-body silhouettes, medium portraits and intimate close-ups of her eyes, lips, collarbones, jawline, fingers and fabric texture with macro-style shallow focus; let rim light catch fine skin texture and thread details, keeping the framing tasteful and graceful.
+(3) Camera motion: slow dolly push-ins build poise and intimacy; a slow half-orbit arc reveals her posture and outfit in three dimensions; gentle side tracking follows her steps and turns; controlled handheld sway keeps the moment alive without becoming jittery.
+(4) Angles & composition: restrained Dutch tilt of 3-6 degrees on stylish beats; dirty foreground framing through a curtain edge, doorway, flower branch or furniture edge for editorial depth; keep her face and silhouette readable.
+(5) Light & texture: motivated practical light (window spill, bedside lamp, pool reflection, neon sign or candlelight) as the warm key; a cool rim light outlining her hair, shoulders and curves; soft specular sheen on healthy skin and satin fabric; shallow depth of field and fine film grain.
+Rhythm across the timeline: open with slow push-ins and poised framing, build playful confidence with tighter beauty shots, arcs and gentle tilts, then finish on a warm, luminous close-up of her smile. No on-screen text, captions, logos or watermarks.`;
+
+function lightCinematicDirectionForShot(text: string, index: number, total: number): string {
+  const t = text.toLowerCase();
+  const pov = isPov(t);
+  const low = isLowAngle(t);
+  const close = isCloseUp(t);
+  const face = isFaceBeat(t);
+  const glow = LIGHT_GLOW_NOTES[index % LIGHT_GLOW_NOTES.length];
+  const progress = total > 1 ? index / (total - 1) : 0;
+  const energy = progress > 0.72
+    ? ' A graceful 4-6 degree Dutch tilt and slightly tighter framing bring confident editorial tension to the finish.'
+    : progress > 0.4
+      ? ' A steady arcing move and gentle parallax add poise and movement.'
+      : ' A smooth, unhurried glide establishes the atmosphere.';
+
+  if (pov) {
+    return `[Camera] Strict first-person POV at eye level with gentle breathing sway and a slow push-in, 35mm lens with shallow depth of field framing <Picture 1>'s face, collarbones and expressive hands; soft practical key, cool rim light and creamy bokeh.${energy} ${glow}`;
+  }
+  if (low) {
+    return `[Camera] Worm's-eye low-angle shot from near floor level tilted upward, 24mm wide lens, <Picture 1>'s silhouette rising gracefully against the light; slow push-in with subtle handheld drift and restrained 3-5 degree Dutch tilt. ${glow}`;
+  }
+  if (close && face) {
+    return `[Camera] Intimate 85mm close-up on <Picture 1>'s face with gentle handheld micro-sway and slow push-in, every detail of her eyes, lips, lashes and cheekbone readable; warm practical key, cool rim light tracing her profile, soft shallow focus and fine grain. ${glow}`;
+  }
+  if (close) {
+    return `[Camera] 100mm macro beauty close-up with slow push-in, shallow focus gliding across <Picture 1>'s collarbone, shoulder, fingers and fabric texture; soft side key and cool rim light carving delicate highlights. ${glow}`;
+  }
+  if (index < 3) {
+    return `[Camera] Slow handheld push-in from a slightly low angle with gentle parallax and subtle breathing sway, 40mm lens, shallow depth of field; motivated practical light shaping <Picture 1>'s silhouette with a cool rim light and soft satin sheen. Fine film grain, poised cinematic atmosphere.`;
+  }
+  const moves = [
+    '[Camera] Slow half-orbit arc gliding around <Picture 1> at mid-distance while keeping her figure and outfit in frame; 50mm lens, soft parallax, background melting into creamy bokeh.',
+    '[Camera] Side-tracking dolly moving with <Picture 1>\'s steps and turns, 85mm lens with shallow focus isolating her from the softly blurred background.',
+    '[Camera] Slow dolly push-in toward <Picture 1>\'s face and upper body, tightening the frame beat by beat; 50mm lens, gentle handheld float.',
+    '[Camera] Slight 3-5 degree Dutch tilt with a graceful arcing drift, 35mm lens, shallow focus and intimate editorial energy.',
+  ];
+  return `${moves[(index + 1) % moves.length]}${energy} ${glow}`;
+}
+
+function insertLightStyleBlock(out: string): string {
+  if (out.includes(H3_LIGHT_CINEMA_MARKER)) return out;
+  const soundAnchor = out.search(/\n\s*overall_soundscape\s*:/i);
+  if (soundAnchor >= 0) return `${out.slice(0, soundAnchor)}\n\n${LIGHT_STYLE_BLOCK}\n${out.slice(soundAnchor)}`;
+  const musicAnchor = out.search(/\n\s*non_diegetic_music\s*:/i);
+  if (musicAnchor >= 0) return `${out.slice(0, musicAnchor)}\n\n${LIGHT_STYLE_BLOCK}\n${out.slice(musicAnchor)}`;
+  return `${out.trimEnd()}\n\n${LIGHT_STYLE_BLOCK}`;
+}
+
+/**
+ * 轻度主题 H3 提示词的柔和摄影升级（确定性、幂等）。
+ * 只增强时尚/唯美人像的电影质感，不触发成人向 STYLE_BLOCK 与成人镜头句。
+ */
+export function upgradeH3LightCinematography(input: string): string {
+  const raw = String(input || '');
+  if (!raw || raw.includes(H3_LIGHT_CINEMA_MARKER)) return raw;
+  if (!H3_STRUCTURE_RE.test(raw)) return raw;
+
+  const lines = raw.split('\n');
+  const starts: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*\[Shot\s+\d+\]/.test(lines[i])) starts.push(i);
+  }
+  if (starts.length === 0) return insertLightStyleBlock(raw);
+
+  const total = starts.length;
+  for (let k = 0; k < starts.length; k++) {
+    const start = starts[k];
+    let end = k + 1 < starts.length ? starts[k + 1] : lines.length;
+    for (let j = start + 1; j < end; j++) {
+      if (
+        /^\s*(?:overall_soundscape|non_diegetic_music|summary|retention_analysis|subject_definitions|detailed_description)\s*[:：]/i.test(lines[j])
+        || lines[j].includes(H3_LIGHT_CINEMA_MARKER)
+        || lines[j].includes(H3_CINEMA_MARKER)
+      ) {
+        end = j;
+        break;
+      }
+    }
+    let target = start;
+    for (let j = start; j < end; j++) {
+      if (lines[j].trim().length > 0) target = j;
+    }
+    const blockText = lines.slice(start, end).join('\n');
+    if (!blockText.trim()) continue;
+    const dir = lightCinematicDirectionForShot(blockText, k, total);
+    lines[target] = `${lines[target].trimEnd()} ${dir}`;
+  }
+  let out = lines.join('\n');
+  out = out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return insertLightStyleBlock(out);
+}
+
 /** 为单个 H3 镜头生成贴合的摄影指导句（确定性）。 */
 export function cinematicDirectionForShot(text: string, index: number, total: number): string {
   const t = text.toLowerCase();
@@ -135,9 +247,11 @@ function insertStyleBlock(out: string): string {
  * 给 H3 成片提示词统一加电影摄影升级层。
  * 仅对含 H3 结构且包含成人/情色内容的提示词生效；幂等。
  */
-export function upgradeH3Cinematography(input: string): string {
+export function upgradeH3Cinematography(input: string, options?: { lightSafe?: boolean }): string {
   const raw = String(input || '');
   if (!raw || raw.includes(H3_CINEMA_MARKER)) return raw;
+  if (raw.includes(H3_LIGHT_CINEMA_MARKER)) return raw;
+  if (options?.lightSafe) return upgradeH3LightCinematography(raw);
   if (!H3_STRUCTURE_RE.test(raw) || !ADULT_RE.test(raw)) return raw;
 
   const lines = raw.split('\n');
