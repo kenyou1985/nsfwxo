@@ -1,5 +1,6 @@
 import React from 'react';
 import { Settings, Cpu } from 'lucide-react';
+import { EnvMonitor } from './EnvMonitor';
 
 interface HeaderProps {
   onSettingsClick: () => void;
@@ -20,6 +21,10 @@ export function Header({ onSettingsClick, hasApiKey }: HeaderProps) {
             </h1>
             <p className="text-[10px] text-text-tertiary leading-none mt-0.5">AI Image Generator</p>
           </div>
+        </div>
+
+        <div className="hidden md:flex items-center justify-center flex-1">
+          <EnvMonitor />
         </div>
 
         <div className="flex items-center gap-4">

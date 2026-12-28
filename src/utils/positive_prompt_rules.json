@@ -426,7 +426,11 @@
     ],
     [
       "No extra speech, narration, or voice-over;",
-      "Keep the audio limited to the tagged spoken lines plus natural room tone;"
+      "Only the tagged spoken lines are heard once at their own cues; all other audio is natural room tone;"
+    ],
+    [
+      "No extra speech, narration or voice-over.",
+      "Only the speaker-tagged lines are voiced once at their own cues."
     ],
     [
       "No reverb, no echo, no doubled or layered voice.",
@@ -711,10 +715,6 @@
     [
       "no duplicate",
       "each participant appearing once"
-    ],
-    [
-      "No extra",
-      "Keep the audio limited to"
     ],
     [
       "there is only the two named men and <Picture 1>",

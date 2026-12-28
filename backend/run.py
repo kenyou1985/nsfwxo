@@ -14,6 +14,29 @@ import os
 
 import uvicorn
 
+
+def _ensure_tool_path():
+    """launchd 启动时 PATH 往往只有 /usr/bin:/bin:/usr/sbin:/sbin，
+    会导致后端找不到 Homebrew 安装的 ffmpeg/ffprobe，所有媒体探测和合成静默失败。
+    这里主动补齐常见可执行目录，保证服务无论从哪里拉起都能调用 ffmpeg。"""
+    extra = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/opt/local/bin",
+    ]
+    parts = [p for p in os.environ.get("PATH", "").split(":") if p]
+    for directory in reversed(extra):
+        if os.path.isdir(directory) and directory not in parts:
+            parts.insert(0, directory)
+    for fallback in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if fallback not in parts:
+            parts.append(fallback)
+    os.environ["PATH"] = ":".join(parts)
+
+
+_ensure_tool_path()
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "9000"))
     # 仅当环境变量 RELOAD=1 显式开启 reload（本地开发用）

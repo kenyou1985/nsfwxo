@@ -1,13 +1,12 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { Loader2, Upload, X, Clapperboard, Layers, Clock, Image as ImageIcon, Copy, Trash2, Check } from 'lucide-react';
-import { uploadImage } from '../services/runninghub';
+import { Loader2, Upload, X, Clapperboard, Layers, Image as ImageIcon, Copy, Trash2, Check, ChevronDown, SlidersHorizontal } from 'lucide-react';
 import { GirlfriendSelector } from './GirlfriendSelector';
 import { PosePresetSelector } from './PosePresetSelector';
 import { EroticCreationPanel, EroticImageRef, EroticDuration, EroticLevel, SupplementaryMode } from './EroticCreationPanel';
 const ThemeLibraryPanel = React.lazy(() => import('./ThemeLibraryPanel'));
 
 import { extractImageDna, ImageDnaResult } from '../services/promptApi';
-import { compressDataUrlIfNeeded, isHeicDataUrl } from '../utils/imagePreprocess';
+import { compressDataUrlIfNeeded, compressImageFile, isHeicDataUrl } from '../utils/imagePreprocess';
 import type { GirlfriendPreset } from '../data/girlfriendPresets';
 import type { ThemeEntry } from '../data/themeLibrary';
 
@@ -18,10 +17,13 @@ import type { ThemeEntry } from '../data/themeLibrary';
 // 产物为本地视频 URL。
 import { getDefaultDaotaiWorkflow, daotaiWorkflowMeta } from '../utils/daotaiWorkflow';
 import { H3PromptEditor } from './H3PromptEditor';
+import { ShotDirectorPanel } from './ShotDirectorPanel';
+import { setActiveTheme } from '../services/themeVideoStore';
 
 interface DaotaiRefImage {
-  path: string; // RunningHub 平台文件引用
-  url: string;  // 公网可下载 URL（工作流拉取参考图用）
+  path: string; // 本地 data URL（或历史任务遗留的引用）
+  url: string;  // 本地 data URL：提交视频时随请求一起发给后端，由后端落盘并在任务线程上传
+  id?: string;  // 稳定的图片标识（避免把巨大 data URL 当依赖 key）
 }
 
 interface DaotaiTaskListHandle {
@@ -38,16 +40,27 @@ interface DaotaiH3PanelProps {
   initialImage?: { path: string; url?: string } | null;
   initialPrompt?: string;
   workflowId?: string;
+  /** 切换生视频模型（仅 Pika 多段 / pika30s） */
+  onWorkflowChange?: (workflowId: string) => void;
+  /** 当前默认模型 id，用于显示「默认」标记 */
+  defaultWorkflowId?: string;
+  /** 设为默认模型 */
+  onSetDefaultWorkflow?: (workflowId: string) => void;
 }
 
-const DURATION_OPTIONS = [
+export const PIKA_MODEL_OPTIONS = [
+  { id: '2137036636148441089', label: 'Pika 多段 · 6参考 · 越狱+超分', short: 'Pika 多段 6 参考' },
+  { id: '2137047039325614081', label: 'pika30s · 二采超分', short: 'pika30s' },
+];
+
+export const DURATION_OPTIONS = [
   { value: 13, label: '13 秒/段' },
   { value: 15, label: '15 秒/段' },
   { value: 20, label: '20 秒/段' },
   { value: 30, label: '30 秒/段' },
 ];
 
-const RESOLUTION_OPTIONS = [
+export const RESOLUTION_OPTIONS = [
   { value: 0.1, label: '0.1（快速探测）' },
   { value: 0.2, label: '0.2（默认）' },
   { value: 0.3, label: '0.3' },
@@ -57,7 +70,7 @@ const RESOLUTION_OPTIONS = [
   { value: 1.0, label: '1.0（1080p）' },
 ];
 
-const ASPECT_RATIO_OPTIONS = [
+export const ASPECT_RATIO_OPTIONS = [
   { value: '9:16', label: '9:16 竖屏' },
   { value: '16:9', label: '16:9 横屏' },
   { value: '1:1', label: '1:1 方形' },
@@ -92,7 +105,7 @@ function sanitizeRefTags(text: string, refCount: number): string {
   return out;
 }
 
-export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initialImage, initialPrompt, workflowId }: DaotaiH3PanelProps) {
+export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initialImage, initialPrompt, workflowId, onWorkflowChange, defaultWorkflowId, onSetDefaultWorkflow }: DaotaiH3PanelProps) {
   // 5 固定槽参考图（与导演台一致；槽位索引与数字人锚定对齐）
   const activeWorkflowId = workflowId || getDefaultDaotaiWorkflow();
   const wfMeta = daotaiWorkflowMeta(activeWorkflowId);
@@ -103,7 +116,13 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       setDuration(30);
       setTargetSegs('2');
       setLoopRoutes(1);
-    } else if (activeWorkflowId === '2127021738236506113') {
+    } else if (activeWorkflowId === '2137047039325614081') {
+      // pika30s：干净画布 + 提交期注入，默认一段 30s、清晰度固定 0.2（默认）
+      setDuration(30);
+      setTargetSegs('1');
+      setLoopRoutes(1);
+      setResolution(0.2);
+    } else if (activeWorkflowId === '2137036636148441089') {
       // Pika 单次最多 15s：默认 30s 按两段 15s 提交；用户可在目标段数改更多段
       setDuration(15);
       setTargetSegs('2');
@@ -135,6 +154,11 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
     setPrompt(initialPrompt);
   }, [initialPrompt]);
   const [uploadingSlot, setUploadingSlot] = useState<number | null>(null);
+  const [promptCollapsed, setPromptCollapsed] = useState(true);
+  // 主题预设库默认折叠且不挂载：ThemeLibraryPanel 依赖的 themeLibrary.ts +
+  // themeTranslations.json 解包后有 17MB+，首屏自动加载会明显抬高内存。
+  const [themePanelOpen, setThemePanelOpen] = useState(false);
+  const [menuCollapsed, setMenuCollapsed] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [promptTabs, setPromptTabs] = useState<string[]>([]);
   const [activePromptTab, setActivePromptTab] = useState(0);
@@ -171,23 +195,28 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       }
       setUploadingSlot(slotIdx);
       try {
-        const { imagePath, downloadUrl } = await uploadImage(apiKey, file);
-        if (!downloadUrl) {
-          throw new Error('上传成功但未返回可下载 URL');
-        }
+        // 延迟上传：这里只做本地压缩 + 转 data URL 预览，不再提前上传 RunningHub。
+        // 真正的上传发生在点击「提交 / 生成视频」提交任务时，由后端随任务一起上传。
+        const compressed = await compressImageFile(file);
+        const dataUrl: string = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(new Error('图片读取失败'));
+          reader.readAsDataURL(compressed);
+        });
         setRefs((prev) => {
           const next = [...prev];
-          next[slotIdx] = { path: imagePath, url: downloadUrl };
+          next[slotIdx] = { path: dataUrl, url: dataUrl, id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` };
           return next;
         });
-        onSuccess(`参考图已上传（${slotIdx + 1}/${MAX_REFS}）`);
+        onSuccess(`参考图已添加（${slotIdx + 1}/${MAX_REFS}），提交视频时一起上传`);
       } catch (err) {
-        onError(`参考图上传失败: ${err instanceof Error ? err.message : String(err)}`);
+        onError(`参考图添加失败: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         setUploadingSlot(null);
       }
     },
-    [apiKey, refs, onError, onSuccess],
+    [refs, onError, onSuccess],
   );
 
   const removeRef = useCallback((idx: number) => {
@@ -205,7 +234,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
     });
   }, []);
 
-  // ── 数字人锚定（复刻 V2 面板：选预设 → 下载头像上传平台 → 填入空槽） ────
+  // ── 数字人锚定（选预设 → 读取头像为本地 data URL → 填入空槽，提交时才上传） ──
   const handleGirlfriendSelect = useCallback(async (gf: GirlfriendPreset) => {
     const gfKey = gf.isCustom ? `custom_${gf.id}` : gf.id;
     const existingIdx = selectedGirlfriends.findIndex(
@@ -242,37 +271,45 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
     });
     setGirlfriendUploading(true);
     try {
-      const res = await fetch(gf.portraitUrl);
-      if (!res.ok) throw new Error(`下载头像失败: HTTP ${res.status}`);
-      const blob = await res.blob();
-      const dataUrl: string = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error('图片读取失败'));
-        reader.readAsDataURL(blob);
-      });
-      const cleanBlob = await (await fetch(dataUrl)).blob();
-      const mime = cleanBlob.type || 'image/jpeg';
-      const uploadFile = new File([cleanBlob], `${gf.id}.jpg`, { type: mime });
-      const { imagePath, downloadUrl } = await uploadImage(apiKey, uploadFile);
+      let dataUrl = gf.portraitUrl;
+      if (!dataUrl.startsWith('data:')) {
+        const res = await fetch(gf.portraitUrl);
+        if (!res.ok) throw new Error(`下载头像失败: HTTP ${res.status}`);
+        const blob = await res.blob();
+        dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(new Error('图片读取失败'));
+          reader.readAsDataURL(blob);
+        });
+      }
+      dataUrl = await compressDataUrlIfNeeded(dataUrl);
+      if (isHeicDataUrl(dataUrl)) throw new Error('检测到 HEIC/HEIF 格式图片，请转换为 JPEG 后重新上传');
       setRefs((prev) => {
         const next = [...prev];
-        next[slotIdx] = { path: imagePath, url: downloadUrl || dataUrl };
+        next[slotIdx] = { path: dataUrl, url: dataUrl, id: `gf_${gf.id}_${Date.now()}` };
         return next;
       });
-      onSuccess(`已锚定「${gf.nameZh || gf.name}」到参考图 ${slotIdx + 1}`);
+      onSuccess(`已锚定「${gf.nameZh || gf.name}」到参考图 ${slotIdx + 1}（提交视频时一起上传）`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '上传失败';
+      // 回滚选择状态，避免“已选但无图”
+      setSelectedGirlfriends((prev) => {
+        const next = [...prev];
+        if (slotIdx < next.length) next[slotIdx] = undefined;
+        return next;
+      });
+      const msg = err instanceof Error ? err.message : '头像加载失败';
       onError(`锚定「${gf.nameZh || gf.name}」失败: ${msg}`);
     } finally {
       setGirlfriendUploading(false);
     }
-  }, [apiKey, refs, selectedGirlfriends, onSuccess, onError]);
+  }, [refs, selectedGirlfriends, onSuccess, onError]);
 
   // ── 姿势预设：追加到提示词 ───────────────────────────────────────────────
   const handlePoseSelect = useCallback((posePrompt: string, poseName: string) => {
     // 姿势预设是完整 H3 六段式提示词：直接替换，不再拼接旧内容
     setPrompt(posePrompt);
+    setPromptCollapsed(false);
     onSuccess(`已应用姿势: ${poseName}`);
     setTimeout(() => {
       document.getElementById('h3-video-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -297,7 +334,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
   }, [prompt, onSuccess, onError]);
 
   // ── 图片 DNA 自动提取（情色创作模式开启 + 已上传图片时） ────────────────
-  const refsKey = refs.map((r) => r?.path || '').join(',');
+  const refsKey = refs.map((r) => (r ? (r.id || r.path.slice(0, 64)) : '')).join(',');
   useEffect(() => {
     if (!eroticMode) return;
     const uploaded = refs.filter((r): r is DaotaiRefImage => !!r);
@@ -419,7 +456,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       const _isForcedV5 = trimmedPrompt.includes('[H3_COMPACT_V5]');
       const _isForcedV3 = trimmedPrompt.includes('[H3_COMPACT_V3]') || trimmedPrompt.includes('[H3_COMPACT_V4]');
       const _isChainWorkflow = activeWorkflowId === '2117221178451431425';
-      const _isPikaWorkflow = activeWorkflowId === '2127021738236506113';
+      const _isPikaWorkflow = (activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081');
       const _isForcedPaced = _isForcedV5 && (_isChainWorkflow || _isPikaWorkflow);
       const _paceMatch = trimmedPrompt.match(/\[H3_PACE:(chain30|pika15)_(\d+)\]/);
       const _paceShots = Number(_paceMatch?.[2] || 0);
@@ -538,6 +575,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       const d: 15 | 30 | 60 | 120 | 180 = themeDuration;
       for (let i = 0; i < themes.length; i++) {
         const promptText = (await import('../data/themeLibrary')).主题转视频提示词(themes[i], d, activeWorkflowId);
+        setActiveTheme({ themeId: themes[i].id, themeTitle: themes[i].title, prompt: promptText });
         onSuccess(`主题「${themes[i].title}」开始生成（${i + 1}/${themes.length}）`);
         await runSubmit(promptText, refList, d);
         // det16 任务逐个提交，避免同一时刻并发过多
@@ -548,13 +586,167 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
   );
 
   const uploadedCount = refs.filter(Boolean).length;
-  const _pikaAutoRoutes = activeWorkflowId === '2127021738236506113';
+  const _pikaAutoRoutes = (activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081');
   const _autoLoopRoutes = _pikaAutoRoutes
     ? Math.max(1, Math.min(16, Number(targetSegs) || 1))
     : loopRoutes;
 
   return (
     <div className="space-y-4">
+      {/* 固定显示菜单：模型（仅 Pika 多段 / pika30s）+ 单列生成参数 + 生成视频 */}
+      <div className="sticky top-[104px] lg:top-[101px] z-30 rounded-2xl border border-fuchsia-200/80 bg-white/95 backdrop-blur-md shadow-lg shadow-fuchsia-500/5">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border">
+          <span className="text-xs font-semibold text-text-primary flex items-center gap-1.5 shrink-0">
+            <SlidersHorizontal size={14} className="text-primary" />
+            生视频设置
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {PIKA_MODEL_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onWorkflowChange?.(opt.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] border transition-all ${
+                  activeWorkflowId === opt.id
+                    ? 'border-fuchsia-500 bg-fuchsia-500/10 text-fuchsia-600 font-medium'
+                    : 'border-border bg-bg-elevated text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                {opt.label}
+                {defaultWorkflowId === opt.id && <span className="ml-1 text-[9px] text-fuchsia-500">默认</span>}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => onSetDefaultWorkflow?.(activeWorkflowId)}
+              className="px-2 py-1 rounded-lg text-[11px] border border-amber-400 text-amber-600 hover:bg-amber-500/10"
+            >
+              ★ 设为默认
+            </button>
+          </div>
+          <div className="ml-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMenuCollapsed((v) => !v)}
+              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-text-secondary hover:text-text-primary"
+              title={menuCollapsed ? '展开生成参数' : '收起生成参数'}
+            >
+              {menuCollapsed ? '展开参数' : '收起参数'}
+              <ChevronDown size={13} className={`transition-transform ${menuCollapsed ? '' : 'rotate-180'}`} />
+            </button>
+            <button
+              type="button"
+              onClick={handleSubmit}
+              disabled={submitting || !prompt.trim() || uploadedCount === 0}
+              className={`flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                submitting
+                  ? 'bg-bg-elevated text-text-secondary cursor-not-allowed'
+                  : 'bg-gradient-to-r from-purple-500 to-pink-500 text-white hover:opacity-90 shadow-sm'
+              } disabled:opacity-40 disabled:cursor-not-allowed`}
+            >
+              {submitting ? (
+                <><Loader2 size={13} className="animate-spin" /> 提交中...</>
+              ) : (
+                <><Clapperboard size={13} /> 生成视频（{wfMeta.short === 'Pika' ? 'Pika 多段 6 参考' : wfMeta.short === 'pika30s' ? 'pika30s' : wfMeta.label}）</>
+              )}
+            </button>
+          </div>
+        </div>
+        {!menuCollapsed && (
+          <div className="px-3 py-2 space-y-1">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">每段时长</span>
+                <select
+                  value={duration}
+                  onChange={(e) => setDuration(Number(e.target.value))}
+                  className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                >
+                  {DURATION_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>{o.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">清晰度</span>
+                <select
+                  value={resolution}
+                  disabled={activeWorkflowId === '2137047039325614081'}
+                  title={activeWorkflowId === '2137047039325614081' ? 'pika30s 固定清晰度 0.2（默认）' : undefined}
+                  onChange={(e) => setResolution(Number(e.target.value))}
+                  className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50 disabled:opacity-60"
+                >
+                  {RESOLUTION_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>{o.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">画幅比例</span>
+                <select
+                  value={aspectRatio}
+                  onChange={(e) => setAspectRatio(e.target.value)}
+                  className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                >
+                  {ASPECT_RATIO_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>{o.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">每段分镜数</span>
+                <select
+                  value={shotsPerSeg}
+                  onChange={(e) => setShotsPerSeg(Number(e.target.value))}
+                  className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                >
+                  {[1, 2, 3, 4].map((n) => (
+                    <option key={n} value={n}>{n} 个分镜/段</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">目标段数</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={targetSegs}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setTargetSegs(v);
+                    if (activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081') {
+                      setLoopRoutes(Math.max(1, Math.min(16, Number(v) || 1)));
+                    }
+                  }}
+                  placeholder="1-16"
+                  className="w-[64px] h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary placeholder-slate-500 focus:outline-none focus:border-primary/50"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                <span className="shrink-0">并发路数</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={_autoLoopRoutes}
+                  readOnly={_pikaAutoRoutes}
+                  title={_pikaAutoRoutes ? 'Pika 并发路数自动匹配目标段数，无需手动设置' : undefined}
+                  className={`w-[64px] h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50 ${_pikaAutoRoutes ? 'opacity-70 cursor-not-allowed' : ''}`}
+                />
+              </label>
+            </div>
+            {(!prompt.trim() || uploadedCount === 0) && !submitting && (
+              <p className="text-[10px] text-text-tertiary">
+                {!prompt.trim() ? '先展开下方「视频提示词」填写内容' : ''}
+                {!prompt.trim() && uploadedCount === 0 ? ' · ' : ''}
+                {uploadedCount === 0 ? '并上传至少 1 张参考图后即可生成' : ''}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* 数字人锚定 */}
       <GirlfriendSelector
         selectedIds={selectedGirlfriends
@@ -624,7 +816,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
           })}
         </div>
         <p className="mt-2 text-[11px] text-text-tertiary">
-          参考图会先上传至 RunningHub 平台 CDN，再交给本地导演台工作流拉取，保证 refs 正常传递（8765 停用也能独立运行）。
+          参考图与数字人头像只在本地保存预览，不再提前上传服务器；点击「生成视频」提交任务时再一起上传。
         </p>
       </div>
 
@@ -632,7 +824,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
       <EroticCreationPanel
         images={refs
           .filter((r): r is DaotaiRefImage => !!r)
-          .map((r) => ({ path: r.path, preview: r.url }) as EroticImageRef)}
+          .map((r) => ({ path: r.path || r.url, preview: r.url }) as EroticImageRef)}
         prompt={prompt}
         disabled={submitting}
         eroticMode={eroticMode}
@@ -662,7 +854,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         onError={onError}
         onSuccess={onSuccess}
         panelName="DaotaiH3"
-        durationLimitHint="导演台 H3（det16）每段时长请在下方「生成参数」中设置"
+        durationLimitHint="每段时长请在顶部固定「生视频设置」菜单中调整"
       />
 
       {/* 姿势预设 */}
@@ -673,15 +865,28 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
         selectedGirlfriend={selectedGirlfriends[0] ?? null}
       />
 
-      {/* 提示词 */}
+      {/* 提示词（默认折叠） */}
       <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <div className="flex items-center justify-between mb-2">
-          <h3 className="text-sm font-medium text-text-primary flex items-center gap-2">
-            <Clapperboard size={16} className="text-primary" />
-            视频提示词
-          </h3>
-          <div className="flex items-center gap-1.5">
-            <span className="text-[10px] text-text-tertiary">H3 格式 · 支持多分镜</span>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <button
+            type="button"
+            onClick={() => setPromptCollapsed((v) => !v)}
+            className="flex items-center gap-2 text-left min-w-0"
+            title={promptCollapsed ? '点击展开视频提示词' : '点击折叠视频提示词'}
+          >
+            <Clapperboard size={16} className="text-primary shrink-0" />
+            <span className="text-sm font-medium text-text-primary shrink-0">视频提示词</span>
+            <ChevronDown size={14} className={`text-text-tertiary transition-transform shrink-0 ${promptCollapsed ? '-rotate-90' : ''}`} />
+            {promptCollapsed && (
+              <span className="text-[10px] text-text-tertiary truncate">
+                {prompt.trim()
+                  ? `已填写 ${prompt.trim().length} 字 · ${(prompt.match(/\[Shot\s*\d+\]/gi) || []).length || 1} 镜 · 点击展开编辑`
+                  : '未填写 · 点击展开编辑'}
+              </span>
+            )}
+          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="hidden sm:inline text-[10px] text-text-tertiary">H3 格式 · 支持多分镜</span>
             <button onClick={handleCopyPrompt} className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-bg-elevated border border-border text-[9px] text-text-secondary hover:text-primary">
               <Copy size={9} />复制
             </button>
@@ -690,170 +895,91 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
             </button>
           </div>
         </div>
-        {promptTabs.length > 1 && (
-          <div className="flex flex-wrap gap-1 mb-2">
-            {promptTabs.map((t, i) => (
-              <button
-                key={i}
-                type="button"
-                onClick={() => { setActivePromptTab(i); setPrompt(t); }}
-                className={`px-2 py-0.5 rounded text-[10px] border ${activePromptTab === i ? 'bg-primary/20 border-primary/60 text-primary' : 'bg-bg-elevated border-border text-text-secondary hover:text-primary'}`}
-              >
-                提示词 {i + 1}
-              </button>
-            ))}
-          </div>
-        )}
-        <H3PromptEditor
-          value={prompt}
-          onChange={setPrompt}
-          rows={16}
-          refNames={refs.filter(Boolean).map((r, i) => (r as any).name || `参考图${i + 1}`)}
-          refImages={refs.filter(Boolean).map((r, i) => ({ name: (r as any).name || `参考图${i + 1}`, url: (r as any).preview || (r as any).url || '' }))}
-        />
-        <p className="mt-2 text-[11px] text-text-tertiary">
-          提示词中的 [Shot N] 分镜数量决定段内切分；无 [Shot N] 时会自动包裹为单个分镜。
-        </p>
-      </div>
-
-      {/* 生成参数 */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <h3 className="text-sm font-medium text-text-primary mb-3 flex items-center gap-2">
-          <Clock size={16} className="text-primary" />
-          生成参数
-        </h3>
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">每段时长</label>
-            <select
-              value={duration}
-              onChange={(e) => setDuration(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary focus:outline-none focus:border-primary/50"
-            >
-              {DURATION_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">清晰度</label>
-            <select
-              value={resolution}
-              onChange={(e) => setResolution(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary focus:outline-none focus:border-primary/50"
-            >
-              {RESOLUTION_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">画幅比例</label>
-            <select
-              value={aspectRatio}
-              onChange={(e) => setAspectRatio(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary focus:outline-none focus:border-primary/50"
-            >
-              {ASPECT_RATIO_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">每段分镜数 shots_per_seg</label>
-            <select
-              value={shotsPerSeg}
-              onChange={(e) => setShotsPerSeg(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary focus:outline-none focus:border-primary/50"
-            >
-              {[1, 2, 3, 4].map((n) => (
-                <option key={n} value={n}>{n} 个分镜/段</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">
-              目标段数 target_segs（1-16）
-            </label>
-            <input
-              type="number"
-              min={1}
-              max={16}
-              value={targetSegs}
-              onChange={(e) => {
-                const v = e.target.value;
-                setTargetSegs(v);
-                // Pika：默认并发路数跟随目标段数（2 分钟 → 8 段 / 8 并发）
-                if (activeWorkflowId === '2127021738236506113') {
-                  setLoopRoutes(Math.max(1, Math.min(16, Number(v) || 1)));
-                }
-              }}
-              placeholder="默认 16 段"
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary placeholder-slate-600 focus:outline-none focus:border-primary/50"
+        {promptCollapsed ? (
+          <button
+            type="button"
+            onClick={() => setPromptCollapsed(false)}
+            className={`w-full text-left rounded-lg border px-3 py-2 text-[11px] transition-colors ${
+              prompt.trim()
+                ? 'border-border bg-bg-elevated/60 text-text-secondary hover:border-primary/40'
+                : 'border-dashed border-border bg-bg-elevated/40 text-text-tertiary hover:border-primary/40 hover:text-text-secondary'
+            }`}
+          >
+            {prompt.trim() ? (
+              <span className="line-clamp-2 break-all">
+                {prompt.trim().slice(0, 180)}{prompt.trim().length > 180 ? '…' : ''}
+              </span>
+            ) : (
+              '点击展开并填写视频提示词（H3 格式，支持多分镜）'
+            )}
+          </button>
+        ) : (
+        <div className="grid grid-cols-1 gap-4 items-stretch xl:grid-cols-[minmax(0,1fr)_minmax(370px,430px)]">
+          <div className="min-w-0 flex flex-col h-[640px] max-h-[calc(100vh-7rem)]">
+            {promptTabs.length > 1 && (
+              <div className="flex flex-wrap gap-1 mb-2">
+                {promptTabs.map((t, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => { setActivePromptTab(i); setPrompt(t); }}
+                    className={`px-2 py-0.5 rounded text-[10px] border ${activePromptTab === i ? 'bg-primary/20 border-primary/60 text-primary' : 'bg-bg-elevated border-border text-text-secondary hover:text-primary'}`}
+                  >
+                    提示词 {i + 1}
+                  </button>
+                ))}
+              </div>
+            )}
+            <H3PromptEditor
+              value={prompt}
+              onChange={setPrompt}
+              rows={16}
+              fill
+              refNames={refs.filter(Boolean).map((r, i) => (r as any).name || `参考图${i + 1}`)}
+              refImages={refs.filter(Boolean).map((r, i) => ({ name: (r as any).name || `参考图${i + 1}`, url: (r as any).preview || (r as any).url || '' }))}
             />
-          </div>
-          <div>
-            <label className="text-xs text-text-secondary mb-1.5 block">
-              并发路数 loop_routes（1-16）
-            </label>
-            <input
-              type="number"
-              min={1}
-              max={16}
-              value={_autoLoopRoutes}
-              readOnly={_pikaAutoRoutes}
-              onChange={(e) => {
-                if (_pikaAutoRoutes) return;
-                setLoopRoutes(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
-              }}
-              title={_pikaAutoRoutes ? 'Pika 并发路数自动匹配目标段数，无需手动设置' : 'det16：R 路并行跑完整工作流，每路段数 = ceil(总段数/路数)（如 16 段 ÷ 4 路 = 每路 4 段）'}
-              className={`w-full px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs text-text-primary placeholder-slate-600 focus:outline-none focus:border-primary/50 ${_pikaAutoRoutes ? 'opacity-70 cursor-not-allowed' : ''}`}
-            />
-            <p className="mt-1 text-[10px] text-text-tertiary">
-              {_pikaAutoRoutes
-                ? 'Pika 自动匹配：并发路数 = 目标段数（N 段即 N 路并发）'
-                : '每路段数 = ceil(总段数/路数)，如 16 段 ÷ 4 路 = 每路 4 段'}
+            <p className="mt-2 text-[11px] text-text-tertiary">
+              提示词中的 [Shot N] 分镜数量决定段内切分；无 [Shot N] 时会自动包裹为单个分镜。右侧「导演台 · Shot 分镜」可独立编辑台词、运镜和姿势。
             </p>
           </div>
+          <ShotDirectorPanel
+            prompt={prompt}
+            onPromptChange={setPrompt}
+            className="h-[640px] max-h-[calc(100vh-7rem)] xl:sticky xl:top-4"
+          />
         </div>
-        <button
-          onClick={handleSubmit}
-          disabled={submitting || !prompt.trim() || uploadedCount === 0}
-          className={`mt-4 w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-medium transition-all ${
-            submitting
-              ? 'bg-bg-elevated text-text-secondary cursor-not-allowed'
-              : 'bg-gradient-to-r from-purple-500 to-pink-500 text-white hover:opacity-90 shadow-sm'
-          } disabled:opacity-40 disabled:cursor-not-allowed`}
-        >
-          {submitting ? (
-            <><Loader2 size={15} className="animate-spin" /> 提交中...</>
-          ) : (
-            <><Clapperboard size={15} /> 生成视频（{wfMeta.short === 'Chain30s' ? 'Chain 多段拼接' : wfMeta.short === 'Pika' ? 'Pika 多段 6 参考' : '导演台 det16'}）</>
-          )}
-        </button>
+        )}
       </div>
 
       {/* 主题库（470 个预设主题，复用 V2 面板组件） */}
       <div className="rounded-xl bg-bg-surface border border-border p-4 space-y-3">
-        <h3 className="text-sm font-medium text-text-primary flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setThemePanelOpen((v) => !v)}
+          className="w-full text-left text-sm font-medium text-text-primary flex items-center gap-2"
+        >
           <Layers size={16} className="text-primary" />
           主题预设库
           <span className="text-[11px] font-normal text-text-tertiary">
-            从主题生成 H3 提示词 → 应用填词 / 生成直接提交 det16
+            从主题生成 H3 提示词 → 应用填词 / 生成直接提交当前模型
           </span>
-        </h3>
+          <ChevronDown size={16} className={`ml-auto shrink-0 transition-transform ${themePanelOpen ? 'rotate-180' : ''}`} />
+        </button>
+        {themePanelOpen && (
         <React.Suspense fallback={<div className="text-xs text-text-tertiary py-2">主题库加载中…</div>}>
         <ThemeLibraryPanel
           workflowId={activeWorkflowId}
           on应用提示词={(p, d) => {
             setPrompt(p);
+            setPromptCollapsed(false);
             if (p.includes('[H3_COMPACT_V5]')) {
               // V5 节奏档由工作流决定：Chain 30s 段 = 4 段（2 路×2 段）；Pika 15s 段 = 时长/15 段（2 路）；det16 不套用 2 路。
               if (activeWorkflowId === '2117221178451431425') {
                 setTargetSegs('4');
                 setLoopRoutes(2);
-              } else if (activeWorkflowId === '2127021738236506113') {
-                const pikaSegs = Math.max(1, Math.min(16, Math.round((d || 120) / 15)));
+              } else if ((activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081')) {
+                const segSec = activeWorkflowId === '2137047039325614081' ? 30 : 15;
+                const pikaSegs = Math.max(1, Math.min(16, Math.round((d || 120) / segSec)));
                 setTargetSegs(String(pikaSegs));
                 setLoopRoutes(pikaSegs);
               } else {
@@ -865,7 +991,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
             } else if (p.includes('[H3_COMPACT_V3]') || p.includes('[H3_COMPACT_V4]')) {
               // 强制主题 V4：固定 22 镜 = 4 段 × 30s，必须用 4 段；2 路并行（每路 2 段）
               setTargetSegs('4');
-              setLoopRoutes(activeWorkflowId === '2127021738236506113' ? 4 : 2);
+              setLoopRoutes((activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081') ? 4 : 2);
               setShotsPerSeg(1);
             } else if (d) {
               const segSec = daotaiWorkflowMeta(activeWorkflowId).segDuration || 15;
@@ -873,7 +999,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
               const nextSegs = Math.max(minSegs, Math.min(16, Math.ceil(d / segSec)));
               setTargetSegs(String(nextSegs));
               // Pika 并发路数自动 = 目标段数；其他工作流维持原默认。
-              setLoopRoutes(activeWorkflowId === '2127021738236506113' ? nextSegs : 1);
+              setLoopRoutes((activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081') ? nextSegs : 1);
               setShotsPerSeg(1);
             }
           }}
@@ -881,6 +1007,7 @@ export function DaotaiH3Panel({ apiKey, onError, onSuccess, taskListRef, initial
           multiRefMode={false}
         />
         </React.Suspense>
+        )}
       </div>
     </div>
   );

@@ -436,6 +436,9 @@ const EARLY_FEMALE_NUDE_RE = /(?:she is (?:now |still )?(?:completely|fully)?\s*
 
 export function ensureCoerciveArc(shots: string[], context = '', targetShots = 12): string[] {
   if (!Array.isArray(shots) || shots.length === 0) return shots;
+  // 长剧本（20/26/30 镜）已经由模型/本地兜底按目标镜数写完整时，保留原剧本的分镜与收尾动作，
+  // 不再用 8 镜头部 + 固定 20 镜模板覆盖（否则 26 镜会被截成 20 镜且丢掉写好的姿势/对白/颜射收尾）。
+  if (targetShots >= 20 && shots.length >= targetShots) return shots.slice(0, targetShots);
   // 前 4（20/30镜为 8）镜保留主题自己的接近/压制/反抗/脱上衣；
   // 后半段由 coercive 框架保证：全裸→强制口交→插入→抽插→内射→被迫顺从。
   const headCount = targetShots >= 20 ? Math.min(8, targetShots - 8) : 4;
@@ -529,4 +532,3 @@ export function ensureCoerciveArc(shots: string[], context = '', targetShots = 1
   }
   return [...head, ...tail].slice(0, Math.min(12, targetShots));
 }
-

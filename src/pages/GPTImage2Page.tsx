@@ -21,7 +21,7 @@ import { GirlfriendSelector } from '../components/GirlfriendSelector';
 import { generateImage, editImage, girlfriendToFile, type GptImageQuality, type GptImageSize, type GptImageResult } from '../services/gptImage2Api';
 import { expandPrompt, generateGridStoryboard, type GridPanel } from '../services/promptApi';
 import { saveGeneratedImages, toggleFavorite } from '../services/gptImage2HistoryService';
-import { getFavorites } from '../services/storage';
+import { getFavorites, getFavoritesAsync } from '../services/storage';
 import type { GirlfriendPreset } from '../data/girlfriendPresets';
 import { downloadImage, fetchImageAsDataUrl } from '../services/runninghub';
 
@@ -333,12 +333,13 @@ export function GPTImage2Page({ yunwuKey, onError, onSuccess, historyRefreshKey,
   // ── Lightbox ─────────────────────────────────────────────────────────────
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [favorites, setFavorites] = useState(() => getFavorites());
+  useEffect(() => { getFavoritesAsync().then(setFavorites).catch(() => {}); }, []);
 
   const successImages = results.filter((r) => !r.error && r.url);
 
   const handleFavoriteToggle = useCallback((url: string, recordPrompt?: string) => {
     toggleFavorite(url, recordPrompt ?? prompt);
-    setFavorites(getFavorites());
+    getFavoritesAsync().then(setFavorites).catch(() => {});
   }, [prompt]);
 
   const openLightbox = (idx: number) => setLightboxIdx(idx);

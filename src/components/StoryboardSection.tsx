@@ -6,11 +6,11 @@ import {
 import { generateStoryboard, type GeneratedStoryboard } from '../services/storyboardGenerator';
 import {
   getStoryboardHistory,
-  resolvePanelImages,
+  resolvePanelImagesAsync,
   cacheStoryboardPanelImages,
-  getCachedStoryboardPanelImages,
   type StoryboardHistoryItem,
 } from '../services/storage';
+import { getCachedStoryboardPanelImagesAsync } from '../services/imageCacheService';
 import { useFinishedTaskImages } from '../contexts/FinishedTaskImagesContext';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 import { ImageGrid } from './ImageGrid';
@@ -251,28 +251,19 @@ export function StoryboardSection({
 
     console.debug(`${PANEL_LOG_PREFIX} restoring images for historyId=${historyId}, plot="${historyItem.plot}", panels=${historyItem.panels.length}, hasPanelImages=${!!historyItem.panelImages}, hasPanelZipUrls=${!!historyItem.panelZipUrls}`);
 
-    // Tier 1: history.panelImages (data: URLs that survive page refresh).
-    // resolvePanelImages already strips orphan hash refs and empty
-    // strings, so the result is safe to use directly as <img src=...>.
-    const inline: Record<number, string[]> = historyItem.panelImages
-      ? resolvePanelImages(historyItem.panelImages)
-      : {};
-    const inlineKeys = Object.keys(inline);
-    if (inlineKeys.length > 0) {
-      console.debug(`${PANEL_LOG_PREFIX} tier-1 hit (history.panelImages): ${inlineKeys.length} panels with data URLs (${inlineKeys.map((k) => `${k}=${inline[Number(k)].length}`).join(', ')})`);
-    } else {
-      console.debug(`${PANEL_LOG_PREFIX} tier-1 miss: history.panelImages empty or all orphan refs`);
-    }
-
-    // Tier 2: per-panel unified cache. Same function used everywhere
-    // else in the app. Only fall back to it for panels that tier 1
-    // didn't satisfy.
+    // Tier 1 + Tier 2 都按需异步解析（只读取当前分镜需要的图片，避免整库载入内存）。
     const restoreFromCache = async () => {
+      const inline: Record<number, string[]> = historyItem.panelImages
+        ? await resolvePanelImagesAsync(historyItem.panelImages)
+        : {};
+      if (cancelled) return;
+      const inlineKeys = Object.keys(inline);
       const next: Record<number, string[]> = { ...inline };
       let fromCache = 0;
       for (let i = 0; i < result.panels.length; i++) {
+        if (cancelled) return;
         if (next[i] && next[i].length > 0) continue;
-        const cached = getCachedStoryboardPanelImages(historyId, i);
+        const cached = await getCachedStoryboardPanelImagesAsync(historyId, i);
         if (cached.length > 0) {
           next[i] = cached;
           fromCache++;

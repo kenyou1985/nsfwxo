@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Video, Image as ImageIcon, Loader2, X, Sparkles, Copy, Check, Play } from 'lucide-react';
-import { uploadImage, WORKFLOW } from '../services/runninghub';
+import { uploadImageDataUrl, WORKFLOW } from '../services/runninghub';
 import { expandVideoFromImage, generateH3DnaPrompt, extractImageDna, type ImageDnaResult } from '../services/promptApi';
 import { GenerateButton } from '../components/GenerateButton';
 import type { NodeInfo } from '../types';
@@ -10,11 +10,12 @@ import { PosePresetSelector } from '../components/PosePresetSelector';
 const ThemeLibraryPanel = React.lazy(() => import('../components/ThemeLibraryPanel'));
 import { THEME_LIBRARY, 主题转视频提示词 } from '../data/themeLibrary';
 import type { ThemeEntry } from '../data/themeLibrary';
+import { setActiveTheme } from '../services/themeVideoStore';
 import { RunningHubModelPicker } from '../components/RunningHubModelPicker';
 import { H3_VIDEO_TEMPLATES } from './ImageToVideoPage';
 import type { SubmitVideoTaskFn } from './NinfiniteLongVideoPage';
 import { ImageDnaPanel } from '../components/ImageDnaPanel';
-import { compressDataUrlIfNeeded, isHeicDataUrl } from '../utils/imagePreprocess';
+import { compressDataUrlIfNeeded, compressImageFile, isHeicDataUrl } from '../utils/imagePreprocess';
 import {
   EroticCreationPanel,
   type EroticDuration,
@@ -30,6 +31,8 @@ import {
 // ───────────────────────────────────────────────────────────────────────────────
 
 const WORKFLOW_ID = WORKFLOW.MINIMAX_LONG_V2;
+// 待上传标记：选择图片/数字人后先保存为本地 data URL，提交任务时才真正上传 RunningHub。
+const isPendingImagePath = (p: string) => !!p && (p.startsWith('data:') || p.startsWith('blob:'));
 
 // 节点 ID (与 API curl 示例完全对齐)
 // ┌─────────────┬──────────────┬───────────┬──────────────────────────┐
@@ -252,7 +255,7 @@ export function MiniMaxLongVideoV2Page({
     doExtract();
     return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eroticMode, images.map(i => i.path).join(','), uploading]);
+  }, [eroticMode, images.map(i => (i.path ? `${i.path.slice(0, 32)}|${i.path.length}|${i.path.slice(-24)}` : '')).join(','), uploading]);
 
   /**
    * 提交任务到共享 VideoTaskList：
@@ -295,36 +298,27 @@ export function MiniMaxLongVideoV2Page({
 
   // ── 参考图上传 ─────────────────────────────────────────────────────────
   const handleImageUpload = useCallback(async (file: File, index: number) => {
-    const dataUrl: string = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(new Error('图片读取失败'));
-      reader.readAsDataURL(file);
-    });
-    setImages(prev => {
-      const next = [...prev];
-      revokeIfBlob(next[index]?.preview);
-      next[index] = { path: '', preview: dataUrl };
-      return next;
-    });
     setUploadingSlots(prev => { const n = new Set(prev); n.add(index); return n; });
     setUploading(true);
     try {
-      const { imagePath } = await uploadImage(apiKey, file);
-      setImages(prev => {
-        const next = [...prev];
-        next[index] = { path: imagePath, preview: dataUrl };
-        return next;
+      // 延迟上传：本地压缩并转 data URL 作预览，不再提前上传服务器；
+      // 只有点击提交/生成时才在 ensureUploaded 里上传 RunningHub 拿 fileName。
+      const compressed = await compressImageFile(file);
+      const dataUrl: string = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(new Error('图片读取失败'));
+        reader.readAsDataURL(compressed);
       });
-      onSuccess(`参考图 ${index + 1} 上传成功`);
-    } catch (err) {
       setImages(prev => {
         const next = [...prev];
         revokeIfBlob(next[index]?.preview);
-        next[index] = { path: '', preview: '' };
+        next[index] = { path: dataUrl, preview: dataUrl };
         return next;
       });
-      onError(err instanceof Error ? err.message : '上传失败');
+      onSuccess(`参考图 ${index + 1} 已添加，提交视频时一起上传`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '读取图片失败');
     } finally {
       setUploadingSlots(prev => {
         const n = new Set(prev);
@@ -333,7 +327,7 @@ export function MiniMaxLongVideoV2Page({
         return n;
       });
     }
-  }, [apiKey, onSuccess, onError]);
+  }, [onSuccess, onError]);
 
   // ─── 来自 ImageDnaPanel：将提取出的服装图插入为参考图（首图） ────────────
   const handleInsertClothingAsReference = useCallback(async (
@@ -377,7 +371,7 @@ export function MiniMaxLongVideoV2Page({
   // ── 寻找空槽位 ─────────────────────────────────────────────────────────
   const findNextEmptySlot = useCallback((): number => {
     for (let i = 0; i < images.length; i++) {
-      if (!images[i].path) return i;
+      if (!images[i].path && !images[i].preview) return i;
     }
     return images.length;
   }, [images]);
@@ -423,32 +417,70 @@ export function MiniMaxLongVideoV2Page({
 
     setGirlfriendUploading(true);
     try {
-      const res = await fetch(gf.portraitUrl);
-      if (!res.ok) throw new Error(`下载头像失败: HTTP ${res.status}`);
-      const blob = await res.blob();
-      const dataUrl: string = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error('图片读取失败'));
-        reader.readAsDataURL(blob);
-      });
-      const cleanBlob = await (await fetch(dataUrl)).blob();
-      const mime = cleanBlob.type || 'image/jpeg';
-      const uploadFile = new File([cleanBlob], `${gf.id}.jpg`, { type: mime });
-      const { imagePath } = await uploadImage(apiKey, uploadFile);
+      let dataUrl = gf.portraitUrl;
+      if (!dataUrl.startsWith('data:')) {
+        const res = await fetch(gf.portraitUrl);
+        if (!res.ok) throw new Error(`下载头像失败: HTTP ${res.status}`);
+        const blob = await res.blob();
+        dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(new Error('图片读取失败'));
+          reader.readAsDataURL(blob);
+        });
+      }
+      dataUrl = await compressDataUrlIfNeeded(dataUrl);
+      if (isHeicDataUrl(dataUrl)) throw new Error('检测到 HEIC/HEIF 格式图片，请转换为 JPEG 后重新上传');
       setImages(imgsPrev => {
         const updated = [...imgsPrev];
-        updated[slotIdx] = { path: imagePath, preview: dataUrl };
+        updated[slotIdx] = { path: dataUrl, preview: dataUrl };
         return updated;
       });
-      onSuccess(`已锚定「${gf.nameZh || gf.name}」到参考图 ${slotIdx + 1}`);
+      onSuccess(`已锚定「${gf.nameZh || gf.name}」到参考图 ${slotIdx + 1}（提交视频时一起上传）`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '上传失败';
+      // 回滚，避免“已选但无图”
+      setSelectedGirlfriends(prev => {
+        const next = [...prev];
+        if (slotIdx < next.length) next[slotIdx] = undefined as unknown as GirlfriendPreset;
+        return next;
+      });
+      setImages(imgsPrev => {
+        const updated = [...imgsPrev];
+        updated[slotIdx] = { path: '', preview: '' };
+        return updated;
+      });
+      const msg = err instanceof Error ? err.message : '头像加载失败';
       onError(`锚定「${gf.nameZh || gf.name}」失败: ${msg}`);
     } finally {
       setGirlfriendUploading(false);
     }
-  }, [apiKey, images, selectedGirlfriends, findNextEmptySlot, onSuccess, onError]);
+  }, [images, selectedGirlfriends, findNextEmptySlot, onSuccess, onError]);
+
+  /**
+   * 延迟上传：把仍是本地 data URL 的参考图并发上传 RunningHub 换取 fileName，
+   * 并把结果回写到 state 以便下次提交复用。官方工作流 nodeInfoList 的 image 字段必须是平台 fileName。
+   */
+  const ensureUploaded = useCallback(async (imgs: ReferenceImage[]): Promise<ReferenceImage[]> => {
+    const pending = imgs.map((img, i) => ({ img, i })).filter(({ img }) => isPendingImagePath(img.path));
+    if (pending.length === 0) return imgs;
+    if (!apiKey) throw new Error('缺少 API Key，请先在右上角设置 RunningHub Key');
+    onSuccess(`正在上传 ${pending.length} 张参考图到 RunningHub…`);
+    const results = await Promise.all(pending.map(async ({ img, i }) => {
+      const { imagePath } = await uploadImageDataUrl(apiKey, img.path, `ref_${i + 1}`);
+      if (!imagePath) throw new Error('上传成功但未返回 fileName');
+      return { i, fileName: imagePath, preview: img.preview || img.path };
+    }));
+    const out = [...imgs];
+    results.forEach(({ i, fileName, preview }) => { out[i] = { path: fileName, preview }; });
+    // 只回写仍然还是同一张图的槽位，避免覆盖等待上传期间用户的新操作
+    setImages(prev => prev.map((img, i) => {
+      const hit = results.find(r => r.i === i);
+      if (!hit) return img;
+      if (img.path !== imgs[i]?.path) return img;
+      return { path: hit.fileName, preview: img.preview || hit.preview };
+    }));
+    return out;
+  }, [apiKey, onSuccess]);
 
   // ── 姿势预设 ────────────────────────────────────────────────────────────
   const handlePoseSelect = useCallback((posePrompt: string, poseName: string) => {
@@ -461,7 +493,7 @@ export function MiniMaxLongVideoV2Page({
   }, [onSuccess]);
 
   // ── 构建 Node List ──────────────────────────────────────────────────────
-  const buildNodeList = useCallback((): NodeInfo[] => {
+  const buildNodeList = useCallback((imgs: ReferenceImage[] = images): NodeInfo[] => {
     const nodeList: NodeInfo[] = [
       { nodeId: NODE.duration,     fieldName: 'value',      fieldValue: duration,         description: '时长 (node 159)' },
       { nodeId: NODE.videoCount,   fieldName: 'value',      fieldValue: String(videoCount), description: '视频数量 (node 291)' },
@@ -478,8 +510,8 @@ export function MiniMaxLongVideoV2Page({
 
     // 参考图: 最多 3 张 (nodes 28, 273, 285)
     const imageNodeIds = [NODE.refImage1, NODE.refImage2, NODE.refImage3];
-    images.forEach((img, idx) => {
-      if (img.path) {
+    imgs.forEach((img, idx) => {
+      if (img.path && !isPendingImagePath(img.path)) {
         nodeList.push({
           nodeId: imageNodeIds[idx],
           fieldName: 'image',
@@ -516,59 +548,73 @@ export function MiniMaxLongVideoV2Page({
   }, [onSuccess]);
 
   // ── 提交 ───────────────────────────────────────────────────────────────
-  const handleSubmit = useCallback(() => {
+  const handleSubmit = useCallback(async () => {
     if (!prompt.trim()) {
       onError('请输入提示词');
       return;
     }
-    if (!images.some(img => img.path)) {
+    if (!images.some(img => img.path || img.preview)) {
       onError('请至少上传一张参考图');
       return;
     }
     if (submitting) return;
     setSubmitting(true);
-
-    const nodeList = buildNodeList();
-    const firstImage = images.find(img => img.path) ?? images[0];
-    submitVideoTask(
-      prompt,
-      firstImage.path,
-      firstImage.preview,
-      nodeList,
-      WORKFLOW_ID
-    );
-    onSuccess('任务已提交');
-    setSubmitting(false);
-  }, [prompt, images, submitting, buildNodeList, onError, onSuccess]);
+    try {
+      // 提交时才上传：把本地待上传的参考图并发上传 RunningHub，再构造官方工作流 nodeInfoList
+      const ready = await ensureUploaded(images);
+      const nodeList = buildNodeList(ready);
+      const firstImage = ready.find(img => img.path && !isPendingImagePath(img.path)) ?? ready[0];
+      submitVideoTask(
+        prompt,
+        firstImage.path,
+        firstImage.preview,
+        nodeList,
+        WORKFLOW_ID
+      );
+      onSuccess('任务已提交');
+    } catch (err) {
+      onError(`提交失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSubmitting(false);
+    }
+  }, [prompt, images, submitting, ensureUploaded, buildNodeList, submitVideoTask, onError, onSuccess]);
 
   // ── 主题库批量生成 ────────────────────────────────────────────────────
   const handleThemeBatchGenerate = useCallback(async (themes: ThemeEntry[], dur: 15 | 30 | 60 | 120 | 180) => {
-    if (!images.some(img => img.path)) {
+    if (!images.some(img => img.path || img.preview)) {
       onError('请先上传或选择一张参考图片');
       return;
     }
     if (themes.length === 0) return;
     setThemeBatchProgress({ current: 0, total: themes.length });
-    for (let i = 0; i < themes.length; i++) {
-      const theme = themes[i];
-      const themePrompt = 主题转视频提示词(theme, dur);
-      const nodeList = buildNodeList();
-      // Override duration and prompt in nodeList
-      const nodeListClone = nodeList.map(n => {
-        if (n.nodeId === NODE.duration) return { ...n, fieldValue: String(dur) };
-        if (n.nodeId === NODE.prompt) return { ...n, fieldValue: themePrompt };
-        return n;
-      });
-      const firstImage = images.find(img => img.path) ?? images[0];
-      submitVideoTask(themePrompt, firstImage.path, firstImage.preview, nodeListClone, WORKFLOW_ID);
-      setThemeBatchProgress({ current: i + 1, total: themes.length });
-      await new Promise(r => setTimeout(r, 200));
+    try {
+      // 整批只上传一次参考图，后续每个主题复用同一批 RunningHub fileName
+      const ready = await ensureUploaded(images);
+      const baseNodeList = buildNodeList(ready);
+      const firstImage = ready.find(img => img.path && !isPendingImagePath(img.path)) ?? ready[0];
+      for (let i = 0; i < themes.length; i++) {
+        const theme = themes[i];
+        const themePrompt = 主题转视频提示词(theme, dur);
+        setActiveTheme({ themeId: theme.id, themeTitle: theme.title, prompt: themePrompt });
+        // Override duration and prompt in nodeList
+        const nodeListClone = baseNodeList.map(n => {
+          if (n.nodeId === NODE.duration) return { ...n, fieldValue: String(dur) };
+          if (n.nodeId === NODE.prompt) return { ...n, fieldValue: themePrompt };
+          return n;
+        });
+        submitVideoTask(themePrompt, firstImage?.path || '', firstImage?.preview || '', nodeListClone, WORKFLOW_ID);
+        setThemeBatchProgress({ current: i + 1, total: themes.length });
+        await new Promise(r => setTimeout(r, 200));
+      }
+      onSuccess(`已提交 ${themes.length} 个主题到 MiniMax 长视频 V2 生成队列`);
+    } catch (err) {
+      onError(`主题批量生成失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setThemeBatchProgress(null);
     }
-    setThemeBatchProgress(null);
-    onSuccess(`已提交 ${themes.length} 个主题到 MiniMax 长视频 V2 生成队列`);
-  }, [images, buildNodeList, onError, onSuccess]);
+  }, [images, ensureUploaded, buildNodeList, submitVideoTask, onError, onSuccess]);
 
-  const uploadedCount = images.filter(img => img.path).length;
+  const uploadedCount = images.filter(img => img.path || img.preview).length;
 
   // ── UI ─────────────────────────────────────────────────────────────────
   return (
@@ -610,7 +656,7 @@ export function MiniMaxLongVideoV2Page({
         </div>
 
         <EroticCreationPanel
-          images={images.map(img => ({ path: img.path, preview: img.preview })) as EroticImageRef[]}
+          images={images.map(img => ({ path: img.preview || img.path, preview: img.preview })) as EroticImageRef[]}
           prompt={prompt}
           disabled={submitting}
           eroticMode={eroticMode}
@@ -634,19 +680,30 @@ export function MiniMaxLongVideoV2Page({
           onInsertClothingAsReference={handleInsertClothingAsReference}
           onUsePrompt={(promptText) => { setPrompt(promptText); }}
           onGenerateVideo={(promptText) => {
-            const nodeList = buildNodeList();
-            const cloned = nodeList.map(n =>
-              n.nodeId === NODE.prompt ? { ...n, fieldValue: promptText } : n
-            );
-            const preview = images[0]?.preview || '';
-            submitVideoTask(
-              promptText,
-              images[0]?.path || '',
-              preview,
-              cloned,
-              WORKFLOW_ID,
-            );
-            onSuccess('已提交到视频生成队列');
+            if (submitting) return;
+            setSubmitting(true);
+            (async () => {
+              try {
+                const ready = await ensureUploaded(images);
+                const nodeList = buildNodeList(ready);
+                const cloned = nodeList.map(n =>
+                  n.nodeId === NODE.prompt ? { ...n, fieldValue: promptText } : n
+                );
+                const first = ready.find(img => img.path && !isPendingImagePath(img.path)) ?? ready[0];
+                submitVideoTask(
+                  promptText,
+                  first?.path || '',
+                  first?.preview || '',
+                  cloned,
+                  WORKFLOW_ID,
+                );
+                onSuccess('已提交到视频生成队列');
+              } catch (err) {
+                onError(`提交失败: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setSubmitting(false);
+              }
+            })();
           }}
           onSendToLongVideo={(promptText) => {
             const payload = JSON.stringify({
@@ -1035,8 +1092,8 @@ export function MiniMaxLongVideoV2Page({
         <GenerateButton
           onClick={handleSubmit}
           isLoading={submitting || uploading || girlfriendUploading}
-          disabled={!prompt.trim() || !images.some(img => img.path) || submitting || uploading || girlfriendUploading}
-          label={girlfriendUploading ? '锚定上传中...' : uploading ? '上传中...' : submitting ? '提交中...' : '生成视频'}
+          disabled={!prompt.trim() || !images.some(img => img.path || img.preview) || submitting || uploading || girlfriendUploading}
+          label={girlfriendUploading ? '读取头像中...' : uploading ? '读取图片中...' : submitting ? '上传并提交中...' : '生成视频'}
         />
       </div>
 

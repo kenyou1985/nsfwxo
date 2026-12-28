@@ -107,7 +107,7 @@ VIDEO_WFS = {
                             'plan_node': '2001', 'duration_node': '132',
                             'ref_nodes': ['137', '139', '167', '173', '172', '171'],
                             'suicide': '903', 'delay_nodes': ['901']},
-    '2117184389640998914': {'name': '官流单采极速文戏PIKA版·30s直出', 'mode': 'plain',
+    '2137047039325614081': {'name': '官流单采极速文戏PIKA版·30s直出', 'mode': 'plain',
                             'ref_nodes': ['137', '139', '167', '171', '172', '173'],
                             'prompt_node': '138', 'prompt_field': 'value',
                             'duration_node': '132', 'fixed_duration': 30,
@@ -2668,7 +2668,7 @@ def _img_workflows_json():
                     't2i_only': not _v.get('has_ref', True),
                     'prompt_classes': _v.get('prompt_classes', [])})
     return out
-RH_VIDEO_WFID = '2106729712572071938'   # 视频工作流（32路·动漫文戏二采，自杀式免扣分）
+RH_VIDEO_WFID = '2137036636148441089'   # 视频工作流（32路·动漫文戏二采，自杀式免扣分）
 RH_BASE_URL = 'http://127.0.0.1:8765'
 
 # ===== 内存状态持久化（重启不丢） =====

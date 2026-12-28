@@ -18,9 +18,13 @@ export function defaultSettingsForWorkflow(workflowId: DaotaiWorkflowId): VideoM
   if (workflowId === '2117221178451431425') {
     return { workflowId, duration: 30, resolution: 0.5, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
   }
-  if (workflowId === '2127021738236506113') {
+  if (workflowId === '2137036636148441089') {
     // Pika 单次直出 15s；并发路数随目标段数自动匹配（1 段 → 1 路）。
     return { workflowId, duration: 15, resolution: 0.5, targetSegs: 1, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
+  }
+  if (workflowId === '2137047039325614081') {
+    // pika30s：干净画布 + 提交期注入触发链；默认单段 30 秒、清晰度 0.2（默认）。
+    return { workflowId, duration: 30, resolution: 0.2, targetSegs: 1, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
   }
   return { workflowId, duration: 15, resolution: 0.5, targetSegs: 2, shotsPerSeg: 1, loopRoutes: 1, aspectRatio: '9:16' };
 }
@@ -43,7 +47,7 @@ function normalizeSettings(parsed: Partial<VideoModelSettingsValue> | null): Vid
       aspectRatio: parsed.aspectRatio === '16:9' ? '16:9' : '9:16',
     };
     // Pika：并发路数自动跟目标段数一致，不采用历史手动值。
-    if (next.workflowId === '2127021738236506113') next.loopRoutes = next.targetSegs;
+    if (next.workflowId === '2137036636148441089' || next.workflowId === '2137047039325614081') next.loopRoutes = next.targetSegs;
     return next;
   }
   return defaultSettingsForWorkflow(getDefaultDaotaiWorkflow());
@@ -75,14 +79,16 @@ export function useVideoModelSettings() {
       next = {
         ...next,
         duration: next.duration,
-        resolution: Math.max(0.2, Math.min(1, Number(next.resolution) || 0.5)),
+        resolution: next.workflowId === '2137047039325614081'
+          ? 0.2
+          : Math.max(0.2, Math.min(1, Number(next.resolution) || 0.5)),
         targetSegs: Math.max(1, Math.min(16, Math.round(Number(next.targetSegs) || 1))),
         shotsPerSeg: Math.max(1, Math.min(4, Math.round(Number(next.shotsPerSeg) || 1))),
         loopRoutes: Math.max(1, Math.min(16, Math.round(Number(next.loopRoutes) || 1))),
         aspectRatio: next.aspectRatio === '16:9' ? '16:9' : '9:16',
       };
       // Pika 的并发路数 = 目标段数（自动匹配，无需手动选择）。
-      if (next.workflowId === '2127021738236506113') next.loopRoutes = next.targetSegs;
+      if (next.workflowId === '2137036636148441089' || next.workflowId === '2137047039325614081') next.loopRoutes = next.targetSegs;
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
       listeners.forEach(fn => fn(next));
       return next;
@@ -136,7 +142,7 @@ export function VideoModelSettings({
       </label>
       <label className="flex items-center gap-1 text-[10px] text-text-tertiary">
         <span>清晰度</span>
-        <select value={value.resolution} disabled={disabled} onChange={(e) => onChange({ resolution: Number(e.target.value) })} className="bg-white border border-border rounded px-1.5 py-1 text-[10px]">
+        <select value={value.resolution} disabled={disabled || value.workflowId === '2137047039325614081'} title={value.workflowId === '2137047039325614081' ? 'pika30s 固定清晰度 0.2' : undefined} onChange={(e) => onChange({ resolution: Number(e.target.value) })} className="bg-white border border-border rounded px-1.5 py-1 text-[10px]">
           {RESOLUTIONS.map(v => <option key={v} value={v}>{v.toFixed(1)}</option>)}
         </select>
       </label>
@@ -158,10 +164,10 @@ export function VideoModelSettings({
           type="number"
           min={1}
           max={16}
-          value={value.workflowId === '2127021738236506113' ? value.targetSegs : value.loopRoutes}
-          readOnly={value.workflowId === '2127021738236506113'}
-          disabled={disabled || value.workflowId === '2127021738236506113'}
-          title={value.workflowId === '2127021738236506113' ? 'Pika 并发路数自动匹配目标段数' : undefined}
+          value={(value.workflowId === '2137036636148441089' || value.workflowId === '2137047039325614081') ? value.targetSegs : value.loopRoutes}
+          readOnly={(value.workflowId === '2137036636148441089' || value.workflowId === '2137047039325614081')}
+          disabled={disabled || (value.workflowId === '2137036636148441089' || value.workflowId === '2137047039325614081')}
+          title={(value.workflowId === '2137036636148441089' || value.workflowId === '2137047039325614081') ? 'Pika 并发路数自动匹配目标段数' : undefined}
           onChange={(e) => onChange({ loopRoutes: Number(e.target.value) })}
           className="w-14 bg-white border border-border rounded px-1.5 py-1 text-[10px] disabled:opacity-70"
         />

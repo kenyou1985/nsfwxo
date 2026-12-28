@@ -41,7 +41,6 @@ _BLOCK_PATTERNS: List[re.Pattern] = [
     re.compile(r'\b(hobo|homeless|beggar|ragged clothing|tattered clothing|torn clothing|stained clothing|dirty clothing)\b', re.I),
     re.compile(r'\b(demon horns|devil horns|tentacle|触手|monster horns|furry|beast transformation)\b', re.I),
     re.compile(r'tentacles?(?:\b|[^a-z])', re.I),  # catches plural AND compound like tentacle_toy
-    re.compile(r'\b(passed out|unconscious|vomiting|crying uncontrollably|beaten down|broken)\b', re.I),
     # 病态体型
     re.compile(r'\b(morbidly obese|anorexic|too skinny|tubby|rotund|chubby|stocky|stout|portly|hefty|beefy|big.boned)\b', re.I),
 ]

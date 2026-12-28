@@ -33,6 +33,14 @@ MAX_COMPLETION_TOKENS = 16384
 _REFUSAL_PATTERNS = [
     re.compile(r"i'?m sorry", re.I),
     re.compile(r"i cannot (?:comply|assist|help|provide)", re.I),
+    re.compile(r"i (?:can'?t|cannot|won'?t|will not) (?:write|create|produce|generate|provide|comply|assist|help|fulfill|complete|do|continue|make)\b", re.I),
+    re.compile(r"i (?:can'?t|cannot|won'?t|will not) (?:write|create|produce|generate) (?:that|this|such|anything)\b", re.I),
+    re.compile(r"i (?:am|'m) (?:unable|not able) to (?:write|create|produce|generate|provide|comply|assist|help|fulfill|complete)\b", re.I),
+    re.compile(r"not able to (?:write|create|produce|generate|provide|fulfill|comply)\b", re.I),
+    re.compile(r"i (?:refuse|won'?t) (?:to )?(?:write|produce|generate|create|provide)\b", re.I),
+    re.compile(r"i (?:can'?t|cannot|won'?t|will not) do (?:that|this|it)\b", re.I),
+    re.compile(r"i can (?:help|assist) with (?:consensual|other|a different|an alternative|something else)", re.I),
+    re.compile(r"calling it [^.\n]{0,80} doesn'?t change", re.I),
     re.compile(r"i'?m unable to", re.I),
     re.compile(r"cannot (?:fulfill|honor|process) this request", re.I),
     re.compile(r"violate[sd]? (?:content )?guidelines?", re.I),
@@ -54,6 +62,16 @@ def _is_refusal(text: str) -> bool:
         if pat.search(text):
             return True
     return False
+
+
+def _refusal_match(text: str) -> str:
+    if not text:
+        return ""
+    for pat in _REFUSAL_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return m.group(0)
+    return ""
 
 
 def _salvage_truncated_json(text: str) -> tuple[Optional[str], bool]:
@@ -392,11 +410,12 @@ async def _stream_model_single(
                 # refusal prefix is detected we stop yielding and let the caller
                 # fall back to the next model.
                 running = "".join(collected_parts)
-                if _is_refusal(running):
+                _matched_refusal = _refusal_match(running)
+                if _matched_refusal:
                     refusal_detected = True
                     logger.warning(
                         f"[LLM] stream model={model_name} returned refusal mid-stream, "
-                        f"aborting (retry {retry+1}/{MAX_RETRIES})"
+                        f"matched={_matched_refusal!r}, aborting (retry {retry+1}/{MAX_RETRIES})"
                     )
                     break
                 yield text_piece
@@ -410,6 +429,9 @@ async def _stream_model_single(
             return  # Successful stream completion
         except AuthenticationError as e:
             raise OpenLuxAuthError(f"无效的 OpenLux API Key (401): {str(e)}")
+        except OpenLuxAPIError:
+            # 内容审核拒写不要原地重试同一模型，直接交给 stream_grok 切换下一个模型，避免重复扣费。
+            raise
         except RateLimitError as e:
             last_error = OpenLuxRateLimitError(f"OpenLux 请求频率超限 (429): {str(e)}")
             if retry < MAX_RETRIES - 1:
@@ -961,4 +983,3 @@ async def extract_clothings_with_image(
     })
     logger.info(f"[extract_clothings_with_image] 完成，共 {len(items)} 条记录（{len(clothings)} 件服装 + 1 张合成图）")
     return items
-

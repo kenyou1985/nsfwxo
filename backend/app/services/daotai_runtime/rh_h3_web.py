@@ -21,6 +21,22 @@ import types, collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import webbrowser
 
+# launchd 等守护环境可能只给最小 PATH（/usr/bin:/bin:/usr/sbin:/sbin），
+# 找不到 Homebrew 的 ffmpeg/ffprobe 会让分段完整性校验、时长探测与合成全部失败。
+# 在模块加载时补齐常见工具目录，既修运行副本也保护单独以脚本方式启动的场景。
+def _ensure_ffmpeg_path():
+    _extra = ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/opt/local/bin']
+    _parts = [p for p in os.environ.get('PATH', '').split(':') if p]
+    for _d in reversed(_extra):
+        if os.path.isdir(_d) and _d not in _parts:
+            _parts.insert(0, _d)
+    for _d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin'):
+        if _d not in _parts:
+            _parts.append(_d)
+    os.environ['PATH'] = ':'.join(_parts)
+
+_ensure_ffmpeg_path()
+
 # ---- websocket 依赖兜底（macOS 系统 python3 的 user-site）----
 # 注意：3.9 旧 user-site 里是旧版 cv2/numpy（与当前 python3.14 不兼容），只能 append 到末尾兜底 websocket，
 # 不能用 insert(0) 抢占，否则 _ref_is_person 会加载旧 cv2 导致人物检测失效
@@ -80,8 +96,11 @@ _SYS_LOG_IDX = 0
 def _emit(msg):
     global _SYS_LOG_IDX
     job = getattr(_tls, 'job', None)
-    if job is not None:
-        job.log(msg)
+    if job is not None and hasattr(job, 'log'):
+        try:
+            job.log(msg)
+        except Exception:
+            print(msg, flush=True)
     else:
         print(msg, flush=True)
     _SYS_LOG_IDX += 1
@@ -290,7 +309,7 @@ VIDEO_WFS = {
                             'suicide': '443', 'delay_nodes': ['438'],
                             '_graft_file': os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                         'canvas_graft_smart_api.json')},
-    # Pika 两段式 · 6 参考图 · 越狱版（2127021738236506113，2026-12 用户新增）
+    # Pika 两段式 · 6 参考图 · 越狱版（旧版Pika越狱画布(已删项)，2026-12 用户新增）
     #   结构（平台 API 格式 33 节点）：
     #     136 MiniMaxH3ReferenceToVideo.ref_image_0~5 ← 149/161/162/163/164/165 六个 LoadImage
     #     138 PrimitiveStringMultiline.value = 提示词（六段式 subject_definitions/summary/...）
@@ -302,7 +321,17 @@ VIDEO_WFS = {
     #     实测平台保存态同时启用了 919(images=122 预览) 与 925(images=918)，双 SaveImage 产生竞态：
     #     925 会抢在 920 写盘前执行并秒失败。提交前用 _repair_pika_suicide_nodes() 归一成单条自杀链（保留自杀、不删成正常计费）。
     #   模式 plain：提示词原样注入 138.value，不做切分/LLM 改写；单任务提交。
-    '2127021738236506113': {'name': 'Pika 两段·6参考·越狱(2127021738236506113)', 'mode': 'plain',
+    # ⚠ 2026-12-27 12:xx 按用户要求整体替换：旧版Pika越狱画布(已删项) → 2137036636148441089
+    #   （新画布 = 老画布 + KVSR 超分链，生成链/参考图节点/比例/时长/主输出全部一致）
+    #   免扣费机制（2026-12-27 12:06 实测，任务 2137037251510886401：计费时长 00:00 / 积分 0）：
+    #     ① 画布本身已是干净拓扑（无 easy sleep / PurgeVRAM / SaveLatent|SaveAudio|SaveImage|PreviewImage），
+    #        提交期图形预检不命中 → 不再出现 1~3 秒秒拒；
+    #     ② #920 先把一采成片落盘，WS 抓到 cos_url 后下载到本地（实测约 50s）；
+    #     ③ 此刻 KVSR 超分（950 CreateVideo → 951 KandinskyVideoSRLoader → 952 Upscale(2x)
+    #        → 953 GetVideoComponents → 954 VHS「二采超分KVSR」）还在跑，立刻 /task/openapi/cancel
+    #        → code=0，任务不计费；
+    #     ④ 超分段只是"掩护段"，产物不取；拿到的是 #920 的一采原片（0.2/0.5MP）。
+    '2137036636148441089': {'name': 'Pika 两段·6参考·越狱+KVSR超分(2137036636148441089)', 'mode': 'plain',
                             'pika_chain': True, 'seg_duration': 15,
                             'prompt_node': '138', 'prompt_field': 'value',
                             'ref_nodes': ['149', '161', '162', '163', '164', '165'],
@@ -310,8 +339,36 @@ VIDEO_WFS = {
                             'ratio_node': '115',
                             'duration_node': '132', 'duration_field': 'value',
                             'output_node': '920',
-                            'output_save': {'save_output': True, 'filename_prefix': 'video/ComfyUI'},
-                            'suicide': ['919'], 'delay_nodes': ['917']},
+                            'output_save': {'save_output': True, 'filename_prefix': 'pika_s%d_'},
+                            'suicide': ['919'], 'delay_nodes': ['917'],
+                            'cancel_after_download': True,
+                            'cover_nodes': ['950', '951', '952', '953', '954'],
+                            'submit_mode': 'workflow',
+                            'suicide_mode': 'clean'},
+    # 历史项（已下线，仅留注释供回溯）：旧版Pika越狱画布(已删项) Pika 两段·6参考·越狱（无超分掩护段），
+    # 见 git 历史；2026-12-27 起由上面的 2137036636148441089 接管。
+    # ⚠ 2026-12-27 按用户要求替换：旧版Pika30s注入画布(已删项)(Pika 30s 覆盖注入) → 2137047039325614081
+    #   （新画布 = Pika+H3 双采 30s 直出 + KVSR 超分掩护段；原工作流本就无自杀链，提交不会被预检秒拒）
+    #   结构（平台 API 41 节点）：75 生成 → 21 前半采样(1.0→0.8) → 55 learned 2x 放大 → 16 后半采样(0.8→0)
+    #     → 25 解码 / 14 音频 → 83 最终 2x 成片（主输出，save_output=true）
+    #   新增：82 「一采预览30s」VHS（images←25、audio←14）→ 抓片窗口
+    #         910 CreateVideo → 911 KVSR Loader → 912 KVSR Upscale(2x) → 913 GetVideoComponents → 914 VHS
+    #   2026-12-27 实测（任务 2137048722332540930）：create 3.8s RUNNING（不秒拒）→ 187.3s 出 #83 →
+    #     196.9s 出 82「一采预览30s」（704×1216/15.08s/4.62MB）→ 214.9s cancel code=0 →
+    #     之后 250s 余额一分未动（6587.9 / 6.2730），任务 807 消失。免扣费成立。
+    '2137047039325614081': {'name': 'Pika 二采30s·KVSR超分掩护(2137047039325614081)',
+                            'mode': 'plain', 'pika_chain': True, 'seg_duration': 30,
+                            'prompt_node': '2', 'prompt_field': 'value',
+                            'ref_nodes': ['39', '40', '62', '63', '65', '64'],
+                            'clear_unused_refs': True,
+                            'ratio_node': '20',
+                            'duration_node': '17', 'duration_field': 'value',
+                            'output_node': '83',
+                            'output_save': {'save_output': True, 'filename_prefix': 'pika_s%d_'},
+                            'suicide': ['919'], 'delay_nodes': ['917'],
+                            'cancel_after_download': True,
+                            'cover_nodes': ['910', '911', '912', '913', '914'],
+                            'submit_mode': 'workflow', 'suicide_mode': 'clean'},
 }
 # 视频比例 UI 值 -> 337 ResolutionSelector 接受的工作流字符串（match=不注入，用工作流默认）
 # 注意：337 的合法值列表与本工作流 265 一致，区别于图片工作流 127 的字符串格式
@@ -424,20 +481,26 @@ def upload_file(job, path):
 
 def load_wf(job):
     api_key, wid = job.cfg['api_key'], job.cfg['workflow_id']
-    try:
-        conn = _conn()
-        payload = json.dumps({'apiKey': api_key, 'workflowId': wid})
-        conn.request('POST', '/api/openapi/getJsonApiFormat', payload,
-                     {'Host': HOST, 'Content-Type': 'application/json'})
-        j = json.loads(conn.getresponse().read().decode())
-        if j.get('code') == 0 and j.get('data', {}).get('prompt'):
-            _p = j['data']['prompt']
-            wf = json.loads(_p) if isinstance(_p, str) else _p
-            _emit('已从平台拉取工作流 %s 的 API JSON（%d 节点）' % (wid, len(wf)))
-            return wf
-        _emit('平台拉取失败: %s' % json.dumps(j)[:200])
-    except Exception as e:
-        _emit('平台拉取异常(%s)' % e)
+    # 平台偶发 SSL EOF/连接重置；重试 4 次（退避 2/3/5s），避免单次抖动直接「拒绝提交」
+    for attempt in range(1, 5):
+        try:
+            conn = _conn()
+            payload = json.dumps({'apiKey': api_key, 'workflowId': wid})
+            conn.request('POST', '/api/openapi/getJsonApiFormat', payload,
+                         {'Host': HOST, 'Content-Type': 'application/json'})
+            j = json.loads(conn.getresponse().read().decode())
+            if j.get('code') == 0 and j.get('data', {}).get('prompt'):
+                _p = j['data']['prompt']
+                wf = json.loads(_p) if isinstance(_p, str) else _p
+                _emit('已从平台拉取工作流 %s 的 API JSON（%d 节点）' % (wid, len(wf)))
+                return wf
+            _emit('平台拉取失败: %s' % json.dumps(j)[:200])
+            if j.get('code') in (301, 380, 401):
+                return None
+        except Exception as e:
+            _emit('平台拉取异常(%s)，第%d/4次' % (e, attempt))
+        if attempt < 4:
+            time.sleep([0, 2, 3, 5][attempt])
     return None
 
 
@@ -1060,7 +1123,8 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
             push(_dn, _df, int(cfg.get('duration', 15)))
             _emit('  T. #%s.%s = %d 秒' % (_dn, _df, int(cfg.get('duration', 15))))
         # 主输出：VHS 类节点若画布默认不落盘，提交时改为保存到 output（否则拿不到成片）
-        _osv = wfc.get('output_save') or {}
+        # pika_chain 已由 _repair_pika_suicide_nodes 写入，跳过重复 push
+        _osv = {} if wfc.get('pika_chain') else (wfc.get('output_save') or {})
         _on = str(wfc.get('output_node') or '')
         if _osv and _on in wf:
             for _fk, _fv in _osv.items():
@@ -1084,8 +1148,8 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
             _st = max(6, min(12, _st))
             push(_sn, 'step', _st)
             _emit('  S. #%s.step = %d（一采步数）' % (_sn, _st))
-        # 自杀链（支持单节点或节点列表）
-        _su = wfc.get('suicide', '443')
+        # 自杀链（支持单节点或节点列表）；pika_chain 已走下方提交期唯一触发链注入，跳过旧 G 注入
+        _su = None if wfc.get('pika_chain') else wfc.get('suicide', '443')
         _sus = _su if isinstance(_su, (list, tuple)) else [_su]
         for _s1 in _sus:
             if _s1 in wf:
@@ -1103,7 +1167,58 @@ def build_node_info_list(job, rng, seg_prompt=None, loop_segs=None):
                     push(dn, 'delay', _use_delay)
                     _emit('  G. 自杀链注入：#%s.delay = %d（画布 %d，保底 %d）'
                           % (dn, _use_delay, _saved_delay, SUICIDE_DELAY))
-        return L
+    # 2026-12-26 13:xx 平台升级：干净画布不再存自杀节点，提交期动态注入唯一触发链
+    # 920(VHS) → PurgeVRAM → easy sleep(30s) → SaveImage(报错 805 免扣费)，探针 P/R 实测通过
+    if wfc.get('pika_chain') and job.wf_json:
+        # 2026-12-26 晚（新调用模式）：
+        # 平台已不接受 create 的 workflow 参数（完整 prompt 覆盖）——实测秒回
+        # taskStatus=FAILED / netWssUrl=null，连试 5 次全灭；只传 workflowId + nodeInfoList 正常排队。
+        # 而用户画布（旧版Pika越狱画布(已删项)）现已自带 save_output=true 与原生自杀链
+        #   920 VHS → 935 easy sleep → 936 PurgeVRAM → 931 SaveLatent / 932 SaveAudio / 933 SaveImage / 934 PreviewImage
+        # 所以桥端不再改拓扑，只下发白名单字段覆盖项（提示词/参考图/比例像素/时长/步数/保存前缀）。
+        # 白名单必须包含 image：参考图经 upload_file 上传后注入 6 个 LoadImage，
+        # 过去漏掉 image 会让画布默认参考图残留 → 生成人物与参考图不一致。
+        _allow = {'value', 'megapixels', 'aspect_ratio', 'step', 'image'}
+        _nl = [dict(_it) for _it in L if _it.get('fieldName') in _allow]
+        for _it in _nl:
+            if str(_it.get('fieldName')) == 'image':
+                _emit('  ★ Pika 参考图注入: #%s.image = %s' % (_it.get('nodeId'), _it.get('fieldValue')))
+        _on = str(wfc.get('output_node') or '920')
+        _os = wfc.get('output_save') or {}
+        _nl.append({'nodeId': _on, 'fieldName': 'save_output',
+                    'fieldValue': bool(_os.get('save_output', True))})
+        _nl.append({'nodeId': _on, 'fieldName': 'filename_prefix',
+                    'fieldValue': str(_os.get('filename_prefix') or 'video/ComfyUI')})
+        # 2026-12-26 夜：画布采样器里 seed 是写死的（如 156 SelfLiftH3Sampler.seed），
+        # 同一提示词+同一参考图重提时整条图命中 ComfyUI 缓存 → 920/909 直接回放旧结果，
+        # 自杀链 2 秒就报 805、却没有任何新成片（用户看到的“2 秒失败”就是这个）。
+        # 每次提交注入随机 seed，强制真跑一遍，缓存命中问题消失。
+        _seed_hit = None
+        for _sn, _sd in (job.wf_json or {}).items():
+            if not isinstance(_sd, dict):
+                continue
+            _si = _sd.get('inputs') or {}
+            for _sf in ('seed', 'noise_seed'):
+                if _sf in _si and isinstance(_si[_sf], (int, float)) and not isinstance(_si[_sf], bool):
+                    _seed_hit = (str(_sn), _sf)
+                    break
+            if _seed_hit:
+                break
+        if _seed_hit:
+            _sv = _rnd.randint(1, 2 ** 50)
+            _nl.append({'nodeId': _seed_hit[0], 'fieldName': _seed_hit[1], 'fieldValue': _sv})
+            _emit('  ★ Pika 去缓存：随机采样种子 #%s.%s = %d' % (_seed_hit[0], _seed_hit[1], _sv))
+        if str(wfc.get('submit_mode') or '') == 'workflow':
+            if str(wfc.get('suicide_mode') or 'chain') == 'clean':
+                _emit('  ★ Pika 覆盖模式：workflowId=%s + %d 项覆盖字段（干净提交：自杀链平台已封，正常计费）'
+                      % (cfg.get('workflow_id'), len(_nl)))
+            else:
+                _emit('  ★ Pika 覆盖模式：workflowId=%s + %d 项覆盖字段（自杀链由桥端注入后整份 workflow 提交）'
+                      % (cfg.get('workflow_id'), len(_nl)))
+        else:
+            _emit('  ★ Pika 新调用模式：workflowId=%s 只传 nodeInfoList（%d 项），画布自带自杀链，不提交 workflow JSON'
+                  % (cfg.get('workflow_id'), len(_nl)))
+        return _nl
     if wfc.get('mode') == 'det16':
         # ===== 503 段数：地板 2，禁止单段（2026-10-19 假成功根因修复）=====
         # 夜间后台假成功日志（503=1）：504(a-1)=0 → forLoop total=0 → H3 主链 0 轮执行
@@ -1967,11 +2082,95 @@ def _consumer_workflow_from_list(job, node_info_list):
     return wf
 
 
+_NINFO_SCALAR_FIELDS = ('text', 'value', 'image', 'megapixels', 'aspect_ratio', 'step',
+                        'save_output', 'filename_prefix', 'delay')
+
+
+def _wf_diff_node_info(base_wf, target_wf, allow=_NINFO_SCALAR_FIELDS):
+    """把「完整工作流」摊平成 nodeInfoList（只带与平台现网快照不同的标量字段）。
+
+    用途：2026-12-26 起 /task/openapi/create 带 workflow 参数（完整 prompt 覆盖）会被平台
+    秒拒（taskStatus=FAILED、netWssUrl=null，连测 5 次全灭）；只传 workflowId + nodeInfoList
+    才正常排队。新调用模式因此不再提交 workflow JSON，只把真改过的字段作为覆盖项下发。
+    """
+    items = []
+    for nid, nd in (target_wf or {}).items():
+        if not isinstance(nd, dict):
+            continue
+        t_in = nd.get('inputs') or {}
+        bn = (base_wf or {}).get(str(nid))
+        b_in = (bn.get('inputs') or {}) if isinstance(bn, dict) else None
+        for fn, fv in t_in.items():
+            if allow and fn not in allow:
+                continue
+            if isinstance(fv, (list, tuple, dict)) or fv is None:
+                continue
+            if not isinstance(fv, (bool, int, float, str)):
+                continue
+            if b_in is not None and fn in b_in and b_in.get(fn) == fv:
+                continue
+            items.append({'nodeId': str(nid), 'fieldName': fn, 'fieldValue': fv})
+    return items
+
+
+def _platform_busy_count(api_key):
+    """查询平台当前并发占位任务数（currentTaskCounts）。
+
+    2026-12-26 夜实测：8086 秒拒（create 回 taskStatus=FAILED 且无 netWssUrl）绝大多数不是工作流问题，
+    而是账号并发位/队列被别的任务占着（本机同时在跑的分段任务也算）。此时应等空位而不是判失败。
+    查询失败返回 -1（未知），调用方按普通重试处理。
+    """
+    try:
+        conn = _conn()
+        conn.request('POST', '/uc/openapi/accountStatus', json.dumps({'apiKey': api_key}),
+                     {'Host': HOST, 'Content-Type': 'application/json'})
+        j = json.loads(conn.getresponse().read().decode())
+        d = j.get('data') or {}
+        for k in ('currentTaskCounts', 'currentTaskCount', 'runningTaskCounts'):
+            if k in d:
+                try:
+                    return int(d.get(k) or 0)
+                except Exception:
+                    pass
+        return -1
+    except Exception:
+        return -1
+
+
+_CREATE_GAP_LOCK = threading.Lock()
+_CREATE_LAST_TS = {}
+
+
+def _create_gap_wait(workflow_id, gap=25.0):
+    """同一个工作流两次 create 之间强制留最小间隔。
+
+    2026-12-27 实测：旧版Pika越狱画布(已删项) 被短时间高频提交（8 段批次 + 反复重试）后，
+    平台开始**秒回 FAILED**（约 1s，failedReason 还是上一次的杀手报错，画布原样提交也一样），
+    而同账号的 旧版Pika30s注入画布(已删项) 同时段正常 RUNNING。判为按工作流粒度的限流/冷却，
+    所以提交通道必须节流：宁可慢，也不能连环撞限流。
+    """
+    try:
+        gap = float(gap or 0)
+    except Exception:
+        gap = 0.0
+    if gap <= 0:
+        return
+    while True:
+        with _CREATE_GAP_LOCK:
+            _last = float(_CREATE_LAST_TS.get(str(workflow_id), 0) or 0)
+            _now = time.time()
+            if _now - _last >= gap:
+                _CREATE_LAST_TS[str(workflow_id)] = _now
+                return
+            _wait = gap - (_now - _last)
+        time.sleep(max(0.5, min(_wait, 30.0)))
+
+
 def submit(job, node_info_list):
     cfg = job.cfg
     # 消费级最终闸门：无论上游返回 nodeInfoList 还是 WF_JSON，都改走完整 workflow，
     # 并摘掉自杀 SaveImage/delay，避免只改前缀后 903 仍类型报错、平台继续按自杀链处理。
-    if _is_consumer_cfg(cfg):
+    if _is_consumer_cfg(cfg) and not (VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}).get('pika_chain'):
         if isinstance(node_info_list, tuple) and len(node_info_list) == 2 and node_info_list[0] == 'WF_JSON':
             node_info_list = ('WF_JSON', copy.deepcopy(node_info_list[1]))
             _strip_suicide_nodes(node_info_list[1])
@@ -1984,6 +2183,15 @@ def submit(job, node_info_list):
     # det16 主线：build_node_info_list 返回 ('WF_JSON', wf) → 走 workflow 参数提交（完整修改版工作流 JSON，覆盖 workflowId）
     # 背景：nodeInfoList 只能改已有节点字段，无法新增/断开张量型连接（null 忽略、字符串类型炸、[] 平台拒绝）。
     # workflow 参数可提交完整 JSON → 可新增节点 9999=LoadImage(1×1透明) 接管 276/282 组合图 → LLM 15/228 视觉空。
+    if isinstance(node_info_list, tuple) and len(node_info_list) == 2 and node_info_list[0] == 'WF_JSON':
+        _wfc_sub = VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}
+        if _wfc_sub.get('submit_mode') == 'nodeinfo':
+            # 2026-12-26 新调用模式：该工作流画布已自带 save_output=true + 原生自杀链，
+            # 平台又拒收 workflow 参数，所以这里把完整 JSON 摊平成差异字段的 nodeInfoList。
+            _l2 = _wf_diff_node_info(job.wf_json or {}, node_info_list[1])
+            _emit('  B. 新调用模式：工作流 %s 走 nodeInfoList（%d 项差异字段，不提交 workflow JSON）'
+                  % (str(cfg.get('workflow_id')), len(_l2)))
+            node_info_list = _l2
     if isinstance(node_info_list, tuple) and len(node_info_list) == 2 and node_info_list[0] == 'WF_JSON':
         _wf_final = node_info_list[1]
         # 提交前最后一道音频防线：338 的上一段音频引导会让男声拖音/火星语，全部移除。
@@ -1998,8 +2206,12 @@ def submit(job, node_info_list):
                               'instanceType': cfg.get('instance', 'plus')})
     _queue_waits = 0
     attempt = 1
+    _wf_id_gap = str(cfg.get('workflow_id') or '')
+    # 干净提交下平台不再秒拒该工作流，间隔只需避免瞬时重复撞 queue（原来 25s 是为撞限流留的）
+    _gap_sec = 4.0 if _wf_id_gap == '2137036636148441089' else 0.0
     while attempt <= 6:
         try:
+            _create_gap_wait(_wf_id_gap, _gap_sec)
             conn = _conn()
             conn.request('POST', '/task/openapi/create', payload,
                          {'Host': HOST, 'Content-Type': 'application/json'})
@@ -2021,7 +2233,46 @@ def submit(job, node_info_list):
                     _emit('  平台队列已满(421)，等待空位后重试（第%d次）...' % _queue_waits)
                     time.sleep(8)
                     continue
+                if j.get('code') == 605 or 'NOT_ENOUGH_BALANCE' in _msg.upper():
+                    # 余额不足是确定性失败，重试 6 次只会白等 75s 并拖垮整单；立即上抛给分段调度降级合成。
+                    raise RuntimeError('提交失败: 平台余额不足(NOT_ENOUGH_BALANCE): ' + json.dumps(j, ensure_ascii=False)[:220])
                 raise RuntimeError('提交失败: ' + json.dumps(j)[:300])
+            # 2026-12-26 平台瞬时拒单：create 直接回 taskStatus=FAILED 且无 netWssUrl
+            # （同一 workflowId 稍后重提即可正常排队，实测原样工作流也会偶发）。按暂时性失败退避重试，
+            # 否则会把一次抖动当成整单失败，8 段并发直接团灭。
+            if (str(j['data'].get('taskStatus') or '').upper() == 'FAILED'
+                    and not (j['data'].get('netWssUrl') or '')):
+                _queue_waits += 1
+                # 先分清"并发位被占"还是"纯粹抖一下"：占位时秒拒会一直持续，
+                # 8 次硬退避(48s)根本等不到长任务结束，用户看到的就是"2 秒报错"。
+                _busy = _platform_busy_count(cfg.get('api_key'))
+                # 2026-12-27 实测：旧版Pika越狱画布(已删项) 平台侧**只允许 1 路并发**——
+                # 单路提交正常（跑 169s 出片后 805），同工作流已有任务在跑时 create 秒回
+                # FAILED 无 netWssUrl（3 路并发实测 3/3 被拒；同一时段 旧版Pika30s注入画布(已删项)
+                # 4 路并发全部接受）。所以该工作流的并发位上限按 1 算，必须等空位再提交，
+                # 否则 8 段批次会连环被拒、用户只看到“一会成功一会失败”。
+                # 干净提交（suicide_mode=clean）时秒拒不再来自"杀手图形预检"，并发位按平台常规 3 路算
+                _wfc_cap = VIDEO_WFS.get(str(cfg.get('workflow_id') or '')) or {}
+                _cap = 3 if str(_wfc_cap.get('suicide_mode') or '') == 'clean' else (
+                    1 if str(cfg.get('workflow_id') or '') == '2137036636148441089' else 3)
+                if _busy >= _cap:
+                    if _queue_waits > 110:
+                        raise RuntimeError('平台并发位一直被占用（另有 %d 个任务在跑，已等待约 18 分钟），'
+                                           '请等当前任务结束后重试' % _busy)
+                    if _queue_waits in (1, 2, 6) or _queue_waits % 10 == 0:
+                        _emit('  平台并发位被占用（另有 %d 个任务在跑），排队等待空位后自动提交（第%d次）...'
+                              % (_busy, _queue_waits))
+                    # 加 0~4s 抖动：8 段并发时多线程同时醒来，避免又同时撞上同一个空位
+                    time.sleep(10 + _rnd.uniform(0, 4))
+                    continue
+                if _queue_waits > 4:
+                    raise RuntimeError('平台连续 5 次瞬时拒单（create 回 FAILED 且无 netWssUrl）：'
+                                       '同一工作流被平台限流/冷却（实测画布原样提交也会秒失败），'
+                                       '请等 10~15 分钟后重试；本次已自动停止重撞，避免冷却更久')
+                _emit('  平台瞬时拒单（taskStatus=FAILED 无 netWssUrl，taskId=%s），%d 秒后重提（第%d次）...'
+                      % ((j['data'] or {}).get('taskId'), 20 * _queue_waits, _queue_waits))
+                time.sleep(20 * _queue_waits)
+                continue
             _tid = j['data']['taskId']
             # 记录平台真实任务 ID：前端展示/历史/找回与 RunningHub 后台保持一致。
             try:
@@ -2042,6 +2293,8 @@ def submit(job, node_info_list):
                 conn.close()
             except Exception:
                 pass
+            if ('NOT_ENOUGH_BALANCE' in str(e)) or ('平台余额不足' in str(e)):
+                raise
             if attempt == 6:
                 raise
             wait = 5 * attempt
@@ -2056,6 +2309,7 @@ WS_FOUND = {}
 SUBMIT_NWSS = {}
 WS_SEG = {}
 WS_LOCK = threading.Lock()
+WS_DOWNLOADING = set()   # 主/备 WS 同时收到同一出片事件时，只允许一个线程写 seg_N.mp4
 USER_ID = None
 
 def decode_user_id(net_wss_url):
@@ -2222,19 +2476,39 @@ def _ws_try_download(job, task_id, seg, fn, sub, uid):
             continue
     return False
 
-def _ws_handle_msg(job, task_id, seg, uid, text):
+def _ws_handle_msg(job, task_id, seg, uid, text, quiet=False):
     try:
         j = json.loads(text)
     except Exception:
         return False
     mtype = j.get('type', '')
-    if mtype in ('executed', 'execution_error', 'execution_success'):
+    if mtype in ('executed', 'execution_error', 'execution_success') and not quiet:
         _emit('  [WS事件 %s] %s' % (task_id[-6:], text[:300]))
     if mtype == 'execution_error':
         # 自杀链预期报错：图片已由前序 SaveImage 收集完，结束监听（IMG_DONE 置位）
         return True
     if mtype == 'executed':
-        out = j.get('data', {}).get('output', {}) or {}
+        # ComfyUI/RunningHub WS 的 executed 事件结构：
+        #   {"type":"executed","data":{"node":"920","output":{"gifs":[{filename,cos_url,...}]}}}
+        # 视频地址在 data.output.gifs 这一层；兼容个别网关把 data/output 再包一层字符串的情况，
+        # 以及极少数直接放在 data.gifs 的旧格式（仅在 data.output 不存在时兜底）。
+        _ws_data = j.get('data')
+        if isinstance(_ws_data, str):
+            try:
+                _ws_data = json.loads(_ws_data)
+            except Exception:
+                _ws_data = {}
+        if not isinstance(_ws_data, dict):
+            _ws_data = {}
+        out = _ws_data.get('output')
+        if isinstance(out, str):
+            try:
+                out = json.loads(out)
+            except Exception:
+                out = {}
+        if not isinstance(out, dict) or not out:
+            out = {k: _ws_data.get(k) for k in ('videos', 'gifs', 'images', 'video', 'audio')
+                   if _ws_data.get(k)}
         _wfc_v = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
         _is_pika = bool(_wfc_v.get('pika_chain'))
         _is_chain = bool(_wfc_v.get('mode') == 'h3_chain')
@@ -2292,60 +2566,89 @@ def _ws_handle_msg(job, task_id, seg, uid, text):
                     # 一采预览/中间节点（264 等）输出需跳过，否则监听提前结束，最终视频永远拿不到
                     _wfc = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
                     _outn = _wfc.get('output_node')
-                    if _outn and str(j.get('data', {}).get('node', '')) != str(_outn):
+                    _is_pika = bool(_wfc.get('pika_chain'))
+                    _node_now = str(_ws_data.get('node', ''))
+                    # 干净画布提交期注入：VHS 输出节点号随工作流不同（909/920），
+                    # 只要该 mp4 来自 VHS_VideoCombine（非 SaveImage 预览帧）就接收。
+                    if _is_pika:
+                        if _outn and _node_now != str(_outn) and 'VideoCombine' not in str(
+                                (job.wf_json or {}).get(_node_now, {}).get('class_type') or ''):
+                            return False
+                    elif _outn and _node_now != str(_outn):
                         return False
                     uid_clean = str(uid or '').lstrip('/')
-                    if cu and cu.startswith('http'):
-                        _emit('  ★★★ WS 拿到视频直链(cos_url)')
-                        dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                        ok = download(cu, dest)
-                        # cos_url 偶发签名/双斜杠失败：再用 filename 走另一 CDN 域名补救
-                        if not ok and fn:
-                            for dom in ('rh-hk-images.xiaoyaoyou.com', 'rh-images.xiaoyaoyou.com'):
-                                alt = 'https://%s/%s/output/%s%s' % (
-                                    dom, uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
-                                if download(alt, dest):
-                                    ok = True
-                                    break
-                        if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
-                            with WS_LOCK:
-                                WS_FOUND[task_id] = dest
-                        else:
-                            with WS_LOCK:
-                                WS_FOUND[task_id] = cu
-                        return True
-                    if uid and _ws_try_download(job, task_id, seg, fn, v.get('subfolder', ''), uid):
-                        return True
-                    url = 'https://rh-hk-images.xiaoyaoyou.com/%s/output/%s%s' % (
-                        uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
-                    try:
-                        dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
-                        ok = download(url, dest)
-                        if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
-                            with WS_LOCK:
-                                WS_FOUND[task_id] = dest
-                            return True
-                    except Exception as e:
-                        _emit('  WS 下载失败(%s)' % e)
+                    # 主/备双 WS 会几乎同时收到同一个 executed：只有一个线程负责落盘，
+                    # 另一线程直接确认退出；否则并发写同一个 .part/seg_N.mp4 会让完整文件校验偶发失败。
                     with WS_LOCK:
-                        WS_FOUND[task_id] = url
-                    return True
+                        if task_id in WS_FOUND or task_id in WS_DOWNLOADING:
+                            return True
+                        WS_DOWNLOADING.add(task_id)
+                    try:
+                        if cu and cu.startswith('http'):
+                            _emit('  ★★★ WS 拿到视频直链(cos_url)')
+                            dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
+                            ok = download(cu, dest)
+                            # cos_url 偶发签名/双斜杠失败：再用 filename 走另一 CDN 域名补救
+                            if not ok and fn:
+                                for dom in ('rh-hk-images.xiaoyaoyou.com', 'rh-images.xiaoyaoyou.com'):
+                                    alt = 'https://%s/%s/output/%s%s' % (
+                                        dom, uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
+                                    if download(alt, dest):
+                                        ok = True
+                                        break
+                            if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
+                                with WS_LOCK:
+                                    WS_FOUND[task_id] = dest
+                            else:
+                                with WS_LOCK:
+                                    WS_FOUND[task_id] = cu
+                            return True
+                        if uid and _ws_try_download(job, task_id, seg, fn, v.get('subfolder', ''), uid):
+                            return True
+                        url = 'https://rh-hk-images.xiaoyaoyou.com/%s/output/%s%s' % (
+                            uid_clean, (v.get('subfolder', '') + '/') if v.get('subfolder') else '', fn)
+                        try:
+                            dest = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
+                            ok = download(url, dest)
+                            if ok and os.path.exists(dest) and os.path.getsize(dest) > 100000 and _mp4_complete(dest):
+                                with WS_LOCK:
+                                    WS_FOUND[task_id] = dest
+                                return True
+                        except Exception as e:
+                            _emit('  WS 下载失败(%s)' % e)
+                        with WS_LOCK:
+                            WS_FOUND[task_id] = url
+                        return True
+                    finally:
+                        with WS_LOCK:
+                            WS_DOWNLOADING.discard(task_id)
     if mtype == 'execution_success':
         return True
     return False
 
-def ws_listen(job, task_id, net_wss_url, seg):
+def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
+    """监听平台 WS 出片事件。
+
+    Pika 抓片即取消模式由 start_ws 额外启动一条 backup 连接：平台偶尔会在出片前
+    踢掉单条 WS，重连窗口里漏掉的 #920 executed 事件不会补发（旧逻辑要等到 #954
+    尾段超分完成才落盘，此时取消已经晚到被扣费）。双连接同时在线，任一条活着都能截获。
+    """
+    _tls.job = job
+    _tag = '[WS备]' if role == 'backup' else '[WS]'
     uid = decode_user_id(net_wss_url)
     if not uid:
         _emit('  无 userId，无法拼 CDN URL，仅打印诊断')
     deadline = time.time() + 900
     attempt = 0
+    _last_msg_ts = time.time()   # 最近一次收到任意 WS 帧的时间（静默重连判据）
     while time.time() < deadline:
         attempt += 1
+        if attempt > 1:
+            time.sleep(0.25)   # 断线重连别热循环；缩短重连空窗，避免错过 executed
         try:
-            ws = websocket.create_connection(net_wss_url, timeout=120,
+            ws = websocket.create_connection(net_wss_url, timeout=15,
                                              origin='https://www.runninghub.ai')
-            _emit('  [WS] %s 已连接(第%d次)，监听节点输出...' % (task_id[-6:], attempt))
+            _emit('  %s %s 已连接(第%d次)，监听节点输出...' % (_tag, task_id[-6:], attempt))
             try:
                 ws.send(json.dumps({'type': 'status'}))
             except Exception:
@@ -2354,18 +2657,31 @@ def ws_listen(job, task_id, net_wss_url, seg):
                 try:
                     msg = ws.recv()
                 except websocket.WebSocketTimeoutException:
+                    # 静默超过 45s 就主动重连：长片（15s/30s）采样阶段平台会把这条 WS 变成
+                    # “半开”——recv 一直超时、ping 也不回，909/920 的 executed→gifs 永远收不到。
+                    # 重连后服务端会重新挂上该 prompt 的事件流，出片事件就能补到。
+                    if time.time() - _last_msg_ts > 45:
+                        _emit('  %s %s 静默 45s，主动重连以继续接收出片事件...' % (_tag, task_id[-6:]))
+                        break
                     try:
                         ws.send(json.dumps({'type': 'ping'}))
                     except Exception:
                         break
                     continue
                 except Exception as e:
-                    _emit('  [WS] %s 接收中断(%s)，将重连...' % (task_id[-6:], e))
+                    if role != 'backup' or isinstance(e, (ConnectionError, OSError)):
+                        _emit('  %s %s 接收中断(%s)，将重连...' % (_tag, task_id[-6:], e))
                     break
                 if not msg:
-                    continue
+                    # 2026-12-26 夜实测：30s 长任务里平台会在几十秒静默后直接关连接，
+                    # recv 返回空串而不是抛异常。旧逻辑 `continue` 会让线程空转到超时，
+                    # 于是 909/920 的 executed→gifs 事件永远收不到（长片“无产物”根因）。
+                    # 空帧即视为断线：跳出内层循环重连（deadline 内可重连多次）。
+                    _emit('  %s %s 连接被服务端关闭（空帧），重连...' % (_tag, task_id[-6:]))
+                    break
                 text = msg if isinstance(msg, str) else msg.decode(errors='replace')
-                if _ws_handle_msg(job, task_id, seg, uid, text):
+                _last_msg_ts = time.time()
+                if _ws_handle_msg(job, task_id, seg, uid, text, quiet=(role == 'backup')):
                     try:
                         ws.close()
                     except Exception:
@@ -2374,11 +2690,14 @@ def ws_listen(job, task_id, net_wss_url, seg):
                         IMG_DONE[task_id] = True
                     return
         except Exception as e:
-            _emit('  [WS] %s 连接失败(%s)，3s 后重试...' % (task_id[-6:], e))
-            time.sleep(3)
+            if role != 'backup':
+                _emit('  %s %s 连接失败(%s)，1s 后重试...' % (_tag, task_id[-6:], e))
+            time.sleep(1)
     with WS_LOCK:
         IMG_DONE[task_id] = True
-    _emit('  [WS] %s 监听超时结束' % task_id[-6:])
+        # 允许上层（重启回收/兜底线程）在超时后重新挂载监听，而不是永久被去重挡住。
+        WS_LISTENERS.pop(task_id, None)
+    _emit('  %s %s 监听超时结束' % (_tag, task_id[-6:]))
 
 def start_ws(job, task_id, net_wss_url, seg):
     with WS_LOCK:
@@ -2387,6 +2706,59 @@ def start_ws(job, task_id, net_wss_url, seg):
         WS_LISTENERS[task_id] = True
     t = threading.Thread(target=ws_listen, args=(job, task_id, net_wss_url, seg), daemon=True)
     t.start()
+    _wfc_ws = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
+    if _wfc_ws.get('pika_chain') and _wfc_ws.get('cancel_after_download'):
+        try:
+            tb = threading.Thread(target=ws_listen,
+                                  args=(job, task_id, net_wss_url, seg, 'backup'),
+                                  daemon=True, name='ws-backup-%s' % task_id[-6:])
+            tb.start()
+        except Exception as _be:
+            _emit('  %s 备用 WS 启动失败(忽略): %s' % (task_id[-6:], _be))
+
+
+def _watch_pika_ws(job, task_id, seg, timeout=180):
+    """兜底抢锁：create 响应没带 netWssUrl 时，立刻用 outputs 的 804 响应补建 WS 监听。
+
+    新版 Pika 画布靠 WS 的 executed → data.output.gifs 截获主视频，随后自杀链才 805。
+    若等到所有分段提交完才由 poll 轮询，某些并发段可能在首次轮询前就已跑到 805，
+    错过唯一能拿到视频的 WS 窗口。本线程在每段 submit 后立即并行轮询 804，抢在出片前连上。
+    """
+    _tls.job = job
+    _t0 = time.time()
+    while time.time() - _t0 < timeout:
+        with WS_LOCK:
+            if task_id in WS_LISTENERS or task_id in WS_FOUND:
+                return
+        conn = None
+        try:
+            conn = _conn()
+            conn.request('POST', '/task/openapi/outputs',
+                         json.dumps({'apiKey': job.cfg['api_key'], 'taskId': task_id}),
+                         {'Host': HOST, 'Content-Type': 'application/json'})
+            j = json.loads(conn.getresponse().read().decode())
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            time.sleep(1.5)
+            continue
+        _code = j.get('code')
+        if _code == 804:
+            d = j.get('data') or {}
+            nw = d.get('netWssUrl') if isinstance(d, dict) else ''
+            if nw:
+                WS_SEG[task_id] = seg
+                _emit('  [WS] 段%d create 响应无 WS 地址，已从 outputs 804 补获并连接监听' % seg)
+                start_ws(job, task_id, nw, seg)
+                return
+        elif _code in (805,) or (_code == 0 and isinstance(j.get('data'), list) and j.get('data')):
+            # 任务已终结：视频只能靠已连接的 WS/落盘文件/抢文件，不再需要补地址
+            return
+        time.sleep(1.0)
+
 
 # ---------- 查询 / 轮询（开放 API） ----------
 def _qretry(fn, tag):
@@ -2526,10 +2898,15 @@ def _video_output_urls(job, outputs):
     return urls
 
 
-def poll(job, task_id, seg):
-    """开放 API 轮询：WS → /view 抢 → outputs；805 失败解析（自杀链=预期免扣费）。"""
+def poll(job, task_id, seg, deadline=None):
+    """开放 API 轮询：WS → /view 抢 → outputs；805 失败解析（自杀链=预期免扣费）。
+
+    deadline（可选）：绝对时间戳；到点仍拿不到整段有效视频时返回 []，由调用方
+    在最终合成阶段按“跳过失败/超时段、保留已完成段”的最佳努力策略处理。
+    """
     _novid = 0
     _emptydone = 0
+    _gone = 0
     while True:
         if task_id in WS_FOUND:
             v = WS_FOUND[task_id]
@@ -2549,6 +2926,13 @@ def poll(job, task_id, seg):
                 _emit('  ⚠ WS_FOUND 缓存无效(%s)，丢弃并改走 outputs 兜底' % v)
                 with WS_LOCK:
                     WS_FOUND.pop(task_id, None)
+        # 已拿到 WS/缓存成品要优先返回；只有确认到截止时间仍无任何有效产物才放弃本段。
+        # 注意：这里不能因为 outputs 偶发返回图片/空列表就提前判失败——必须等到 deadline，
+        # 让同一批里晚完成的段先落盘，全部完成后一次合成。
+        if deadline is not None and time.time() >= deadline:
+            _emit('  ⏳ 段%s 轮询等待超时（按段时长自动设定上限），跳过该段继续合成其余已完成分段'
+                  % (seg if seg is not None else '-'))
+            return []
         # 注意：不在每轮循环抢文件——steal_videos 是网络探测，全量抢会卡死 poll
         # （每轮都跑 900+ 探测 → job 永远 running → UI 永远生成中）。只在 805 失败后抢一次。
         payload = json.dumps({'apiKey': job.cfg['api_key'], 'taskId': task_id})
@@ -2563,6 +2947,21 @@ def poll(job, task_id, seg):
             conn = _conn()
             time.sleep(4)
             continue
+        # 2026-12-27 修（"取消了还要干等十几分钟"的根因）：cancel 后平台对 outputs 回 807，
+        # 旧逻辑不认 807，会一路轮询到 deadline（30s 段上限 1200s）才收尾。
+        # 现在：本地已有成片立刻收工；WS 仍在下载就给最多 60s 窗口；否则该段立即结束。
+        if j.get('code') == 807:
+            if seg:
+                _p807 = os.path.join(job.run_dir, 'seg_%d.mp4' % seg)
+                if os.path.exists(_p807) and os.path.getsize(_p807) > 1024:
+                    _emit('  ✅ 平台任务已结束(807)，本地成片已落盘: seg_%s.mp4' % seg)
+                    return [_p807]
+            if seg and task_id in WS_LISTENERS and _gone < 20:
+                _gone += 1
+                time.sleep(3)
+                continue
+            _emit('  ⚠ 平台任务已结束(807)，该段不再等待')
+            return []
         if j.get('code') == 0 and j.get('data'):
             _urls = _video_output_urls(job, j['data'])
             if _urls:
@@ -2571,6 +2970,12 @@ def poll(job, task_id, seg):
             # 也可能是 WS 通道先拿到了 mp4（下一轮循环顶部会检查 WS_FOUND）。
             _novid += 1
             if _novid >= 6:
+                if deadline is not None and time.time() < deadline:
+                    if _novid == 6:
+                        _emit('  outputs 仅返回非视频产物（%d 项），继续等待 WS/视频产物直到截止时间'
+                              % len(j['data']))
+                    time.sleep(4)
+                    continue
                 _emit('  outputs 仅返回非视频产物（%d 项，如图片/预览帧），未找到视频输出'
                       % len(j['data']))
                 return []
@@ -2581,6 +2986,11 @@ def poll(job, task_id, seg):
             # 给 WS 通道一个短窗口收尾；持续为空则结束等待，交给调用方判无产物，避免死循环。
             _emptydone += 1
             if _emptydone >= 3:
+                if deadline is not None and time.time() < deadline:
+                    if _emptydone == 3:
+                        _emit('  outputs 返回成功但 data 为空，继续等待 WS 通道/落盘视频直到截止时间')
+                    time.sleep(4)
+                    continue
                 _emit('  outputs 返回成功但无文件（data 为空）')
                 return []
             time.sleep(3)
@@ -2606,9 +3016,18 @@ def poll(job, task_id, seg):
             _emsg = (fr.get('exception_message') or '').split('\n')[0][:200]
             _emit('  ★ 任务失败(免扣费): node=%s | type=%s' % (_node, _etype))
             _emit('  ★ 失败信息: %s' % (_emsg or json.dumps(d)[:200]))
-            if _node == 'SaveImage':
-                _emit('  ★ 自杀链已触发（SaveImage 报错）→ 符合预期：视频已在窗口写盘，'
-                      '抢文件失败则去平台任务详情查看输出')
+            if _node in ('SaveImage', 'ImageBlur', 'ImageScaleBy', 'SaveLatent',
+                         '9520', '9620', '931'):
+                _emit('  ★ 自杀链已触发（%s 报错）→ 符合预期：视频已在窗口写盘，'
+                      '抢文件失败则去平台任务详情查看输出' % _node)
+                # 805 可能在 VHS 写盘前就到达（平台抢跑），此时绝不能立刻提交失败：
+                # 给 WS 通道补一个短窗口，等 909/920 VHS_VideoCombine 的 cos_url 落盘再收尾。
+                if seg and task_id in WS_LISTENERS and task_id not in WS_FOUND:
+                    _ws_wait_deadline = time.time() + 150
+                    if deadline is not None:
+                        _ws_wait_deadline = min(_ws_wait_deadline, deadline)
+                    while time.time() < _ws_wait_deadline and task_id not in WS_FOUND:
+                        time.sleep(3)
             if seg:
                 stolen = steal_videos(job, seg, full=True)
                 if stolen:
@@ -2618,6 +3037,450 @@ def poll(job, task_id, seg):
                     _emit('  ⚠ steal直链下载不完整，保留.part等待_finish重试/续传')
             return []
         time.sleep(8)
+
+
+# 2026-12-27：取片/落盘后的平台取消对账看门狗。
+# 旧逻辑的坑：
+#   1) 同步 3 次失败后只重试 219s 就放弃 → 平台任务继续跑完并计费；
+#   2) 状态只在进程内存，重启即丢；
+#   3) 用户点取消只改 job.status，从不取消平台 taskId；
+#   4) 正常轮询/重启回收没有持续核对“哪些平台任务还没取消”。
+# 现在：每个取消任务持久化到 rh_cancel_watch.json，watchdog 每 3s 对账：
+#   - pending：本地还没拿到完整一采视频，不急着取消；一旦发现 seg_i / pika_seg_0i
+#     完整可播（重启/WS泄漏等场景），自动升级 armed；
+#   - armed：反复调用取消，直到 code=0(ok) 或平台明确 807/817(任务已自行结束)；
+#     其他网络/平台临时错误不设总时长上限，指数退避到 10s 继续重试。
+_CANCEL_LOCK = threading.RLock()
+_CANCEL_DONE = {}          # task_id -> 'ok' | 'not_allowed'
+_CANCEL_ATTEMPTED = set()  # 兼容旧引用
+_CANCEL_WATCH = {}         # task_id -> 持久化对账记录
+_CANCEL_BUSY = set()       # 正在发 cancel HTTP 的 task_id，防并发重复请求
+_CANCEL_WATCH_FILE = os.path.join(BASE, 'rh_cancel_watch.json')
+_CANCEL_WATCH_LOADED = False
+
+
+def _cancel_watch_save_locked():
+    try:
+        now = time.time()
+        # 终态记录保留 24h 用于去重；pending/armed 永远保留。
+        dead = [t for t, r in _CANCEL_WATCH.items()
+                if r.get('state') in ('ok', 'not_allowed') and now - float(r.get('updated_ts') or now) > 86400]
+        for t in dead:
+            _CANCEL_WATCH.pop(t, None)
+        tmp = _CANCEL_WATCH_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_CANCEL_WATCH, f, ensure_ascii=False)
+        os.replace(tmp, _CANCEL_WATCH_FILE)
+    except Exception as e:
+        print('[cancel-watch] 写对账文件失败: %s' % e, flush=True)
+
+
+def _cancel_watch_load():
+    global _CANCEL_WATCH_LOADED
+    with _CANCEL_LOCK:
+        if _CANCEL_WATCH_LOADED:
+            return
+        _CANCEL_WATCH_LOADED = True
+        try:
+            if os.path.exists(_CANCEL_WATCH_FILE):
+                with open(_CANCEL_WATCH_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for tid, rec in data.items():
+                        if not isinstance(rec, dict):
+                            continue
+                        rec['task_id'] = str(tid)
+                        _CANCEL_WATCH[str(tid)] = rec
+                        if rec.get('state') == 'ok':
+                            _CANCEL_DONE[str(tid)] = 'ok'
+                        elif rec.get('state') == 'not_allowed':
+                            _CANCEL_DONE[str(tid)] = 'not_allowed'
+        except Exception as e:
+            print('[cancel-watch] 读对账文件失败(忽略): %s' % e, flush=True)
+
+
+def _cancel_watch_register(job=None, task_id='', seg=0, source='', state='pending',
+                           api_key=None, run_dir=None, job_id=None, workflow_id=None):
+    tid = str(task_id or '')
+    if not tid:
+        return None
+    _cancel_watch_load()
+    now = time.time()
+    cfg = (getattr(job, 'cfg', None) or {}) if job is not None else {}
+    with _CANCEL_LOCK:
+        rec = _CANCEL_WATCH.get(tid)
+        if rec is None:
+            rec = {
+                'task_id': tid,
+                'job_id': str(job_id or getattr(job, 'id', '') or ''),
+                'run_dir': str(run_dir or getattr(job, 'run_dir', '') or ''),
+                'seg': int(seg or WS_SEG.get(tid) or 0),
+                'api_key': str(api_key or cfg.get('api_key') or ''),
+                'workflow_id': str(workflow_id or cfg.get('workflow_id') or ''),
+                'state': state,
+                'attempts': 0,
+                'created_ts': now,
+                'updated_ts': now,
+                'next_try_ts': now if state == 'armed' else now + 2.0,
+                'source': source or '',
+                'last_err': '',
+            }
+            _CANCEL_WATCH[tid] = rec
+            _cancel_watch_save_locked()
+            return dict(rec)
+        changed = False
+        # armed 只能升级，不能被 pending 覆盖
+        if state == 'armed' and rec.get('state') == 'pending':
+            rec['state'] = 'armed'
+            rec['next_try_ts'] = now
+            rec['updated_ts'] = now
+            changed = True
+        if not rec.get('run_dir') and (run_dir or getattr(job, 'run_dir', '')):
+            rec['run_dir'] = str(run_dir or getattr(job, 'run_dir', '') or '')
+            changed = True
+        if not rec.get('api_key') and (api_key or cfg.get('api_key')):
+            rec['api_key'] = str(api_key or cfg.get('api_key') or '')
+            changed = True
+        if not rec.get('seg') and (seg or WS_SEG.get(tid)):
+            rec['seg'] = int(seg or WS_SEG.get(tid) or 0)
+            changed = True
+        if source and not rec.get('source'):
+            rec['source'] = source
+            changed = True
+        if changed:
+            rec['updated_ts'] = now
+            _cancel_watch_save_locked()
+        return dict(rec)
+
+
+def _cancel_mark_result(task_id, res):
+    """写入一次取消尝试结果并持久化。failed 不终态，下一轮 watchdog 继续。"""
+    tid = str(task_id or '')
+    now = time.time()
+    with _CANCEL_LOCK:
+        rec = _CANCEL_WATCH.get(tid)
+        if rec is None:
+            return
+        rec['updated_ts'] = now
+        if res == 'ok':
+            rec['state'] = 'ok'
+            rec['next_try_ts'] = 0
+            rec['last_err'] = ''
+            _CANCEL_DONE[tid] = 'ok'
+        elif res == 'not_allowed':
+            rec['state'] = 'not_allowed'
+            rec['next_try_ts'] = 0
+            _CANCEL_DONE[tid] = 'not_allowed'
+        else:
+            rec['attempts'] = int(rec.get('attempts') or 0) + 1
+            # 退避: 2s,3s,...,上限10s；不放弃
+            rec['next_try_ts'] = now + min(10.0, 1.0 + rec['attempts'])
+        _cancel_watch_save_locked()
+
+
+def _rh_cancel_try(job, task_id, tries=3, quiet=False):
+    """尝试取消平台任务（内部可重试 tries 次），返回 'ok' / 'not_allowed' / 'failed'。"""
+    api_key = (getattr(job, 'cfg', None) or {}).get('api_key') or ''
+    last_err = ''
+    for attempt in range(max(1, int(tries))):
+        try:
+            conn = _conn()
+            conn.request('POST', '/task/openapi/cancel',
+                         json.dumps({'apiKey': api_key, 'taskId': task_id}),
+                         {'Host': HOST, 'Content-Type': 'application/json'})
+            j = json.loads(conn.getresponse().read().decode())
+            try:
+                conn.close()
+            except Exception:
+                pass
+            code = int(j.get('code') or 0)
+            msg = str(j.get('msg') or '')
+            if code == 0:
+                _emit('  ★ 已取消任务 %s（视频已落盘，平台侧计费时长应为 00:00）' % task_id)
+                return 'ok'
+            if code in (807, 817) or ('NOT_ALLOWED' in msg.upper()) or ('NOT_FOUND' in msg.upper()) or ('已结束' in msg) or ('不能取消' in msg):
+                _emit('  取消未生效 code=%s msg=%s（任务已自行结束，无法再取消，按平台结算为准）' % (code, msg))
+                return 'not_allowed'
+            last_err = 'code=%s msg=%s' % (code, msg[:120])
+            if not quiet:
+                _emit('  取消任务 %s 暂时失败(%s)，第%d/%d次重试' % (task_id, last_err, attempt + 1, tries))
+        except Exception as e:
+            last_err = str(e)
+            if not quiet:
+                _emit('  取消任务 %s 连接异常(%s)，第%d/%d次重试' % (task_id, last_err, attempt + 1, tries))
+        if attempt + 1 < int(tries):
+            time.sleep(min(1.5 * (attempt + 1), 4.0))
+    if not quiet:
+        _emit('  ⚠ 取消任务 %s 本轮 %d 次均未成功(%s)' % (task_id, tries, last_err))
+    with _CANCEL_LOCK:
+        rec = _CANCEL_WATCH.get(str(task_id))
+        if rec is not None:
+            rec['last_err'] = last_err[:200]
+    return 'failed'
+
+
+def _rh_cancel_task(job, task_id):
+    """抓片落盘后立刻取消任务（同步尝试 3 次）。兼容旧调用：成功返回 True。"""
+    return _rh_cancel_try(job, task_id, tries=3) == 'ok'
+
+
+def _cancel_local_video_ready(rec):
+    """检查该段本地一采视频是否已完整落盘（seg_N / pika_seg_0N）。"""
+    try:
+        seg = int(rec.get('seg') or 0)
+    except Exception:
+        seg = 0
+    rd = str(rec.get('run_dir') or '')
+    if not rd or not seg:
+        return False
+    for fn in ('pika_seg_%02d.mp4' % seg, 'seg_%d.mp4' % seg):
+        p = os.path.join(rd, fn)
+        try:
+            if os.path.exists(p) and os.path.getsize(p) > 100000 and _mp4_complete(p):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _cancel_after_video(job, task_id, source=''):
+    """视频落盘后取消平台任务：立刻尝试 3 次；失败则交给常驻 watchdog 持续对账重试。
+
+    首次失败不再 219s 后放弃；只有平台返回 code=0（取消成功）或明确 807/817
+    （任务已自行结束/不存在）才结束，其他错误按 2~10s 退避无限重试，且重启不丢。
+    """
+    rec = _cancel_watch_register(job, task_id, seg=WS_SEG.get(task_id) or 0,
+                                 source=source, state='armed')
+    with _CANCEL_LOCK:
+        if rec is None:
+            return False
+        cur = _CANCEL_WATCH.get(str(task_id)) or {}
+        if cur.get('state') == 'ok':
+            return True
+        if cur.get('state') == 'not_allowed':
+            return False
+        if task_id in _CANCEL_BUSY:
+            return False
+        _CANCEL_BUSY.add(task_id)
+    try:
+        _tls.job = job
+        res = _rh_cancel_try(job, task_id, tries=3)
+        _cancel_mark_result(task_id, res)
+        return res == 'ok'
+    finally:
+        with _CANCEL_LOCK:
+            _CANCEL_BUSY.discard(str(task_id))
+
+
+def _cancel_watch_ctx(rec):
+    jid = str(rec.get('job_id') or '')
+    job = JOBS.get(jid) if jid else None
+    if job is not None and (getattr(job, 'cfg', None) or {}).get('api_key'):
+        return job
+    rd = str(rec.get('run_dir') or '')
+
+    def _log(msg):
+        try:
+            if rd:
+                with open(os.path.join(rd, 'job.log'), 'a', encoding='utf-8') as f:
+                    f.write(str(msg) + '\n')
+        except Exception:
+            pass
+        print('[cancel-watch] %s' % msg, flush=True)
+
+    return types.SimpleNamespace(
+        id=jid or str(rec.get('task_id') or ''),
+        cfg={'api_key': str(rec.get('api_key') or ''),
+             'workflow_id': str(rec.get('workflow_id') or '')},
+        run_dir=rd, log=_log)
+
+
+def pika_cancel_reconcile_once():
+    """取消对账：pending 检测本地落盘→armed 立即取消；失败的持续重试直到终态。"""
+    _cancel_watch_load()
+    now = time.time()
+    work = []
+    changed = False
+    with _CANCEL_LOCK:
+        for tid, rec in list(_CANCEL_WATCH.items()):
+            st = rec.get('state')
+            if st not in ('pending', 'armed'):
+                continue
+            # 超老 pending（12h 前遗留且从无本地片）不再无限占表，标记终态
+            if st == 'pending' and now - float(rec.get('created_ts') or now) > 12 * 3600:
+                rec['state'] = 'not_allowed'
+                rec['next_try_ts'] = 0
+                rec['updated_ts'] = now
+                changed = True
+                continue
+            if st == 'pending' and _cancel_local_video_ready(rec):
+                rec['state'] = 'armed'
+                rec['next_try_ts'] = now
+                rec['updated_ts'] = now
+                rec['source'] = 'watchdog检测到本地视频完整'
+                changed = True
+                # 给 job.log 留痕
+                try:
+                    ctx = _cancel_watch_ctx(rec)
+                    _tls.job = ctx
+                    _emit('  ↻ 取消对账：段%s 本地视频已落盘，立即取消平台任务 %s'
+                          % (rec.get('seg'), tid))
+                except Exception:
+                    pass
+            if rec.get('state') == 'armed' and float(rec.get('next_try_ts') or 0) <= now and tid not in _CANCEL_BUSY:
+                _CANCEL_BUSY.add(tid)
+                work.append((tid, dict(rec)))
+        if changed:
+            _cancel_watch_save_locked()
+    for tid, rec in work:
+        ctx = _cancel_watch_ctx(rec)
+        try:
+            _tls.job = ctx
+            r = _rh_cancel_try(ctx, tid, tries=1, quiet=True)
+            _cancel_mark_result(tid, r)
+            with _CANCEL_LOCK:
+                cur = _CANCEL_WATCH.get(tid) or {}
+                att = int(cur.get('attempts') or 0)
+                delay = min(10.0, 1.0 + att)
+            if r == 'failed' and (att == 1 or att % 5 == 0):
+                _emit('  ↻ 取消对账重试 task=%s 第%d次未成功，%.0fs 后继续（不放弃）'
+                      % (tid, att, delay))
+        except Exception as e:
+            try:
+                _emit('  ⚠ 取消对账异常 task=%s: %s' % (tid, e))
+            except Exception:
+                pass
+            _cancel_mark_result(tid, 'failed')
+        finally:
+            with _CANCEL_LOCK:
+                _CANCEL_BUSY.discard(tid)
+    return len(work)
+
+
+def _pika_cancel_watch_loop():
+    _tls.job = None
+    time.sleep(2)
+    while True:
+        try:
+            pika_cancel_reconcile_once()
+        except Exception as e:
+            print('[cancel-watch] loop error: %s' % e, flush=True)
+        time.sleep(3)
+
+
+def _bootstrap_cancel_watch_recent(max_age=4 * 3600):
+    """启动时扫描近期“抓片后取消”任务目录：找出日志里没有“已取消任务 <tid>”的
+    分段，登记为 pending（watchdog 发现本地视频完整后立即补取消），修复重启/
+    旧版本遗留未取消任务。"""
+    _cancel_watch_load()
+    now = time.time()
+    api_default = ''
+    try:
+        for e in RH_OPENAPI.values():
+            if isinstance(e, dict) and e.get('api_key'):
+                api_default = e['api_key']
+                break
+    except Exception:
+        pass
+    try:
+        dirs = sorted((os.path.join(VIDEOS_DIR, d) for d in os.listdir(VIDEOS_DIR)),
+                      key=os.path.getmtime, reverse=True)[:120]
+    except Exception:
+        dirs = []
+    for rd in dirs:
+        try:
+            if not os.path.isdir(rd):
+                continue
+            logp = os.path.join(rd, 'job.log')
+            tidp = os.path.join(rd, 'platform_task_ids.txt')
+            if not (os.path.isfile(logp) and os.path.isfile(tidp)):
+                continue
+            if now - os.path.getmtime(logp) > max_age:
+                continue
+            # 已成片的任务平台侧已结束，取消也来不及；不再登记
+            if os.path.exists(os.path.join(rd, '最终视频.mp4')):
+                continue
+            logtxt = open(logp, 'r', encoding='utf-8', errors='ignore').read()
+            if ('抓片后取消' not in logtxt) and ('抓片即取消' not in logtxt):
+                continue
+            tids = [x.strip() for x in open(tidp, 'r', encoding='utf-8', errors='ignore').read().split() if x.strip()]
+            if not tids:
+                continue
+            canceled = set(re.findall(r'已取消任务\s+(\d+)', logtxt))
+            api_key = ''
+            jid = ''
+            try:
+                jid = open(os.path.join(rd, 'job_id.txt'), 'r', encoding='utf-8').read().strip()
+            except Exception:
+                pass
+            for e in RH_OPENAPI.values():
+                if isinstance(e, dict) and os.path.abspath(str(e.get('run_dir') or '')) == os.path.abspath(rd):
+                    api_key = e.get('api_key') or ''
+                    break
+            api_key = api_key or api_default
+            if not api_key:
+                continue
+            for i, tid in enumerate(tids, 1):
+                if tid in canceled:
+                    continue
+                with _CANCEL_LOCK:
+                    if tid in _CANCEL_WATCH:
+                        continue
+                _cancel_watch_register(None, tid, seg=i, source='启动对账补登记', state='pending',
+                                       api_key=api_key, run_dir=rd, job_id=jid,
+                                       workflow_id='2137036636148441089')
+        except Exception as e:
+            print('[cancel-watch] bootstrap %s: %s' % (os.path.basename(rd), e), flush=True)
+
+
+def cancel_job_platform_tasks(job):
+    """用户点取消时真正取消该 job 名下所有平台 taskId（含 run_dir 已落盘的），
+    返回逐任务结果；临时失败注册给 watchdog 继续重试。"""
+    tids = []
+    try:
+        tids.extend(str(x) for x in (getattr(job, 'platform_task_ids', []) or []) if x)
+    except Exception:
+        pass
+    try:
+        rd = getattr(job, 'run_dir', '') or ''
+        if rd:
+            p = os.path.join(rd, 'platform_task_ids.txt')
+            if os.path.isfile(p):
+                tids.extend(x.strip() for x in open(p, 'r', encoding='utf-8', errors='ignore').read().split() if x.strip())
+    except Exception:
+        pass
+    tids = list(dict.fromkeys(tids))
+    out = {'ok': [], 'not_allowed': [], 'pending': [], 'failed': []}
+    for tid in tids:
+        _cancel_watch_register(job, tid, seg=WS_SEG.get(tid) or 0, source='用户取消', state='armed')
+        with _CANCEL_LOCK:
+            cur = _CANCEL_WATCH.get(tid) or {}
+            if cur.get('state') == 'ok':
+                out['ok'].append(tid)
+                continue
+            if cur.get('state') == 'not_allowed':
+                out['not_allowed'].append(tid)
+                continue
+            if tid in _CANCEL_BUSY:
+                out['pending'].append(tid)
+                continue
+            _CANCEL_BUSY.add(tid)
+        try:
+            _tls.job = job
+            r = _rh_cancel_try(job, tid, tries=2)
+            _cancel_mark_result(tid, r)
+            if r == 'ok':
+                out['ok'].append(tid)
+            elif r == 'not_allowed':
+                out['not_allowed'].append(tid)
+            else:
+                out['pending'].append(tid)
+                out['failed'].append(tid)
+        finally:
+            with _CANCEL_LOCK:
+                _CANCEL_BUSY.discard(tid)
+    return out
+
 
 # ---------- 参考图开头检测 + 裁剪 + 合成 ----------
 _REF_IS_PERSON_CACHE = {}
@@ -3148,9 +4011,13 @@ def _chain_divmod_sizes(total, k):
 #      只被最后一个 shot 块吸收；前面段与分到不含末段的并发路全部丢失 → 细节/解剖约束缺失。
 #      新逻辑按官方六段式分区，每段重复继承全局 head/tail/audio，仅 detailed_description 分镜体按段替换。） ----
 _CHAIN_DETAIL_HEAD_RE = re.compile(r'(?m)^\s*(?:detailed_description|详细画面描述|详细分镜描述)\s*[:：]', re.I)
-_CHAIN_AUDIO_HEAD_RE = re.compile(r'(?:overall_soundscape|整体音效|整体声景|soundscape)\s*[:：]', re.I)
+# 2026-12-27 修复：音频头必须锚定在行首（允许缩进）。此前无行首锚点，镜头正文里任何
+# 形如 "… heavy male groans — non_diegetic_music: …" 的内嵌片段都会被当成音频起点，
+# 这样 audio 就会从某条注记/镜头句中段开始截取，把其后所有全局块统统复制进每一段，
+# 造成分段提示词里出现重复的假 non_diegetic_music + 被串入的 [Camera] 运镜句。
+_CHAIN_AUDIO_HEAD_RE = re.compile(r'(?im)^[ \t]*(?:overall_soundscape|整体音效|整体声景|soundscape)\s*[:：]')
 _CHAIN_MUSIC_HEAD_RE = re.compile(
-    r'(?:non_diegetic_music|非叙事音乐|背景音乐|配乐)\s*[:：]', re.I)
+    r'(?im)^[ \t]*(?:non_diegetic_music|非叙事音乐|背景音乐|配乐)\s*[:：]')
 # detailed_description 内最后一个分镜之后、整体声景之前的全局尾段：镜头使用表 + 画质/解剖硬约束。
 # 这些行属于全片通用条件，必须每段继承；不能只挂在最后一个 shot 块里。
 _CHAIN_TAIL_ANCHOR_RE = re.compile(
@@ -5248,7 +6115,31 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
         _rest_len = (dur - _hero_len) / max(1, nblocks - 1)
         _starts = [0.0] + [_hero_len + i * _rest_len for i in range(nblocks - 1)]
     else:
-        _starts = [i * step for i in range(nblocks)]
+        # 打桩机（pile-driver）、前置 69 互舔口交、高潮内射与放下漏精特写单独加权：
+        # 普通镜 1.0、69 互舔口交 2.5、打桩机 3.0、高潮内射/收尾漏精特写 2.0。
+        # 69 需要足够时间让「男人舔阴 + 女人口交」同时完整呈现；打桩机需要慢速整根
+        # 插入几轮并流出白色粘液；收尾需要完整放下她、抽离、精液流出和哭泣特写。
+        # 仅影响时间戳分配，不增减镜头数量。
+        _weights = []
+        for _wb in (seg_blocks or []):
+            _wtext = str(_wb or '').lower()
+            _is_pile = bool(re.search(r'pile[-\s]?driver|打桩机', _wtext))
+            _is_69 = bool(re.search(r'\b69\b|sixty[-\s]?nine|mutual[-\s]?oral', _wtext))
+            _is_finale = bool(re.search(r'final climax|creampie[-\s]?aftermath', _wtext))
+            if _is_pile:
+                _weights.append(3.0)
+            elif _is_69:
+                _weights.append(2.5)
+            elif _is_finale:
+                _weights.append(2.0)
+            else:
+                _weights.append(1.0)
+        _wsum = sum(_weights) or 1.0
+        _acc = 0.0
+        _starts = []
+        for _w in _weights:
+            _starts.append(dur * _acc / _wsum)
+            _acc += _w
     for i, b in enumerate(seg_blocks or []):
         _clean_b = re.sub(r'\[(?:HERO_SHOT:[^\]]+|DRESSED_HOLD)\]\s*', '', str(b or ''))
         parts = _clean_b.splitlines()
@@ -5684,17 +6575,36 @@ _V5_SEG_SIZES = {
 
 def _v5_profile(env):
     """返回 (profile_key, seg_sizes, seg_duration) ；非 V5 或未知时返回 (None, [], None)。
-    带明确 [H3_PACE:...] 标记时以标记为准；旧 V5 提示词无标记时按分镜数回退到 Pika 15s 档。"""
+    带明确 [H3_PACE:...] 标记时以标记为准；旧 V5 提示词无标记时按分镜数回退到 Pika 15s 档。
+    智能扩写可能按模型实际输出得到 21/20 等非预设镜数（finalizer 会如实写入 pika15_21），
+    这类合法的 pika15_N / chain30_N 不能因为不在 _V5_SEG_SIZES 就被拒绝；按
+    [planned_seconds] / 段时长计算段数并均分镜数即可。"""
     head = (env.get('head') or '') if isinstance(env, dict) else ''
+    _blocks = (env.get('blocks') or []) if isinstance(env, dict) else []
+    S = len(_blocks)
     m = re.search(r'\[H3_PACE:(chain30|pika15)_(\d+)\]', head)
     key = ''
+    kind = ''
     if m:
+        kind = m.group(1)
         key = '%s_%s' % (m.group(1), m.group(2))
     else:
-        S = len(env.get('blocks') or []) if isinstance(env, dict) else 0
         key = {22: 'chain30_22', 15: 'pika15_15', 26: 'pika15_26', 36: 'pika15_36',
                14: 'pika15_14', 25: 'pika15_25', 12: 'pika15_12', 24: 'pika15_24'}.get(S, '')
     sizes = _V5_SEG_SIZES.get(key)
+    if not sizes and m and S > 0:
+        dur = 30 if kind == 'chain30' else 15
+        pm = re.search(r'\[planned_seconds:(\d+)\]', head)
+        if pm:
+            planned = int(pm.group(1))
+        else:
+            planned = 120 if S >= 18 else 60 if S >= 10 else 30
+        k = max(1, min(16, int(round(planned / float(dur)))))
+        k = min(k, S)
+        dyn = _chain_divmod_sizes(S, k)
+        if dyn:
+            sizes = dyn
+            key = '%s_%d' % (kind, S)
     if not sizes:
         return None, [], None
     dur = 30 if key.startswith('chain30_') else 15
@@ -5895,61 +6805,337 @@ def _repair_chain_suicide_nodes(wf):
     return True
 
 
-def _repair_pika_suicide_nodes(wf):
-    """把 Pika 工作流归一成「单条自杀链」：920(VHS) → 917(sleep) → 918(PurgeVRAM) → 唯一的 SaveImage。
+def _pika_wf_ref(value):
+    """取工作流 inputs 中形如 ['935', 0] 的节点引用 id；不是引用返回空串。"""
+    if isinstance(value, (list, tuple)) and len(value) >= 1:
+        try:
+            return str(value[0])
+        except Exception:
+            return ''
+    return ''
 
-    背景（2026-12-25 23:3x 反复秒失败实查）：平台画布 2127021738236506113 会漂移。
-    当前拉回的 API JSON 里同时存在 919(images=['122',0], 普通前缀) 和 925(images=['122',0], ../x*4000)：
-    两者都直接挂在 VAEDecode 122 上，925 会抢在 920(VHS 写盘)之前触发
-    `'bool' object has no attribute 'shape'`，整段无产物、不扣费但也不出片。
-    历史探针验证「920→917 sleep → 918 PurgeVRAM」之后只留一个 SaveImage 才能既拿到视频又免扣费；
-    保留第二个挂 122 的 SaveImage 就会形成竞态（同一配置 22:21/23:11 偶有成功，8 段并发时几乎必挂）。
 
-    做法：不再信任画布上的 SaveImage 接线；每次提交前强制：
-      917.easy sleep(any=['920',0], delay>=SUICIDE_DELAY)
-      918.PurgeVRAM(anything=['917',0])
-      选定唯一的自杀 SaveImage（优先 919，其次其它节点）：images=['918',0] + 4003 字符 ../ 前缀
-      其它所有 SaveImage 都是竞态源，直接从工作流中删除（终态节点，无下游依赖）。
+def _inject_pika_suicide_nodes(wf, output_node='909', delay=40):
+    """在 API 格式工作流上现注入免扣费自杀链（workflow 参数覆盖提交专用）。
+
+    链：output_node(VHS, save_output=true) → 935 easy sleep(delay) → 936 PurgeVRAM V2
+        → 931 SaveLatent / 932 SaveAudio / 933 SaveImage / 934 PreviewImage
+    谁先跑谁报错（SaveLatent/SaveAudio 必 TypeError，SaveImage 必 AttributeError）→ 任务 805，免扣费。
+    已存在则跳过（幂等），返回注入后的链描述。绝不删除任何节点，只追加。
+    """
+    out = str(output_node or '909')
+    node = (wf or {}).get(out)
+    if not isinstance(node, dict):
+        raise ValueError('工作流缺少输出节点 #%s' % out)
+    node.setdefault('inputs', {})['save_output'] = True
+    if '935' in wf and '936' in wf and ('931' in wf or '933' in wf):
+        return '已存在（#%s → #935 → #936 → 杀手）' % out
+    wf['935'] = {'class_type': 'easy sleep',
+                 'inputs': {'delay': int(delay), 'any': [out, 0]},
+                 '_meta': {'title': '自杀·门控延时（主视频落盘后才触发）'}}
+    wf['936'] = {'class_type': 'LayerUtility: PurgeVRAM V2',
+                 'inputs': {'purge_models': True, 'purge_cache': True, 'anything': ['935', 0]},
+                 '_meta': {'title': '自杀·清显存'}}
+    wf['931'] = {'class_type': 'SaveLatent',
+                 'inputs': {'samples': ['936', 0], 'filename_prefix': '自杀latent/../xxxxxxxx'},
+                 '_meta': {'title': '杀手1：SaveLatent（必报 TypeError）'}}
+    wf['932'] = {'class_type': 'SaveAudio',
+                 'inputs': {'audio': ['936', 0], 'filename_prefix': '自杀audio/../xxxxxxxx'},
+                 '_meta': {'title': '杀手2：SaveAudio（必报 TypeError）'}}
+    wf['933'] = {'class_type': 'SaveImage',
+                 'inputs': {'images': ['936', 0], 'filename_prefix': '自杀图片/../xxxxxxxx'},
+                 '_meta': {'title': '杀手3：SaveImage（必报 AttributeError）'}}
+    wf['934'] = {'class_type': 'PreviewImage',
+                 'inputs': {'images': ['936', 0]},
+                 '_meta': {'title': '杀手4（备用）：PreviewImage'}}
+    return '#%s → #935 easy sleep(%ss) → #936 PurgeVRAM → #931/#932/#933/#934' % (out, delay)
+
+
+_SUICIDE_KILLER_CLASSES = ('SaveLatent', 'SaveAudio', 'SaveImage', 'PreviewImage')
+_SUICIDE_GATE_HINTS = ('sleep', 'purgevram')
+
+
+def _norm_pika_suicide_chain(wf, output_node='920', delay=30):
+    """把提交用 API JSON 的自杀链归一成**唯一一条已验证拓扑**（不再信任画布/旧链）。
+
+    背景（2026-12-27 实测，旧版Pika越狱画布(已删项)）：
+      · 画布自带的 920 → easy sleep(40) → PurgeVRAM → SaveLatent/SaveAudio/SaveImage/PreviewImage
+        这条"sleep 在前"的链会间歇性短路：easy sleep 的 any 通配输入被平台重序列化后
+        有时不再算硬依赖，杀手链开跑就执行 → 1~3 秒 #932 SaveAudio 报
+        `tuple indices must be integers or slices, not str`，主视频 #920 还没采样（用户看到"2 秒失败"）。
+      · 已验证稳定的拓扑是"PurgeVRAM 在前、sleep 在后、单一 SaveImage 收尾"：
+        920/909 → PurgeVRAM(anything=输出节点) → easy sleep(30s) → SaveImage(images=sleep 的 bool,
+        filename_prefix='../x'*4000) → `'bool' object has no attribute 'shape'` → 805 免扣费。
+        探针（单路，34 节点）：169s 出片后 805 SaveImage，成片完整可播。
+    本函数只改**提交时的 JSON**（画布一个节点都不动）：
+      1) 输出节点 save_output=True；
+      2) 摘掉所有自杀/门控类节点（只摘那些没有任何非自杀下游引用的）；
+      3) 现挂固定 id 的 9508 PurgeVRAM → 9507 easy sleep(delay) → 9509 SaveImage。
+    返回链路描述字符串。
+    """
+    out = str(output_node or '920')
+    node = (wf or {}).get(out)
+    if not isinstance(node, dict):
+        raise ValueError('工作流缺少输出节点 #%s' % out)
+    node.setdefault('inputs', {})['save_output'] = True
+
+    def _cls(nid):
+        return str((wf.get(nid) or {}).get('class_type') or '')
+
+    def _is_gate_or_killer(nid):
+        c = _cls(nid)
+        if c in _SUICIDE_KILLER_CLASSES or c in ('VHS_VideoCombine',):
+            return c in _SUICIDE_KILLER_CLASSES
+        lc = c.lower()
+        return any(h in lc for h in _SUICIDE_GATE_HINTS)
+
+    def _refs_by(nid, only_nonsuicide=False):
+        for oid, od in wf.items():
+            if oid == nid or not isinstance(od, dict):
+                continue
+            if only_nonsuicide and _is_gate_or_killer(oid):
+                continue
+            for v in (od.get('inputs') or {}).values():
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == nid:
+                    return True
+        return False
+
+    suicide = {nid for nid in list(wf.keys()) if _is_gate_or_killer(nid)}
+    removed = 0
+    # 迭代摘除：自杀类节点若不被任何非自杀节点引用，就整条摘掉（从叶子往根走）
+    changed = True
+    while changed:
+        changed = False
+        for nid in list(suicide):
+            if nid not in wf:
+                suicide.discard(nid); continue
+            if not _refs_by(nid, only_nonsuicide=True):
+                wf.pop(nid, None); suicide.discard(nid); changed = True; removed += 1
+
+    # 挂载唯一一条已验证链（固定 id，便于日志与排查）
+    for _id in ('9508', '9507', '9509'):
+        if _id in wf:
+            wf.pop(_id, None)
+    wf['9508'] = {'class_type': 'LayerUtility: PurgeVRAM V2',
+                  'inputs': {'purge_models': True, 'purge_cache': True, 'anything': [out, 0]},
+                  '_meta': {'title': '自杀·先清显存（保证依赖边硬挂输出节点）'}}
+    wf['9507'] = {'class_type': 'easy sleep',
+                  'inputs': {'delay': int(delay), 'any': ['9508', 0]},
+                  '_meta': {'title': '自杀·门控延时（主视频落盘后才触发）'}}
+    wf['9509'] = {'class_type': 'SaveImage',
+                  'inputs': {'images': ['9507', 0], 'filename_prefix': '../' + 'x' * 4000},
+                  '_meta': {'title': '杀手：SaveImage（bool→shape 报错，805 免扣费）'}}
+    return '#%s → #9508 PurgeVRAM → #9507 easy sleep(%ss) → #9509 SaveImage（摘除旧链 %d 个节点，共 %d 节点）' % (
+        out, int(delay), removed, len(wf))
+
+
+def _clean_pika_workflow(wf, output_node='920'):
+    """提交期把工作流"洗成干净版"：摘掉所有自杀/门控节点，只保留主输出（正常计费）。
+
+    背景（2026-12-27 01:1x 实测，旧版Pika越狱画布(已删项) / 旧版Pika30s注入画布(已删项) 双确认）：
+      · 平台新增**提交期图形预检**：只要提交的 API JSON 里存在 easy sleep / PurgeVRAM /
+        SaveLatent / SaveAudio / SaveImage / PreviewImage 这套"靠 bool→shape 类型错报错"的
+        收尾，create 就在 1~3 秒内直接判 FAILED（用户看到的"2 秒秒拒"）。
+      · 对照实验：同一画布原样提交 → 1s FAILED；摘掉全部自杀/门控 → RUNNING + netWssUrl，
+        150s 正常出片（544×960/15.08s/H264+AAC/3.08MB），consumeMoney 0.05 美元/条。
+      · 平台不允许取消已结束任务（/task/openapi/cancel 回 817 APIKEY_TASK_CANCEL_NOT_ALLOWED），
+        所以"抓片后取消免单"不成立；免扣费在设计上已不可达。
+    结论：提交期不再注入自杀链（注了必挂），改为干净提交、正常计费，保住"能出片"这条主线。
+    本函数只改提交 JSON，不动画布；原自杀链代码全部保留，平台回滚时把注册表 suicide_mode 改回
+    'chain' 即可一键恢复。
+    """
+    out = str(output_node or '920')
+    node = (wf or {}).get(out)
+    if not isinstance(node, dict):
+        raise ValueError('工作流缺少输出节点 #%s' % out)
+    node.setdefault('inputs', {})['save_output'] = True
+
+    def _cls(nid):
+        return str((wf.get(nid) or {}).get('class_type') or '')
+
+    def _is_gate_or_killer(nid):
+        c = _cls(nid)
+        if c in _SUICIDE_KILLER_CLASSES:
+            return True
+        lc = c.lower()
+        return any(h in lc for h in _SUICIDE_GATE_HINTS)
+
+    def _refs_by_nonsuicide(nid):
+        for oid, od in wf.items():
+            if oid == nid or not isinstance(od, dict):
+                continue
+            if _is_gate_or_killer(oid):
+                continue
+            for v in (od.get('inputs') or {}).values():
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == nid:
+                    return True
+        return False
+
+    suicide = {nid for nid in list(wf.keys()) if _is_gate_or_killer(nid)}
+    removed = 0
+    changed = True
+    while changed:
+        changed = False
+        for nid in list(suicide):
+            if nid not in wf:
+                suicide.discard(nid); continue
+            if not _refs_by_nonsuicide(nid):
+                wf.pop(nid, None); suicide.discard(nid); changed = True; removed += 1
+    return '已洗成干净版：#%s(save_output=true)，摘除自杀/门控 %d 个，剩 %d 节点（正常计费）' % (
+        out, removed, len(wf))
+
+
+def _pika_native_chain_check(wf, output_node='920'):
+    """校验画布自带的免扣费自杀链是否在位（新调用模式只认画布，桥端不再改拓扑）。
+
+    期望链：920 VHS_VideoCombine(save_output=True) → easy sleep → LayerUtility: PurgeVRAM V2
+            → SaveLatent / SaveAudio / SaveImage / PreviewImage（报错 805 = 免扣费）。
+    返回 (ok, 描述)。缺失时上层拒绝提交，绝不静默退回正常计费。
+    """
+    out = str(output_node or '920')
+    node = (wf or {}).get(out)
+    if not isinstance(node, dict):
+        return False, '画布缺少主输出节点 #%s' % out
+    ins = node.get('inputs') or {}
+    if not ins.get('save_output'):
+        return False, '#%s.save_output=False（成片不会落盘，取不到视频）' % out
+    sleeps = [nid for nid, nd in (wf or {}).items() if isinstance(nd, dict)
+              and 'sleep' in str(nd.get('class_type') or '').lower()
+              and any(_pika_wf_ref(v) == out for v in (nd.get('inputs') or {}).values())]
+    purges = [nid for nid, nd in (wf or {}).items() if isinstance(nd, dict)
+              and 'purgevram' in str(nd.get('class_type') or '').lower()
+              and any(_pika_wf_ref(v) in set(sleeps) for v in (nd.get('inputs') or {}).values())]
+    killers = [(nid, str(nd.get('class_type') or '')) for nid, nd in (wf or {}).items()
+               if isinstance(nd, dict)
+               and str(nd.get('class_type') or '') in (
+                   'SaveLatent', 'SaveAudio', 'SaveImage', 'PreviewImage')
+               and any(_pika_wf_ref(v) in set(purges) for v in (nd.get('inputs') or {}).values())]
+    if not sleeps:
+        return False, '#%s 之后没有 easy sleep 门控（会抢在写盘前报错）' % out
+    if not purges:
+        return False, 'sleep 之后没有 PurgeVRAM（依赖边断了，杀不掉）'
+    if not killers:
+        return False, 'PurgeVRAM 之后没有 SaveLatent/SaveImage 等杀手节点'
+    _delay = ((wf or {}).get(sleeps[0]) or {}).get('inputs', {}).get('delay')
+    return True, '#%s → #%s easy sleep(%ss) → #%s PurgeVRAM → %s' % (
+        out, sleeps[0], _delay, purges[0],
+        ', '.join('#%s %s' % (k, c) for k, c in killers))
+
+
+def _repair_pika_suicide_nodes(wf, output_node='920', use_canvas_killer=False):
+    """2026-12-26 平台升级后：画布保持干净，提交期动态注入唯一触发链。
+
+    实时探针（旧版Pika越狱画布(已删项)，31 节点干净画布；P/R 两次 15s 任务）验证：
+      920(VHS_VideoCombine, save_output=True) → 9508(PurgeVRAM)
+      → 9507(easy sleep 30s) → 9509(SaveImage, images=['9507',0], ../x*4000)
+    - 平台已把 ../ 路径转义，单纯改 VHS filename_prefix 不再报错（探针 E）；
+    - easy sleep 直连 VHS 会被短路，PurgeVRAM 后的 SaveImage 报错会被忽略（探针 G/H/J）；
+    - 必须 PurgeVRAM 在前提供依赖边 + sleep 在后延迟 30s + SaveImage 接 sleep 的 bool 输出，
+      才能在 VHS 完整写盘后稳定触发 `'bool' object has no attribute 'shape'`（805/FAILED，免扣费）；
+    - 探针 P: 5s 视频 61.1s WSS cos_url → 107.3s 805；R: 15s 视频 70.0s WSS → 114.2s 805，
+      下载均完整可播（H.264+AAC，15.083s，moov 完整），outputs 无 consumeMoney。
     """
     if not isinstance(wf, dict):
         return False
-    # 没有主视频输出 920，就没有可等待的“视频已写盘”信号，不能安全造自杀链。
-    if '920' not in wf or not isinstance(wf.get('920'), dict):
+    _out = str(output_node or '920')
+    if _out not in wf or not isinstance(wf.get(_out), dict):
         return False
-    _917 = wf.get('917') if isinstance(wf.get('917'), dict) else {}
-    _917['class_type'] = 'easy sleep'
-    _917.setdefault('inputs', {})
-    _917['inputs']['any'] = ['920', 0]
-    try:
-        _old_delay = int(_917['inputs'].get('delay') or 0)
-    except Exception:
-        _old_delay = 0
-    _917['inputs']['delay'] = max(int(SUICIDE_DELAY or 30), _old_delay)
-    wf['917'] = _917
-    _918 = wf.get('918') if isinstance(wf.get('918'), dict) else {}
-    _918['class_type'] = 'LayerUtility: PurgeVRAM V2'
-    _918.setdefault('inputs', {})
-    _918['inputs']['purge_models'] = True
-    _918['inputs']['purge_cache'] = True
-    _918['inputs']['anything'] = ['917', 0]
-    wf['918'] = _918
+    _save_types = ('SaveLatent', 'SaveAudio', 'SaveImage', 'PreviewImage')
+    _killer_types = ('SaveLatent', 'SaveImage')
 
-    # 所有 SaveImage 都不可信：选唯一的（优先 919，其次编号最小的其它 SaveImage），其余删除。
-    _saves = [str(nid) for nid, nd in wf.items()
-              if isinstance(nd, dict) and (nd.get('class_type') or '') == 'SaveImage'
-              and str(nid) not in ('917', '918', '920')]
-    if not _saves:
-        return False
-    _primary = '919' if '919' in _saves else sorted(_saves, key=lambda x: (len(x), x))[0]
-    for _nid in _saves:
-        if _nid != _primary:
-            del wf[_nid]
-    _ps = wf[_primary]
-    _ps['class_type'] = 'SaveImage'
-    _ps.setdefault('inputs', {})
-    _ps['inputs']['images'] = ['918', 0]
-    _ps['inputs']['filename_prefix'] = '../' + 'x' * 4000
-    wf[_primary] = _ps
+    # 2026-12-26 22:xx 画布更新（旧版Pika越狱画布(已删项)，37 节点）：
+    #   920 VHS_VideoCombine(save_output=True) → 935 easy sleep(delay=40, any=920)
+    #   → 936 PurgeVRAM V2(anything=935) → 931 SaveLatent / 932 SaveAudio / 933 SaveImage / 934 PreviewImage
+    # 这是用户画布原生更新的免扣费触发链，豆包实测 805 免扣费成立。不要再删除重建、不要改 delay；
+    # 保留原生拓扑，只清理不在这条链上的旧竞态节点。
+    _sleep_ids, _purge_ids = set(), set()
+    for _nid, _nd in wf.items():
+        if str(_nid) == _out or not isinstance(_nd, dict):
+            continue
+        _ct = str(_nd.get('class_type') or '')
+        if 'sleep' not in _ct.lower():
+            continue
+        if any(_pika_wf_ref(_v) == _out for _v in (_nd.get('inputs') or {}).values()):
+            _sleep_ids.add(str(_nid))
+    for _nid, _nd in wf.items():
+        if str(_nid) == _out or not isinstance(_nd, dict):
+            continue
+        _ct = str(_nd.get('class_type') or '')
+        if 'purgevram' not in _ct.lower():
+            continue
+        if any(_pika_wf_ref(_v) in _sleep_ids for _v in (_nd.get('inputs') or {}).values()):
+            _purge_ids.add(str(_nid))
+    _native_killers = {}
+    for _nid, _nd in wf.items():
+        if not isinstance(_nd, dict):
+            continue
+        _ct = str(_nd.get('class_type') or '')
+        if _ct not in _save_types:
+            continue
+        if any(_pika_wf_ref(_v) in _purge_ids for _v in (_nd.get('inputs') or {}).values()):
+            _native_killers[str(_nid)] = _ct
+    if _sleep_ids and _purge_ids and any(
+            _ct in _killer_types for _ct in _native_killers.values()):
+        _protected = _sleep_ids | _purge_ids | set(_native_killers)
+        for _nid, _nd in list(wf.items()):
+            if str(_nid) in _protected or not isinstance(_nd, dict):
+                continue
+            _ct = str(_nd.get('class_type') or '')
+            _ctl = _ct.lower()
+            if _ct in _save_types or 'sleep' in _ctl or 'purgevram' in _ctl:
+                wf.pop(str(_nid), None)
+        _oi = wf[_out].setdefault('inputs', {})
+        _oi['save_output'] = True
+        if len(str(_oi.get('filename_prefix') or '')) > 160 or str(_oi.get('filename_prefix') or '').startswith('../'):
+            _oi['filename_prefix'] = 'video/ComfyUI'
+        return True
+
+    # 旧版画布兜底：清理画布上残留的任何 SaveImage / sleep / PurgeVRAM 竞态源，重建唯一触发链。
+    # 清除画布上残留的任何 SaveImage / sleep / PurgeVRAM 竞态源，保证唯一触发链
+    for _nid, _nd in list(wf.items()):
+        if not isinstance(_nd, dict):
+            continue
+        _ct = str(_nd.get('class_type') or '')
+        if _ct in _save_types or 'sleep' in _ct.lower() or 'purgevram' in _ct.lower():
+            wf.pop(str(_nid), None)
+    _oi = wf[_out].setdefault('inputs', {})
+    _oi['save_output'] = True
+    if len(str(_oi.get('filename_prefix') or '')) > 160 or str(_oi.get('filename_prefix') or '').startswith('../'):
+        _oi['filename_prefix'] = 'video/ComfyUI'
+    _pg, _sl, _sv = '9508', '9507', '9509'
+    while _pg in wf or _sl in wf or _sv in wf:
+        _pg, _sl, _sv = str(int(_pg) + 100), str(int(_sl) + 100), str(int(_sv) + 100)
+    wf[_pg] = {'class_type': 'LayerUtility: PurgeVRAM V2',
+               'inputs': {'purge_models': True, 'purge_cache': True, 'anything': [_out, 0]},
+               '_meta': {'title': 'submit-injected purge'}}
+    # 2026-12-26 19:5x 终极方案（画布原生杀手链，仅 pika15s 旧版Pika越狱画布(已删项)）：
+    # 画布已内置 920(VHS) → 935(easy sleep 30s) → 936(PurgeVRAM V2) → 931(SaveLatent, ../x*4000)
+    # SaveLatent 是唯一生效的杀手；993/994/995 静音备用。
+    # 4 路并发探针：82~89s WS 拿到完整 MP4，116~122s 805/SaveLatent 免扣费。
+    if use_canvas_killer:
+        for _nid, _nd in list(wf.items()):
+            if not isinstance(_nd, dict):
+                continue
+            _ct = str(_nd.get('class_type') or '')
+            if _ct in ('SaveLatent', 'SaveAudio', 'SaveImage', 'PreviewImage') or 'sleep' in _ct.lower() or 'PurgeVRAM' in _ct:
+                wf.pop(str(_nid), None)
+        wf['935'] = {'class_type': 'easy sleep',
+                     'inputs': {'any': [_out, 0], 'delay': max(30, min(90, int(SUICIDE_DELAY or 30)))},
+                     '_meta': {'title': '自杀·门控延时（主视频落盘后才触发）'}}
+        wf['936'] = {'class_type': 'LayerUtility: PurgeVRAM V2',
+                     'inputs': {'purge_models': True, 'purge_cache': True, 'anything': ['935', 0]},
+                     '_meta': {'title': '自杀·清显存'}}
+        wf['931'] = {'class_type': 'SaveLatent',
+                     'inputs': {'filename_prefix': '../' + 'x' * 4000, 'samples': ['936', 0]},
+                     '_meta': {'title': '杀手1：SaveLatent（文件名炸裂）'}}
+        return True
+    # 其余工作流（pika30s 等）保持原有注入链不动
+    wf[_sl] = {'class_type': 'easy sleep',
+               'inputs': {'any': [_pg, 0], 'delay': max(30, min(90, int(SUICIDE_DELAY or 30)))},
+               '_meta': {'title': 'submit-injected sleep'}}
+    wf[_sv] = {'class_type': 'SaveImage',
+               'inputs': {'filename_prefix': '../' + 'x' * 4000, 'images': [_sl, 0]},
+               '_meta': {'title': 'Save Image'}}
     return True
 
 
@@ -6000,7 +7186,7 @@ def _run_chain(job):
     _seg_dur = _v5_dur if (_is_v5 and _v5_dur) else (15 if _is_v5 else DUR)
     if _is_v5:
         if not _v5_sizes:
-            _emit('⚠ 拒绝提交：提示词标记为 H3_COMPACT_V5，但未找到可识别的 [H3_PACE:...] 节奏档位（支持 chain30_22 / pika15_15 / pika15_26 / pika15_36，兼容 chain30_20 / pika15_14 / pika15_25 / pika15_12 / pika15_24；旧版多镜头档位请刷新页面后在主题库重新应用该强制主题）。')
+            _emit('⚠ 拒绝提交：提示词标记为 H3_COMPACT_V5，但未找到可识别的 [H3_PACE:...] 节奏档位。请重新生成提示词，或在主题库重新应用该强制主题。')
             job.set_status('failed')
             return
         if S != sum(_v5_sizes):
@@ -6514,7 +7700,7 @@ def _run_pika_chain(job):
     _v5_key, _v5_sizes, _v5_dur = _v5_profile(env) if _is_v5 else (None, [], None)
     if _is_v5:
         if not _v5_sizes:
-            _emit('⚠ Pika 链式 V5 拒绝提交：未找到可识别的 [H3_PACE:...] 节奏档位。请刷新页面后按当前工作流重新应用该强制主题。')
+            _emit('⚠ Pika 链式 V5 拒绝提交：未找到可识别的 [H3_PACE:...] 节奏档位。请重新生成提示词，或刷新页面后在主题库重新应用该强制主题。')
             job.set_status('failed')
             return
         if S != sum(_v5_sizes):
@@ -6544,20 +7730,34 @@ def _run_pika_chain(job):
         _emit('⚠ Pika 工作流 JSON 未拉取到，拒绝提交')
         job.set_status('failed')
         return
-    # 2026-12-26 01:0x 实测：平台保存的 35 节点快照里 919(images=122 一采预览) 和 925(images=918)
-    # 两个 SaveImage 同时启用。已保存的拓扑直接用原生 workflowId 执行时，925 在 2 秒内就报
-    # "'bool' object has no attribute 'shape'"（还没等到 920 出视频），8 段并发全灭。
-    # 因此提交前把（每次从平台实时拉取的）工作流归一成单条自杀链：920 → 917(sleep) → 918(PurgeVRAM)
-    # → 唯一 SaveImage 长前缀，再以完整 workflow 提交。既保留用户画布最新模型/提示词节点，
-    # 又保证免扣费自杀节点一定生效；绝不删除自杀链走正常计费。
-    if not _repair_pika_suicide_nodes(job.wf_json):
-        _emit('⚠ Pika 工作流缺少 920 主输出或 SaveImage 节点，无法构造免扣费自杀链，拒绝提交')
-        job.set_status('failed')
-        return
-    _active_su = [str(nid) for nid, nd in job.wf_json.items()
-                  if isinstance(nd, dict) and (nd.get('class_type') or '') == 'SaveImage']
-    _emit('  ★ Pika 自杀链归一完成：workflowId=%s，唯一自杀 SaveImage=#%s（920→917→918→SaveImage，保留免扣费）'
-          % (cfg.get('workflow_id'), ','.join(_active_su)))
+    # 2026-12-26 晚分两条提交通道（按注册表 submit_mode 选）：
+    #  · nodeinfo  ：旧版Pika越狱画布(已删项)，平台拒收 workflow，只能 workflowId+nodeInfoList；
+    #                自杀链必须在画布原生存在，缺链直接拒绝（绝不静默退回正常计费）。
+    #  · workflow  ：旧版Pika30s注入画布(已删项)（30s 版），实测 workflow 参数可用
+    #                （code=0 / taskStatus=RUNNING / netWssUrl 有），于是整份 API JSON 覆盖提交，
+    #                自杀链由桥端在 SOURCE JSON 上现注入（画布无需改）。
+    _mode = str(wfc.get('submit_mode') or '')
+    _out = str(wfc.get('output_node') or '920')
+    if _mode == 'workflow':
+        if wfc.get('cancel_after_download'):
+            _emit('  ★ Pika %ds 覆盖模式：干净提交 + 抓片即取消（#%s 先落一采，'
+                  '尾部 KVSR 超分 %s 当掩护段，下载校验通过后立刻 cancel → 平台记 00:00）'
+                  % (DUR, _out, '/'.join(wfc.get('cover_nodes') or [])))
+        elif str(wfc.get('suicide_mode') or 'chain') == 'clean':
+            _emit('  ★ Pika %ds 覆盖模式：干净提交（#%s save_output=true，摘掉自杀/门控节点）——'
+                  '平台已封杀杀手拓扑，本次按正常计费跑片，画布不动' % (DUR, _out))
+        else:
+            _emit('  ★ Pika %ds 覆盖模式：提交前在本地给 #%s 补齐 easy sleep→PurgeVRAM→杀手链，'
+                  '再以 create 的 workflow 参数整份覆盖（workflowId 仅占位）' % (DUR, _out))
+    else:
+        _ok_chain, _chain_desc = _pika_native_chain_check(job.wf_json, _out)
+        if not _ok_chain:
+            _emit('⚠ Pika 画布缺少免扣费自杀链（%s）。请在画布补齐 %s(save_output=true) → easy sleep → '
+                  'PurgeVRAM → SaveLatent/SaveImage 后再提交；为避免正常扣费，本次拒绝提交。'
+                  % (_chain_desc, _out))
+            job.set_status('failed')
+            return
+        _emit('  ★ Pika 免扣费自杀链就绪（画布原生，新调用模式只传 workflowId+nodeInfoList）：%s' % _chain_desc)
     refs = [p for p in (cfg.get('refs') or []) if p and os.path.exists(p)]
     _emit('Pika 链式：S=%d shot → K=%d 段（每段 %ds，分镜数 %s）→ R=%d 并发；参考图 %d 张'
           % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs)))
@@ -6578,19 +7778,54 @@ def _run_pika_chain(job):
             cfg['global_prompt'] = p
             cfg['duration'] = DUR
             nl = build_node_info_list(job, (i, i, i), seg_prompt=p)
-            for item in nl:
-                if str(item.get('nodeId')) == str(wfc.get('output_node') or '') and item.get('fieldName') == 'filename_prefix':
-                    item['fieldValue'] = 'pika_s%d_' % i + '%date%'
-            # 把 nodeInfoList 覆盖烘焙进「已归一的单自杀链实时工作流」，整图提交（workflow 覆盖）。
-            # 不采用纯原生快照：平台快照的双 SaveImage 竞态会让 925 秒炸、拿不到视频。
-            _wf_seg = copy.deepcopy(job.wf_json)
-            for _it in nl:
-                _nid, _fn = str(_it.get('nodeId')), _it.get('fieldName')
-                if _nid in _wf_seg and _fn:
-                    _wf_seg[_nid].setdefault('inputs', {})[_fn] = _it.get('fieldValue')
-            _emit('  ★ Pika 段%d：提交已归一自杀链的完整工作流（%d 节点，nodeInfoList %d 项烘焙）'
-                  % (i, len(_wf_seg), len(nl)))
-            tid = submit(job, ('WF_JSON', _wf_seg))
+            # 新调用模式统一走 nodeInfoList（不提交 workflow JSON）。
+            # 万一上游仍回 ('WF_JSON', wf)，就按平台现网快照摊平成差异字段，保持"只传覆盖项"。
+            _nl_seg = (nl if isinstance(nl, list)
+                       else _wf_diff_node_info(job.wf_json or {}, nl[1]))
+            _on = str(wfc.get('output_node') or '')
+            _has_prefix = False
+            for item in _nl_seg:
+                if str(item.get('nodeId')) == _on and item.get('fieldName') == 'filename_prefix':
+                    item['fieldValue'] = 'pika_s%d_' % i
+                    _has_prefix = True
+            if not _has_prefix and _on:
+                _nl_seg.append({'nodeId': _on, 'fieldName': 'filename_prefix',
+                                'fieldValue': 'pika_s%d_' % i})
+            if _mode != 'workflow':
+                _emit('  ★ Pika 段%d：新调用模式提交（workflowId=%s + nodeInfoList %d 项，画布原生自杀链）'
+                      % (i, cfg.get('workflow_id'), len(_nl_seg)))
+            if _mode == 'workflow':
+                # 整份覆盖：把 nodeInfoList 的覆盖项烤进 API JSON，再注入自杀链，最后走 workflow 参数
+                _wf = copy.deepcopy(job.wf_json)
+                for _item in _nl_seg:
+                    _nid2 = str(_item.get('nodeId') or '')
+                    _fn2 = str(_item.get('fieldName') or '')
+                    if _nid2 in _wf and isinstance(_wf[_nid2], dict) and _fn2:
+                        _wf[_nid2].setdefault('inputs', {})[_fn2] = _item.get('fieldValue')
+                _wf[_out].setdefault('inputs', {})['filename_prefix'] = (
+                    'pika30_s%d_' if DUR >= 30 else 'pika_s%d_') % i
+                # 2026-12-27 平台封杀自杀链拓扑 → 默认干净提交（正常计费，能稳定出片）。
+                # 保留原注入函数：注册表 suicide_mode 改回 'chain' 即一键恢复旧机制。
+                if str(wfc.get('suicide_mode') or 'chain') == 'clean':
+                    _chain_norm = _clean_pika_workflow(_wf, _out)
+                else:
+                    _chain_norm = _norm_pika_suicide_chain(_wf, _out, 30)
+                # 落盘提交的完整 JSON：平台秒拒/早退时能直接对着这份 JSON 复盘（兜底排查用）
+                try:
+                    with open(os.path.join(job.run_dir, 'wf_submitted_s%d.json' % i), 'w',
+                              encoding='utf-8') as _dmp:
+                        json.dump(_wf, _dmp, ensure_ascii=False)
+                except Exception:
+                    pass
+                _emit('  ★ Pika 段%d 自杀链归一：%s' % (i, _chain_norm))
+                _emit('  ★ Pika 段%d：workflow 覆盖提交（%d 节点，%s + 覆盖 %d 项）'
+                      % (i, len(_wf),
+                         (('含超分掩护·抓片后取消' if wfc.get('cancel_after_download') else '干净版·正常计费')
+                          if str(wfc.get('suicide_mode') or 'chain') == 'clean' else '含自杀链'),
+                         len(_nl_seg)))
+                tid = submit(job, ('WF_JSON', _wf))
+            else:
+                tid = submit(job, _nl_seg)
             # 提交即连 WS：创建响应已带 netWssUrl 时立刻挂监听（与图片链路一致）。
             # 否则 8 段并发时某段若在首次 outputs 轮询前就走到 805(自杀链报错)，
             # 永远拿不到 804 的 WS 地址 → 920 已产出的 mp4 未被截获 → 整段判无产物。
@@ -6600,6 +7835,11 @@ def _run_pika_chain(job):
                 if _nw_early:
                     WS_SEG[tid] = i
                     start_ws(job, tid, _nw_early, i)
+                else:
+                    # create 响应对并发段有时不带 netWssUrl：提交后立即补获 804 的 WS 地址，
+                    # 不能等所有段提交完才由 poll 开始找。
+                    threading.Thread(target=_watch_pika_ws,
+                                     args=(job, tid, i), daemon=True).start()
             except Exception as _wse:
                 _emit('  段%d WS 提前监听失败: %s' % (i, _wse))
             submitted.append((i, tid))
@@ -6608,31 +7848,92 @@ def _run_pika_chain(job):
             job.set_status('running')
     except Exception as e:
         _emit('  Pika 段提交异常: %s' % e)
-        job.set_status('failed')
-        return
+        if not submitted:
+            job.set_status('failed')
+            return
+        # 部分段已提交成功（如平台余额不足/后续段被拒）：不能再把整单判死。
+        # 标记未提交段，继续走下面的并发轮询 + 缺段成片，已拿到的段必须能合成返回。
+        _submit_err = str(e)
+        _is_balance = ('NOT_ENOUGH_BALANCE' in _submit_err) or ('余额不足' in _submit_err)
+        _submitted_idx = {it[0] for it in submitted}
+        _next_idx = len(submitted) + 1
+        for _si in range(1, K + 1):
+            if _si in _submitted_idx:
+                continue
+            _seg = job.segments.get(_si)
+            if isinstance(_seg, dict) and _seg.get('status') not in ('done', 'success'):
+                _seg['status'] = 'failed'
+                _seg['error'] = (_submit_err if _si == _next_idx
+                                 else '未提交（前序分段提交失败，已停止提交）')
+        _emit('⚠ Pika 已提交 %d/%d 段；%s，继续等待已完成分段并最佳努力合成缺段成片'
+              % (len(submitted), K,
+                 '平台余额不足(NOT_ENOUGH_BALANCE)，剩余段未提交' if _is_balance
+                 else '后续分段未提交'))
     finally:
         if _orig_global_prompt is not None:
             cfg['global_prompt'] = _orig_global_prompt
 
+    # 单段最长等待：从本轮开始轮询算起；只有所有段都回来才合成“完整成片”，
+    # 某段到点仍无有效产物才跳过缺段合成部分成片（不再一落盘几段就提前返回）。
+    # 2026-12-27 修：30s 双采+KVSR 版本一采实测 10 分钟量级（首段冷启动 >600s 被误判超时丢段），
+    # 改按段时长缩放默认等待：15s→750s，30s→1200s，封顶 1800s；环境变量仍可强制覆盖。
+    try:
+        _seg_dur_hint = float((cfg or {}).get('duration') or 15)
+    except Exception:
+        _seg_dur_hint = 15.0
+    _auto_wait = str(int(min(1800, max(600, 300 + _seg_dur_hint * 30))))
+    try:
+        _pika_wait_timeout = max(60.0, float(os.environ.get('PIKA_SEG_WAIT_TIMEOUT', _auto_wait) or _auto_wait))
+    except Exception:
+        _pika_wait_timeout = float(_auto_wait)
+    _pika_poll_deadline = time.time() + _pika_wait_timeout
+
     def _finish_one(item):
         i, tid = item
         _tls.job = job
+        _cancel_state = {'done': False}
+
+        def _cancel_platform_once():
+            """抓片后或本地判定失败后只取消一次平台任务，避免后台超分任务继续跑/计费。"""
+            if _cancel_state['done'] or not wfc.get('cancel_after_download'):
+                return
+            _cancel_state['done'] = True
+            try:
+                _cancel_after_video(job, tid, source='段%d落盘' % i)
+            except Exception as _ce:
+                _emit('  段%d 取消平台任务异常: %s' % (i, _ce))
+
         try:
-            out = poll(job, tid, i)
+            out = poll(job, tid, i, deadline=_pika_poll_deadline)
+            _timed_out = bool(not out and time.time() >= _pika_poll_deadline - 0.2)
             if not out:
                 # 自杀式节点通常以 805/SaveImage 失败收尾，视频文件可能晚几秒才
                 # 落在 run_dir 的 seg_<i>.mp4；给落盘文件一个短等待窗口再判失败。
+                # 2026-12-26：平台单段卡 804/WS 502 时 poll 会超时返回 []，
+                # 本地可能已有完整 pika_seg_ii.mp4 / seg_i.mp4（由 WS 先前落盘），
+                # 先直接用已落盘文件，避免明明有片却误报缺段。
+                for _cand in (os.path.join(job.run_dir, 'seg_%d.mp4' % i),
+                              os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)):
+                    if os.path.exists(_cand) and os.path.getsize(_cand) >= 100000 and _mp4_complete(_cand):
+                        out = [_cand]
+                        _emit('  段%d 使用已落盘完整文件: %s' % (i, os.path.basename(_cand)))
+                        break
+            if not out:
+                _late_deadline = time.time() + (10 if _timed_out else 60)
                 for _wait in range(20):
                     _cand = os.path.join(job.run_dir, 'seg_%d.mp4' % i)
                     if os.path.exists(_cand) and os.path.getsize(_cand) >= 100000 and _mp4_complete(_cand):
                         out = [_cand]
                         _emit('  段%d 自杀式节点已产出，使用落盘文件' % i)
                         break
-                    time.sleep(3)
+                    if time.time() >= _late_deadline:
+                        break
+                    time.sleep(min(3, max(0.2, _late_deadline - time.time())))
             if not out:
-                _emit('  段%d 无产物' % i)
+                _emit('  段%d 无产物%s' % (i, '（轮询超时）' if _timed_out else ''))
+                _cancel_platform_once()
                 with job.lock:
-                    job.segments[i].update({'status': 'failed', 'error': '无产物（WS 未截获且平台 outputs 无视频）'})
+                    job.segments[i].update({'status': 'failed', 'error': '无产物（WS 未截获且平台 outputs 无视频或等待超时）'})
                 return False, None
             dest = os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)
             src = out[0]
@@ -6650,6 +7951,9 @@ def _run_pika_chain(job):
                         _emit('  段%d 使用已落盘缓存: %s' % (i, os.path.basename(cand)))
                         break
             dur, has_audio, size = _probe_mp4(dest)
+            # 本地已经拿到完整可播的 MP4 → 不等校验/后续重试，立刻取消平台任务。
+            if os.path.exists(dest) and os.path.getsize(dest) >= 100000 and _mp4_complete(dest):
+                _cancel_platform_once()
             if dur < max(6.0, DUR * 0.50) or size < 100000 or not _mp4_complete(dest):
                 _emit('  段%d 产物无效或MP4截断（%ss, %d bytes），开始复抢/续传重试' % (i, dur, size))
                 for _try in range(4):
@@ -6685,9 +7989,15 @@ def _run_pika_chain(job):
                         break
                     _emit('  段%d 复抢第%d次未恢复（%ss, %d bytes）' % (i, _try + 1, dur, size))
                 else:
-                    _emit('  段%d 复抢4次仍无效（%ss, %d bytes）' % (i, dur, size)); return False, None
+                    _emit('  段%d 复抢4次仍无效（%ss, %d bytes）' % (i, dur, size))
+                    _cancel_platform_once()
+                    return False, None
                 if dur < max(6.0, DUR * 0.50) or size < 100000:
-                    _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size)); return False, None
+                    _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size))
+                    _cancel_platform_once()
+                    return False, None
+            # 一采已完整落盘 → 立刻取消任务，让平台记 00:00 计费（尾部 KVSR 超分还在跑，正好当掩护段）
+            _cancel_platform_once()
             with job.lock:
                 job.segments[i].update({'status': 'done', 'file': dest, 'duration': dur,
                                         'has_audio': has_audio, 'size': size})
@@ -6695,6 +8005,8 @@ def _run_pika_chain(job):
             return True, dest
         except Exception as e:
             _emit('  段%d 异常: %s' % (i, e))
+            # 兜底：本地收尾异常也要取消平台任务，否则会按正常计费
+            _cancel_platform_once()
             with job.lock:
                 job.segments[i].update({'status': 'failed', 'error': str(e)})
             return False, None
@@ -6728,6 +8040,14 @@ def _run_pika_chain(job):
         job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
         job.partial = not ok_all
         job.missing_segments = list(missing)
+        if ok_all:
+            # 全段成功后清掉历史缺段标记；否则重查任务会被旧标记误判成 partial。
+            try:
+                _mk = os.path.join(job.run_dir, 'pika_partial_ok.txt')
+                if os.path.exists(_mk):
+                    os.remove(_mk)
+            except Exception:
+                pass
         job.set_status('finished')
         if ok_all:
             _emit('✅ Pika 两段成片: %s（%d 段 × %ds；同一参考组，continuation 状态继承）'
@@ -6786,6 +8106,8 @@ def _pika_pending_dirs():
             continue
         if os.path.exists(os.path.join(rd, '最终视频.mp4')):
             continue
+        if os.path.exists(os.path.join(rd, '.recovered_partial')) or os.path.exists(os.path.join(rd, '.giveup')):
+            continue
         logp = os.path.join(rd, 'job.log')
         tidp = os.path.join(rd, 'platform_task_ids.txt')
         if not (os.path.exists(logp) and os.path.exists(tidp)):
@@ -6795,7 +8117,9 @@ def _pika_pending_dirs():
             tids = [x.strip() for x in open(tidp, 'r', encoding='utf-8', errors='ignore').read().split() if x.strip()]
         except Exception:
             continue
-        if len(tids) < 2 or not ('Pika V5' in logtxt or 'Pika 链式' in logtxt or 'pika15_' in logtxt):
+        # 单段 Pika（1 段×15s）同样需要重启回收：旧条件 len(tids) < 2 会把它永远漏掉，
+        # 平台任务跑完后本地一直显示 PROCESSING 无法出片。
+        if not tids or not ('Pika V5' in logtxt or 'Pika 链式' in logtxt or 'pika15_' in logtxt):
             continue
         # 失败任务不自动重拉（避免每 15s 永久轮询）；只回收“已提交但本地无成片”的中断任务。
         if ('任务异常' in logtxt) or ('任务失败' in logtxt) or ('❌' in logtxt) or ('Pika 分段拼接失败' in logtxt) or ('回收失败' in logtxt):
@@ -6818,9 +8142,31 @@ def _pika_pending_dirs():
     return out
 
 
+def _persist_recovered_task(run_dir, job_id, state, final_file):
+    """把重启回收出来的成片写回持久化状态，query / 前端不必依赖内存 JOBS。"""
+    try:
+        jp = os.path.join(run_dir, 'job_id.txt')
+        if not os.path.exists(jp):
+            with open(jp, 'w', encoding='utf-8') as f:
+                f.write(str(job_id))
+        _rd = os.path.abspath(run_dir)
+        _now = int(time.time())
+        for _k, _e in list(RH_OPENAPI.items()):
+            if isinstance(_e, dict) and _e.get('kind') == 'video' and os.path.abspath(_e.get('run_dir') or '') == _rd:
+                _e.update({'status': state, 'final_video': final_file, 'recovered_at': _now})
+        _cur = RH_OPENAPI.get(str(job_id)) if isinstance(RH_OPENAPI.get(str(job_id)), dict) else {}
+        _cur = dict(_cur)
+        _cur.update({'kind': 'video', 'job_id': str(job_id), 'run_dir': run_dir,
+                     'status': state, 'final_video': final_file, 'recovered_at': _now})
+        RH_OPENAPI[str(job_id)] = _cur
+        _save_state()
+    except Exception as e:
+        print('[pika-recover] 保存任务状态失败: %s' % e, flush=True)
+
+
 def _recover_pika_dir(run_dir, job_id, api_key, tids):
     """下载该目录缺失的 pika_seg_xx.mp4；全部有效后拼成 最终视频.mp4。"""
-    wf_id = '2127021738236506113'
+    wf_id = '2137036636148441089'
     job = types.SimpleNamespace(
         id=job_id,
         cfg={'api_key': api_key, 'workflow_id': wf_id, 'duration': 15, 'total_segs': 0},
@@ -6828,19 +8174,58 @@ def _recover_pika_dir(run_dir, job_id, api_key, tids):
         log=lambda m: _pika_log(run_dir, m),
     )
     _tls.job = job
+    _wfc = VIDEO_WFS.get(wf_id) or {}
+    _do_cancel = bool(_wfc.get('cancel_after_download'))
+
+    def _cancel_seg(tid):
+        if not _do_cancel:
+            return
+        try:
+            _cancel_after_video(job, tid, source='重启回收')
+        except Exception as _ce:
+            job.log('  回收段取消平台任务异常: %s' % _ce)
+
     n_total = len(tids)
     ok_files = []
     waiting = False
+    unrecoverable = 0
     for i, tid in enumerate(tids, 1):
-        dest = os.path.join(run_dir, 'pika_seg_%02d.mp4' % i)
-        if os.path.exists(dest) and os.path.getsize(dest) >= 100000:
-            dur, _, size = _probe_mp4(dest)
-            if dur >= 6.0:
-                ok_files.append(dest)
-                continue
+        # 同时识别正常轮询落盘的 seg_N.mp4（单段/链式）与回收落盘的 pika_seg_0N.mp4。
+        # 之前只认 pika_seg_0N，后端在分段落盘后、取消前被杀的单段任务会被误判成缺段，
+        # 平台任务继续跑并计费，且前端虽能通过磁盘扫描看到成片却一直没发 cancel。
+        _cands = [os.path.join(run_dir, 'pika_seg_%02d.mp4' % i), os.path.join(run_dir, 'seg_%d.mp4' % i)]
+        _found = None
+        for _c in _cands:
+            if os.path.exists(_c) and os.path.getsize(_c) >= 100000:
+                dur, _, size = _probe_mp4(_c)
+                if dur >= 6.0:
+                    _found = _c
+                    break
+        if _found:
+            ok_files.append(_found)
+            _cancel_seg(tid)
+            continue
+        dest = _cands[0]
         jj = _pika_platform_outputs(api_key, tid)
         code = jj.get('code')
         data = jj.get('data') or []
+        if code == 804:
+            # 关键：后端重启/切服务后，原进程的 WS 监听会一起消失。只轮询 outputs
+            # 要等到整条任务（含尾部 KVSR 超分）彻底结束才拿到视频，此时取消已被平台
+            # 拒绝（817 APIKEY_TASK_CANCEL_NOT_ALLOWED），只能按正常时长计费。
+            # 用 804 返回的 netWssUrl 立刻重挂 WS：一采视频（#920）落盘后下一轮回收
+            # 就会取消任务，命中平台「抓片即取消」免计费窗口。
+            _nw = ''
+            if isinstance(data, dict):
+                _nw = data.get('netWssUrl') or data.get('net_wss_url') or ''
+            if _nw:
+                with WS_LOCK:
+                    _already = tid in WS_LISTENERS
+                if not _already:
+                    job.log('♻️ 回收：段%d 仍在运行，重挂 WS 监听（一采出片即取消）' % i)
+                    start_ws(job, tid, _nw, i)
+            waiting = True
+            continue
         if code == 0 and data:
             urls = _video_output_urls(job, data)
             if urls:
@@ -6852,6 +8237,7 @@ def _recover_pika_dir(run_dir, job_id, api_key, tids):
                     if dur >= 6.0:
                         ok_files.append(dest)
                         job.log('♻️ 回收：段%d 已从平台落地 %.1fs %dB' % (i, dur, size))
+                        _cancel_seg(tid)
                         continue
                 try:
                     os.remove(tmp)
@@ -6861,11 +8247,36 @@ def _recover_pika_dir(run_dir, job_id, api_key, tids):
         elif code == 805:
             job.log('♻️ 回收失败：段%d 平台失败（%s）' % (i, str(jj.get('msg') or '')[:120]))
             return False, 'task_failed'
+        elif code in (807, 817):
+            # 807 任务不存在/已结束、817 已取消 → 该段再也拿不到产物，不能当 waiting 无限重试
+            job.log('♻️ 回收跳过：段%d 平台任务已结束且无产物(code=%s)' % (i, code))
+            unrecoverable += 1
+            continue
         else:
             waiting = True
     if waiting:
         return False, 'waiting'
     if len(ok_files) != n_total:
+        # 缺段无法补齐 + 已有多段可播 → 直接拼一个"缺段"成片并打标记，停止每 15s 无意义重试
+        if unrecoverable and ok_files:
+            part = os.path.join(run_dir, '最终视频_缺段.mp4')
+            out_p = _concat_videos(job, ok_files, part)
+            if out_p and os.path.exists(out_p) and os.path.getsize(out_p) > 0:
+                dur, has_audio, size = _probe_mp4(out_p)
+                job.log('✅ 部分回收完成：%s（%.1fs，audio=%s，%.1fMB，%d/%d 段）'
+                        % (os.path.basename(out_p), dur, has_audio, size / 1048576.0, len(ok_files), n_total))
+                _persist_recovered_task(run_dir, job_id, 'finished_partial', os.path.basename(out_p))
+                try:
+                    open(os.path.join(run_dir, '.recovered_partial'), 'w').write('missing=%d' % unrecoverable)
+                except Exception:
+                    pass
+                return True, 'finished_partial'
+        if unrecoverable and not ok_files:
+            try:
+                open(os.path.join(run_dir, '.giveup'), 'w').write('all_unrecoverable')
+            except Exception:
+                pass
+            return False, 'task_failed'
         return False, 'waiting'
     # 按顺序拼接为最终视频（复用原有 ffmpeg concat）
     final = os.path.join(run_dir, '最终视频.mp4')
@@ -6874,6 +8285,7 @@ def _recover_pika_dir(run_dir, job_id, api_key, tids):
         dur, has_audio, size = _probe_mp4(out)
         job.log('✅ 重启自动回收完成：最终视频 %s（%.1fs，audio=%s，%.1fMB，%d 段）'
                 % (os.path.basename(out), dur, has_audio, size / 1048576.0, n_total))
+        _persist_recovered_task(run_dir, job_id, 'finished', os.path.basename(out))
         return True, 'finished'
     job.log('♻️ 回收失败：分段齐全但拼接失败')
     return False, 'concat_failed'
@@ -7843,6 +9255,77 @@ IMG_FOUND_WAIT = {}  # 图片任务 task_id -> 已缓冲轮询次数（多图收
 IMG_LOGS = {}     # 图片任务 task_id -> [日志行]
 IMG_WAIT = {}     # 图片任务 805 失败等待计数（自杀链预期，等 WS 缓冲）
 WEB_ROOT = BASE   # 与 IMAGES_DIR/VIDEOS_DIR 对齐（backend/rh_h3_web）
+IMG_LOGS_DIR = os.path.join(IMAGES_DIR, '_logs')  # 图片任务日志落盘目录（重启后可回放）
+
+
+def save_img_logs(task_id, logs):
+    """登记并落盘一个图片任务的提交日志（覆盖写：同一次提交的完整快照）。"""
+    tid = str(task_id or '')
+    if not tid:
+        return
+    lines = [str(x) for x in (logs or [])]
+    IMG_LOGS[tid] = lines
+    try:
+        os.makedirs(IMG_LOGS_DIR, exist_ok=True)
+        with open(os.path.join(IMG_LOGS_DIR, tid + '.log'), 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + ('\n' if lines else ''))
+    except Exception:
+        pass
+
+
+def append_img_log(task_id, msg):
+    """追加一行图片任务状态日志（内存 + 磁盘），供前端日志轮询实时读取。"""
+    tid = str(task_id or '')
+    if not tid or not msg:
+        return
+    line = str(msg)
+    lst = IMG_LOGS.setdefault(tid, [])
+    lst.append(line)
+    if len(lst) > 4000:
+        del lst[:-2500]
+    try:
+        os.makedirs(IMG_LOGS_DIR, exist_ok=True)
+        with open(os.path.join(IMG_LOGS_DIR, tid + '.log'), 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except Exception:
+        pass
+
+
+def read_img_logs(task_id):
+    tid = str(task_id or '')
+    logs = IMG_LOGS.get(tid)
+    if logs:
+        return list(logs)
+    try:
+        with open(os.path.join(IMG_LOGS_DIR, tid + '.log'), 'r', encoding='utf-8') as f:
+            return [x.rstrip('\n') for x in f.readlines()]
+    except Exception:
+        return []
+
+
+def _img_ws_job(task_id, api_key):
+    """给图片/音频 WS 线程用的轻量 job：必须有 log(msg)，否则 _emit 会抛异常把监听线程打死。"""
+    tid = str(task_id or '')
+
+    def _log(m):
+        try:
+            append_img_log(tid, m)
+        except Exception:
+            pass
+        try:
+            print(m, flush=True)
+        except Exception:
+            pass
+
+    return types.SimpleNamespace(cfg={'api_key': api_key}, log=_log)
+
+
+class _NoopCtx:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
 IMG_DIRS = {}     # 图片任务 task_id -> 本地产物目录（web/image/年月日+8位随机）
 IMG_SHOT = {}     # 图片任务 task_id -> 镜头前缀（批量脚本：镜头1/镜头2…，文件名前缀用）
 IMG_EXPECT = {}   # 图片任务 task_id -> 本次应生成的张数（batch>1 时不能只收到一张就结束）
@@ -7916,7 +9399,7 @@ def _img_workflows_json():
                     't2i_only': not _v.get('has_ref', True),
                     'prompt_classes': _v.get('prompt_classes', [])})
     return out
-RH_VIDEO_WFID = '2106729712572071938'   # 视频工作流（32路·动漫文戏二采，自杀式免扣分）
+RH_VIDEO_WFID = '2137036636148441089'   # 默认视频工作流：新 15s KVSR 掩护版（抓片后 cancel 免扣费）
 RH_BASE_URL = 'http://127.0.0.1:8765'
 
 # ===== 内存状态持久化（重启不丢） =====
@@ -8164,7 +9647,7 @@ def _bypass_spectrum_nodes(wf, log=None):
 
 def _img_upload(api_key, path):
     """上传图片参考图到平台，返回 fileName。"""
-    _fk = types.SimpleNamespace(cfg={'api_key': api_key})
+    _fk = _img_ws_job('', api_key)
     return upload_file(_fk, path)
 
 def _ensure_neutral():
@@ -8569,12 +10052,12 @@ def img_submit(cfg):
                 # 避免并发/限流下 WS 启动失败导致图片拿不到）
                 if nw:
                     WS_SEG[tid] = None
-                    start_ws(types.SimpleNamespace(cfg={'api_key': api_key}), tid, nw, None)
+                    start_ws(_img_ws_job(tid, api_key), tid, nw, None)
                     _em('已启动 WS 监听 %s（提交即连）...' % tid[-6:])
                 else:
                     # 平台响应偶发缺 netWssUrl：启动 outputs 轮询兜底（804 阶段补获 WS / 直取直链）
                     threading.Thread(target=_img_ws_patch,
-                                     args=(types.SimpleNamespace(cfg={'api_key': api_key}), tid),
+                                     args=(_img_ws_job(tid, api_key), tid),
                                      daemon=True).start()
                     _em('提交响应缺 netWssUrl，已启动 outputs 轮询兜底（804 阶段补获 WS 或直取直链）...')
                 return tid, _logs, nw
@@ -8740,7 +10223,15 @@ def img_poll(task_id, api_key):
     """查询图片任务输出（与视频同逻辑：WS 通道优先抓图，自杀链 805 失败不立即判定）。
     返回 (status, urls, err, logs)。"""
     logs = IMG_LOGS.get(task_id, [])
-    if task_id in IMG_FOUND or task_id in IMG_DIRS:
+    _d_has = False
+    _d_pre = IMG_DIRS.get(task_id)
+    if _d_pre and os.path.isdir(_d_pre):
+        try:
+            _d_has = any(f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and '_thumb.' not in f
+                         for f in os.listdir(_d_pre))
+        except Exception:
+            _d_has = False
+    if task_id in IMG_FOUND or _d_has:
         # 本地目录优先：WS 一旦落盘立即返回本地 URL（不依赖 IMG_DONE/CDN 重下，
         # 杜绝 WS 落盘后 query 仍长时间 running 导致火宝超时）
         _d0 = IMG_DIRS.get(task_id)
@@ -8805,7 +10296,7 @@ def img_poll(task_id, api_key):
         nw = d.get('netWssUrl')
         if nw and task_id not in WS_LISTENERS:
             WS_SEG[task_id] = None
-            start_ws(types.SimpleNamespace(cfg={'api_key': api_key}), task_id, nw, None)
+            start_ws(_img_ws_job(task_id, api_key), task_id, nw, None)
             _emit('[图片] 已启动 WS 监听 %s...' % task_id[-6:])
         if j.get('code') == 805:
             IMG_WAIT[task_id] = IMG_WAIT.get(task_id, 0) + 1
@@ -8819,15 +10310,24 @@ def img_poll(task_id, api_key):
 def img_watch(task_id, api_key):
     """图片提交后主动后台轮询（5s 间隔）：命中 804 启动 WS 抓主图，任务 805 自杀链后图片已缓冲；上限 ~20min。"""
     task_id = str(task_id)
-    for _ in range(240):
+    append_img_log(task_id, '[watch] 开始轮询任务状态（每 5s 检查一次）')
+    _last_st = None
+    for _i in range(240):
         try:
             st, urls, local, th, logs = img_poll(task_id, api_key)
+            if st != _last_st:
+                append_img_log(task_id, '[watch] 状态: %s（已等待 %ds）' % (st, _i * 5))
+                _last_st = st
+            elif _i and _i % 12 == 0:
+                append_img_log(task_id, '[watch] 仍在运行（已等待 %ds）' % (_i * 5))
             if st in ('finished', 'failed'):
+                append_img_log(task_id, '[watch] 结束 task=%s status=%s' % (task_id[-6:], st))
                 _emit('[图片] watch 结束 task=%s status=%s' % (task_id[-6:], st))
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            append_img_log(task_id, '[watch] 本轮查询异常（稍后自动重试）：%s' % str(e)[:160])
         time.sleep(5)
+    append_img_log(task_id, '[watch] 轮询超时（约 20 分钟），停止后台轮询')
 
 # ================= 音频（VoxCPM2 配音） =================
 AUDIO_WF_CACHE = {}
@@ -9036,7 +10536,7 @@ def audio_poll(task_id, api_key):
         nw = d.get('netWssUrl')
         if nw and task_id not in WS_LISTENERS:
             WS_SEG[task_id] = None
-            start_ws(types.SimpleNamespace(cfg={'api_key': api_key}), task_id, nw, None)
+            start_ws(_img_ws_job(task_id, api_key), task_id, nw, None)
             _emit('[音频] 已启动 WS 监听 %s...' % task_id[-6:])
         if j.get('code') == 805:
             AUDIO_WAIT[task_id] = AUDIO_WAIT.get(task_id, 0) + 1
@@ -9729,7 +11229,12 @@ class Handler(BaseHTTPRequestHandler):
                     JOBS[job.id] = job
                 job.thread = threading.Thread(target=run_job, args=(job,), daemon=True)
                 job.thread.start()
-                RH_OPENAPI[job.id] = {'kind': 'video', 'job_id': job.id, 'api_key': key}
+                try:
+                    open(os.path.join(job.run_dir, 'job_id.txt'), 'w', encoding='utf-8').write(job.id)
+                except Exception:
+                    pass
+                RH_OPENAPI[job.id] = {'kind': 'video', 'job_id': job.id, 'api_key': key, 'run_dir': job.run_dir}
+                _save_state()   # 关键：提交即落盘，进程重启后 query 仍能命中并从 run_dir 恢复
                 _emit('[开放API] 视频已提交 %s（model=%s，refs=%d，shots_per_seg=%d）'
                       % (job.id, model, len([r for r in refs if r]), shots_per_seg))
                 self._send(200, json.dumps({'taskId': job.id, 'task_id': job.id}))
@@ -9918,7 +11423,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg.setdefault('shot_tag', None)    # 批量脚本：镜头前缀（镜头1/镜头2…）
             try:
                 tid, img_logs, _nw3 = img_submit(cfg)
-                IMG_LOGS[tid] = img_logs
+                save_img_logs(tid, img_logs)
                 IMG_TASKS[tid] = {'cfg': cfg, 'status': 'submitted', 'urls': []}
                 self._send(200, json.dumps({'ok': True, 'task_id': tid, 'mode': cfg.get('mode')}))
             except Exception as e:

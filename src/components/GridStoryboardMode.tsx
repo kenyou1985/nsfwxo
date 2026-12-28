@@ -8,15 +8,15 @@ import {
 } from 'lucide-react';
 import { GridPanelEditor } from './GridPanelEditor';
 import { reconcileImagePromptColors } from '../utils/imagePromptColor';
-import { _ensureSync, deleteCachedStoryboardPanelImages } from '../services/imageCacheService';
+import { _ensureSync, deleteCachedStoryboardPanelImages, getCachedStoryboardPanelImagesAsync } from '../services/imageCacheService';
 import { GRID_TEMPLATES, type GridTemplate } from '../data/gridTemplates';
 import type { GridPanel, GridHistoryItem } from '../services/storage';
 import {
   getGridHistory, addGridHistory, touchGridHistory, removeGridHistory, clearGridHistory, clearGridHistoryImages, updateGridHistoryImages,
   getGridSession, saveGridSession, clearGridSession,
-  cacheStoryboardPanelImages, getCachedStoryboardPanelImages,
-  addFavorite, removeFavorite, getFavorites, isFavorited as isFavoritedFn,
-  resolvePanelImages,
+  cacheStoryboardPanelImages,
+  addFavorite, removeFavorite, getFavorites, getFavoritesAsync, isFavorited as isFavoritedFn,
+  resolvePanelImagesAsync,
   getBackendUrl,
 } from '../services/storage';
 import {
@@ -1402,14 +1402,15 @@ export function GridStoryboardMode({
         const title = /^\d+$/.test(key) ? completedThemesRef.current[Number(key)]?.themeTitle : key;
         const history = getGridHistory().find((h) => h.plot === (title || key));
         if (!history) continue;
-        state.children.forEach((child, i) => {
-          if (!child.frame) return;
-          const cached = getCachedStoryboardPanelImages(history.id, 100 + i)[0];
+        for (let i = 0; i < state.children.length; i++) {
+          const child = state.children[i];
+          if (!child.frame) continue;
+          const cached = (await getCachedStoryboardPanelImagesAsync(history.id, 100 + i))[0];
           if (cached) {
             nextMap[`${key}:${i}`] = cached;
             if (title) nextMap[`${title}:${i}`] = cached;
           }
-        });
+        }
       }
       setCachedFramesMap(nextMap);
     })();
@@ -1434,20 +1435,23 @@ export function GridStoryboardMode({
       const history = getGridHistory();
       const nextGrid: Record<number, string[]> = {};
       const nextRedrawn: Record<number, Record<number, string[]>> = {};
-      completedThemesRef.current.forEach((theme, idx) => {
-        if (!theme?.panels?.length) return;
+      for (let idx = 0; idx < completedThemesRef.current.length; idx++) {
+        const theme = completedThemesRef.current[idx];
+        if (!theme?.panels?.length) continue;
         const hid = currentHistoryIdMap[idx] || titleMap[theme.themeTitle];
         const item = (hid ? history.find((h) => h.id === hid) : undefined) || history.find((h) => h.plot === theme.themeTitle);
-        if (!item) return;
-        const gridImgs = getCachedStoryboardPanelImages(item.id, 0);
+        if (!item) continue;
+        const gridImgs = await getCachedStoryboardPanelImagesAsync(item.id, 0);
+        if (cancelled) return;
         if (gridImgs.length > 0) nextGrid[idx] = gridImgs.slice(0, 2);
         const perPanel: Record<number, string[]> = {};
-        theme.panels.forEach((_, i) => {
-          const imgs = getCachedStoryboardPanelImages(item.id, i);
+        for (let i = 0; i < theme.panels.length; i++) {
+          const imgs = await getCachedStoryboardPanelImagesAsync(item.id, i);
+          if (cancelled) return;
           if (imgs.length > 0) perPanel[i] = imgs;
-        });
+        }
         if (Object.keys(perPanel).length > 0) nextRedrawn[idx] = perPanel;
-      });
+      }
       if (cancelled) return;
       if (Object.keys(nextGrid).length > 0) {
         setGridImagesMap((prev) => ({ ...nextGrid, ...prev }));
@@ -1465,6 +1469,10 @@ export function GridStoryboardMode({
 
   // Favorites
   const [favorites, setFavorites] = useState(() => getFavorites());
+  const refreshFavorites = useCallback(() => {
+    getFavoritesAsync().then((items) => setFavorites(items)).catch(() => {});
+  }, []);
+  useEffect(() => { refreshFavorites(); }, [refreshFavorites]);
 
   // Per-panel redrawn images (cleared when theme changes).
   const [redrawnPanelImages, setRedrawnPanelImages] = useState<Record<number, string[]>>({});
@@ -2188,7 +2196,7 @@ export function GridStoryboardMode({
   };
 
   // Load a theme by its themeTitle (works for both gridTasks and completedThemes)
-  const handleLoadTheme = (themeTitle: string) => {
+  const handleLoadTheme = async (themeTitle: string) => {
     // Find in completedThemes first
     let theme = completedThemesRef.current.find((t) => t.themeTitle === themeTitle);
     if (!theme) theme = completedThemes.find((t) => t.themeTitle === themeTitle);
@@ -2222,7 +2230,7 @@ export function GridStoryboardMode({
       // 兜底：内存 map 偶发缺失时，从该主题 history 的本地缓存恢复九宫格图片
       if (newImages.length === 0) {
         const hidForCache = currentHistoryIdMap[newThemeIdx];
-        if (hidForCache) newImages = getCachedStoryboardPanelImages(hidForCache, 0);
+        if (hidForCache) newImages = await getCachedStoryboardPanelImagesAsync(hidForCache, 0);
       }
       const newIsGenerating = isGeneratingMap[newThemeIdx] || false;
       const newHistoryId = currentHistoryIdMap[newThemeIdx] || null;
@@ -3173,7 +3181,7 @@ export function GridStoryboardMode({
     setShowHistory(false);
     setStep('edit');
 
-    const cached = getCachedStoryboardPanelImages(item.id, 0);
+    const cached = await getCachedStoryboardPanelImagesAsync(item.id, 0);
     if (cached.length > 0) {
       setGridImages(cached.slice(0, 2));
       setGridImagesMap((prev) => ({ ...prev, [themeIdx]: cached.slice(0, 2) }));
@@ -3185,8 +3193,8 @@ export function GridStoryboardMode({
     let hasCropCache = false;
     const restoredFrames: Record<string, string> = {};
     for (let i = 0; i < totalCells; i++) {
-      const frame = getCachedStoryboardPanelImages(item.id, 100 + i)[0]
-        || getCachedStoryboardPanelImages(item.id, i)[0];
+      const frame = (await getCachedStoryboardPanelImagesAsync(item.id, 100 + i))[0]
+        || (await getCachedStoryboardPanelImagesAsync(item.id, i))[0];
       if (frame) {
         hasCropCache = true;
         restoredFrames[`${item.plot}:${i}`] = frame;
@@ -3486,13 +3494,13 @@ export function GridStoryboardMode({
         ));
         if (isStaleRun()) return;
         const cachedEntries: Record<string, string> = {};
-        frames.forEach((frame, i) => {
-          const cached = getCachedStoryboardPanelImages(frameHistoryId, 100 + i)[0];
+        for (let i = 0; i < frames.length; i++) {
+          const cached = (await getCachedStoryboardPanelImagesAsync(frameHistoryId, 100 + i))[0];
           if (cached) {
             cachedEntries[`${frameTitle}:${i}`] = cached;
             cachedEntries[`${String(videoThemeIdx)}:${i}`] = cached;
           }
-        });
+        }
         if (!isStaleRun() && Object.keys(cachedEntries).length) {
           setCachedFramesMap((prev) => ({ ...prev, ...cachedEntries }));
         }
@@ -3662,6 +3670,27 @@ export function GridStoryboardMode({
     }
   }, [showHistory]);
 
+  // 历史记录下拉预览图按需异步解析（避免渲染时同步解析丢图，也避免整库载入）
+  const [historyPreviewMap, setHistoryPreviewMap] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!showHistory || history.length === 0) return;
+    let cancelled = false;
+    (async () => {
+      const next: Record<string, string> = {};
+      for (const h of history) {
+        if (cancelled) return;
+        const cachedPreview = (await getCachedStoryboardPanelImagesAsync(h.id, 0))[0];
+        const flatResolved = (await resolvePanelImagesAsync({ 0: h.images || [] }))[0]?.[0];
+        const panelResolved = (await resolvePanelImagesAsync(h.panelImages || {}))[0]?.[0];
+        const direct = h.images?.find((u) => /^(data:|blob:|https?:|\/)/.test(u || ''));
+        const preview = flatResolved || panelResolved || direct || cachedPreview;
+        if (preview) next[h.id] = preview;
+      }
+      if (!cancelled) setHistoryPreviewMap(next);
+    })();
+    return () => { cancelled = true; };
+  }, [showHistory, history]);
+
   // Refresh history after images are generated
   useEffect(() => {
     setHistory(getGridHistory());
@@ -3676,8 +3705,8 @@ export function GridStoryboardMode({
     } else {
       addFavorite({ imageUrl, prompt, source: 'storyboard', r18: r18Mode });
     }
-    setFavorites(getFavorites());
-  }, [favorites, r18Mode]);
+    refreshFavorites();
+  }, [favorites, r18Mode, refreshFavorites]);
 
   // ── Download ──
 
@@ -4522,10 +4551,7 @@ export function GridStoryboardMode({
               {history.map((h) => {
                 // Get first available image for preview: from history or cache.
                 // Refs (content hashes) must be resolved before use as <img src>.
-                const cachedPreview = getCachedStoryboardPanelImages(h.id, 0)[0];
-                const flatResolved = resolvePanelImages({ 0: h.images || [] })[0]?.[0];
-                const panelResolved = resolvePanelImages(h.panelImages || {})[0]?.[0];
-                const previewImage = flatResolved || panelResolved || h.images?.[0] || h.panelImages?.[0]?.[0] || cachedPreview || undefined;
+                const previewImage = historyPreviewMap[h.id] || undefined;
                 return (
                   <div key={h.id} className="flex items-center gap-2 px-4 py-3 hover:bg-bg-hover/30 transition-colors">
                     <button onClick={() => handleHistoryLoad(h)} className="flex-1 flex items-start gap-2 w-full min-w-0 text-left group">
@@ -4647,7 +4673,7 @@ export function GridStoryboardMode({
             onDownloadImage={(_panelIdx, imgUrl) => handleDownload(imgUrl)}
             onToggleFavorite={(_panelIdx, imgUrl) => {
               handleToggleFavorite(imgUrl, panels[_panelIdx]?.image_prompt);
-              setFavorites(getFavorites());
+              refreshFavorites();
             }}
             isFavorited={(url) => isFavoritedFn(url)}
             imageModel={imageModel}
@@ -5223,7 +5249,7 @@ export function GridStoryboardMode({
                 onClick={() => {
                   const url = lightboxImageList[lightboxImageIdx];
                   handleToggleFavorite(url, panels[lightboxPanelIdx ?? 0]?.image_prompt);
-                  setFavorites(getFavorites());
+                  refreshFavorites();
                 }}
                 className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
                   isFavoritedFn(lightboxImageList[lightboxImageIdx])

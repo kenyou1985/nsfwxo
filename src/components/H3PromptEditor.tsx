@@ -19,12 +19,15 @@ export function H3PromptEditor({
   refNames = [],
   refImages = [],
   rows = 16,
+  fill = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   refNames?: string[];
   refImages?: Array<{ name: string; url: string }>;
   rows?: number;
+  /** true 时编辑器撑满父容器剩余高度（与右侧分镜面板等高对齐） */
+  fill?: boolean;
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const hlRef = useRef<HTMLPreElement>(null);
@@ -52,8 +55,8 @@ export function H3PromptEditor({
   };
 
   return (
-    <div>
-      <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+    <div className={fill ? 'flex flex-col h-full min-h-0' : undefined}>
+      <div className="flex flex-wrap items-center gap-1.5 mb-1.5 shrink-0">
         <select
           className="text-[10px] px-1.5 py-0.5 rounded bg-bg-elevated border border-border text-text-secondary"
           defaultValue=""
@@ -65,11 +68,11 @@ export function H3PromptEditor({
         <button type="button" onClick={() => insert('<d>[Chinese] </d>')} className="text-[10px] px-1.5 py-0.5 rounded bg-pink-500/10 border border-pink-500/40 text-pink-300"># 台词</button>
         <span className="text-[10px] text-text-tertiary">@ 插入参考， # 插入 &lt;d&gt; 台词块</span>
       </div>
-      <div className="relative">
+      <div className={fill ? 'relative flex-1 min-h-0' : 'relative'}>
         <pre
           ref={hlRef}
           aria-hidden
-          className="absolute inset-0 m-0 px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs leading-5 font-mono whitespace-pre-wrap break-words overflow-auto pointer-events-none text-text-primary"
+          className={`absolute inset-0 m-0 px-3 py-2 rounded-lg bg-bg-elevated border border-border text-xs leading-5 font-mono whitespace-pre-wrap break-words overflow-auto pointer-events-none text-text-primary`}
           dangerouslySetInnerHTML={{ __html: html }}
         />
         <textarea
@@ -78,12 +81,12 @@ export function H3PromptEditor({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onScroll={(e) => { if (hlRef.current) { hlRef.current.scrollTop = e.currentTarget.scrollTop; hlRef.current.scrollLeft = e.currentTarget.scrollLeft; } }}
-          className="relative w-full px-3 py-2 rounded-lg bg-transparent border border-border text-xs text-transparent caret-sky-300 placeholder-slate-600 focus:outline-none focus:border-primary/50 resize-y font-mono leading-5"
-          style={{ minHeight: rows * 20 + 16 }}
+          className={`relative w-full px-3 py-2 rounded-lg bg-transparent border border-border text-xs text-transparent caret-sky-300 placeholder-slate-600 focus:outline-none focus:border-primary/50 font-mono leading-5 ${fill ? 'h-full resize-none overflow-auto' : 'resize-y'}`}
+          style={fill ? undefined : { minHeight: rows * 20 + 16 }}
           placeholder={'[Shot 1] …\n<Subject 1> is <Picture 1> …\n<d>[Chinese] 台词</d>'}
         />
       </div>
-      <div className="flex flex-wrap gap-1 mt-1.5 text-[10px]">
+      <div className="flex flex-wrap gap-1 mt-1.5 text-[10px] shrink-0">
         {anchors.subs.map(s => <span key={s} className="px-1.5 py-0.5 rounded-full border border-sky-500/30 text-sky-300">{s}</span>)}
         {anchors.pics.map(p => {
           const n = Number((p.match(/\d+/) || ['1'])[0]);

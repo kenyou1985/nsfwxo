@@ -12,6 +12,7 @@ import { H3_VIDEO_TEMPLATES } from './ImageToVideoPage';
 import ThemeLibraryPanel from '../components/ThemeLibraryPanel';
 import { THEME_LIBRARY, THEME_CATEGORIES, 主题转视频提示词 } from '../data/themeLibrary';
 import type { ThemeEntry } from '../data/themeLibrary';
+import { setActiveTheme } from '../services/themeVideoStore';
 import { ImageDnaPanel } from '../components/ImageDnaPanel';
 import { compressDataUrlIfNeeded, isHeicDataUrl } from '../utils/imagePreprocess';
 import {
@@ -421,6 +422,7 @@ export function NinfiniteLongVideoPage({ apiKey, onError, onSuccess, initialImag
     for (let i = 0; i < themes.length; i++) {
       const theme = themes[i];
       const themePrompt = 主题转视频提示词(theme, duration);
+      setActiveTheme({ themeId: theme.id, themeTitle: theme.title, prompt: themePrompt });
       const nodeList = buildNodeListWithPrompt(themePrompt, duration);
       submitVideoTask(themePrompt, firstImage.path, firstImage.preview, nodeList, WORKFLOW_ID);
       setThemeBatchProgress({ current: i + 1, total: themes.length });

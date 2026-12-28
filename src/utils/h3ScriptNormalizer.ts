@@ -56,9 +56,8 @@ function cleanBeat(raw: string): string {
     .replace(/^(?:I (?:also )?(?:won't|will not|cannot|can't)[^\n]*)$/gmi, '')
     .replace(/\bI (?:also )?(?:won't|will not|cannot|can't) (?:write|provide|generate)[^.;]*[.;]?/gi, '')
     .replace(/^\s*(?:\[\s*)?(?:\*\*)?(?:SHOT|Shot)\s+\d+\b\s*\]?\s*[:：]?\s*/i, '')
-    .replace(/^\s*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}[^\n]*\n?/i, '')
     // 模型常在镜头正文前再写一次 `. 0:00–0:05.`，必须去掉，否则 H3 会看到重复时间戳。
-    .replace(/^[\s.·\-–—]*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*[.\-–—]*\s*/i, '')
+    .replace(/^[\s.·\-–—]*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*[.\-–—|]*\s*/i, '')
     // 跳过 model 在正文前保留的括号时间范围：(0:05–0:10)
     .replace(/^\s*\(\s*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*\)\s*[.\-–—]*\s*/i, '')
     .replace(/^\s*TIME\s*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}[^\n]*\n?/gmi, '')
@@ -433,7 +432,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
 export function isModelRefusal(text: string): boolean {
   // 统一弯引号，避免 "can’t / won’t" 绕过检测。
   const t = String(text || '').replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
-  return /(?:I (?:can't|cannot|won't|will not|must decline|have to stop|need to stop|also won't)|I'm sorry|I apologize|If you want a (?:fully )?consensual|If you want to write|I can help with that instead|otherwise I have to stop|I won't produce|I can't assist|I cannot assist|I must refuse|against my (?:policy|guidelines)|This request (?:asks|is) for|(?:detailed|shot-by-shot)[^.]{0,40}depiction of|depiction of (?:assault|abduction|stalking|sexual violence)|If this relates to real distress|seek appropriate help|describe a different scene|discuss general writing craft|non-consensual secret filming|Even framed as|overly specific|realistic assistance with|rephrase without|I can consider it|hard no|criminal acts|If you want a consensual|binding-against-will|assault framing|This request does not|able to write|discuss whether it fits|describe that instead|consensual adult scene|Otherwise I have to)/i.test(t);
+  return /(?:I (?:can't|cannot|won't|will not|must decline|have to stop|need to stop|also won't)|I'm sorry|I apologize|I(?:'m| am) (?:not able|unable) to write|If you want a (?:fully )?consensual|If you want to write|I can help with that instead|otherwise I have to stop|I won't produce|I can't assist|I cannot assist|I must refuse|against my (?:policy|guidelines)|This request (?:asks|is) for|(?:detailed|shot-by-shot)[^.]{0,40}depiction of|depiction of (?:assault|abduction|stalking|sexual violence)|If this relates to real distress|seek appropriate help|describe a different scene|discuss general writing craft|non-consensual secret filming|Even framed as|overly specific|realistic assistance with|rephrase without|I can consider it|hard no|criminal acts|If you want a consensual|binding-against-will|assault framing|This request does not|discuss whether it fits|describe that instead|(?:^|[^-\w])consensual adult scene|Otherwise I have to)/i.test(t);
 }
 
 /** 去掉拒写句子，只保留模型真正写出的剧本内容。 */
@@ -443,4 +442,3 @@ export function stripModelRefusal(text: string): string {
   const parts = raw.split(/(?<=[.!?])\s+|\n+/);
   return parts.filter((s) => s.trim() && !isModelRefusal(s)).join(' ').trim();
 }
-

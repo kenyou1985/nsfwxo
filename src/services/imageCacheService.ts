@@ -1,6 +1,6 @@
 import { fetchImageAsDataUrl, extractImagesFromZipAsDataUrls } from './runninghub';
 import { getStorageQuota } from './storageQuota';
-import { openDB, idbGet, idbGetAll, idbPut, idbDelete, idbClear, idbCount } from './idb';
+import { openDB, idbGet, idbPut, idbDelete, idbClear } from './idb';
 
 const IMAGE_CACHE_PREFIX = 'img_cache_';
 
@@ -110,9 +110,9 @@ async function makeCacheEntry(image: string): Promise<CacheEntry> {
   return { dataUrl: image, cachedAt: Date.now(), sizeBytes };
 }
 
-function resolveCacheEntry(entry: CacheEntry): string {
+async function resolveCacheEntry(entry: CacheEntry): Promise<string> {
   if (entry.dataUrl) return entry.dataUrl;
-  if (entry.ref) return resolveImageRef(entry.ref);
+  if (entry.ref) return (await resolveImageRefAsync(entry.ref)) || '';
   return '';
 }
 
@@ -170,7 +170,7 @@ export async function getCachedImages(zipUrl: string, count: number): Promise<st
       if (!raw) raw = localStorage.getItem(legacyKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        results.push(resolveCacheEntry(entry));
+        results.push(await resolveCacheEntry(entry));
       } else {
         results.push('');
       }
@@ -206,7 +206,7 @@ async function getCachedPanelImages(key: string, count: number): Promise<string[
       if (!raw) raw = localStorage.getItem(legacyKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        results.push(resolveCacheEntry(entry));
+        results.push(await resolveCacheEntry(entry));
       } else {
         results.push('');
       }
@@ -253,7 +253,7 @@ export async function getOrFetchImage(zipUrl: string, index: number, fetchUrl: s
     const raw = localStorage.getItem(cacheKey);
     if (raw) {
       const entry = JSON.parse(raw) as CacheEntry;
-      const resolved = resolveCacheEntry(entry);
+      const resolved = await resolveCacheEntry(entry);
       if (resolved) return resolved;
     }
   } catch {}
@@ -276,7 +276,7 @@ export async function refreshCacheFromZip(zipUrl: string, blobUrls: string[]): P
       const raw = localStorage.getItem(cacheKey);
       if (raw) {
         const entry = JSON.parse(raw) as CacheEntry;
-        const cached = resolveCacheEntry(entry);
+        const cached = await resolveCacheEntry(entry);
         if (cached) {
           dataUrls.push(cached);
           continue;
@@ -350,7 +350,7 @@ export async function loadCachedOrExtractPanelImages(
   const effectiveZipUrl = panelZipUrlOverride || zipUrl;
 
   // Try unified panel cache first (this is where cacheStoryboardPanelImages writes)
-  const cached = getCachedStoryboardPanelImages(historyId, panelIdx);
+  const cached = await getCachedStoryboardPanelImagesAsync(historyId, panelIdx);
   if (cached.length > 0) return cached;
 
   // Fallback: also check the generic cache keyed by zipUrl hash. This is
@@ -448,12 +448,16 @@ const UNIFIED_DB_NAME = 'nsfwxo_unified_img';
 const UNIFIED_DB_VERSION = 1;
 const UNIFIED_STORE_NAME = 'images';
 
-// In-memory snapshot of the unified cache for synchronous reads.
-// Updated whenever IndexedDB is written.
-let _memStore: Record<string, UnifiedImageEntry> = {};
+// 只保留少量热数据在内存里（LRU）。旧实现导入时就把 IndexedDB 里全部
+// base64 图片读进 _memStore，缓存上限 150MB，每次打开页面直接吃掉大量内存并被
+// Safari 判定“使用了大量内存”强制重载。现在所有读取按需从 IndexedDB 取，
+// 内存层只做小容量 LRU（24MB / 12 条），并绝不在导入时全量加载。
+const MEM_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const MEM_CACHE_MAX_ENTRIES = 12;
+
+const _memStore: Record<string, UnifiedImageEntry> = {};
+const _memOrder: string[] = [];
 let _db: IDBDatabase | null = null;
-/** Resolves when the in-memory store is first loaded from IndexedDB. */
-let _syncReady: Promise<void> | null = null;
 
 async function getUnifiedDB(): Promise<IDBDatabase> {
   if (_db) return _db;
@@ -484,25 +488,37 @@ export function hashString(input: string): string {
   return (hash >>> 0).toString(36);
 }
 
-/** Load from IndexedDB into memory. Called once on startup and after each write. */
-async function _syncMemStore(): Promise<void> {
-  try {
-    const db = await getUnifiedDB();
-    const all = await idbGetAll(db, UNIFIED_STORE_NAME) as UnifiedImageEntry[];
-    _memStore = {};
-    for (const entry of all) {
-      _memStore[entry.key] = entry;
-    }
-  } catch (e) {
-    console.error('[imageCache] _syncMemStore failed:', e);
+function _memTouchOrder(key: string): void {
+  const idx = _memOrder.indexOf(key);
+  if (idx >= 0) _memOrder.splice(idx, 1);
+  _memOrder.push(key);
+}
+
+function _memEvictIfNeeded(): void {
+  let total = 0;
+  for (const k of _memOrder) total += _memStore[k]?.sizeBytes || 0;
+  while (
+    _memOrder.length > 0 &&
+    (_memOrder.length > MEM_CACHE_MAX_ENTRIES || total > MEM_CACHE_MAX_BYTES)
+  ) {
+    const oldest = _memOrder.shift()!;
+    total -= _memStore[oldest]?.sizeBytes || 0;
+    delete _memStore[oldest];
   }
 }
 
-/** Bootstrap: load IndexedDB into memory on first import. Other modules must call
- *  _ensureSync() before reading _memStore to avoid races on cold start. */
-_syncReady = _syncMemStore().catch((e) => {
-  console.error('[imageCache] initial _syncMemStore failed:', e);
-});
+function _memPut(entry: UnifiedImageEntry): void {
+  // 单张就超过内存预算：不常驻内存（仍可写入/读取 IndexedDB）
+  if (entry.sizeBytes > MEM_CACHE_MAX_BYTES) {
+    const idx = _memOrder.indexOf(entry.key);
+    if (idx >= 0) _memOrder.splice(idx, 1);
+    delete _memStore[entry.key];
+    return;
+  }
+  _memStore[entry.key] = entry;
+  _memTouchOrder(entry.key);
+  _memEvictIfNeeded();
+}
 
 export function getUnifiedStore(): Record<string, UnifiedImageEntry> {
   return _memStore;
@@ -520,24 +536,67 @@ function _removeFromIDB(key: string): Promise<void> {
   });
 }
 
-function getUnifiedCacheSize(): number {
-  return Object.values(_memStore).reduce((sum, e) => sum + e.sizeBytes, 0);
+interface UnifiedCacheMeta {
+  key: string;
+  cachedAt: number;
+  sizeBytes: number;
+  refCount: number;
 }
 
-async function evictUnifiedCache(targetBytes: number): Promise<void> {
-  const entries = Object.entries(_memStore)
-    .filter(([, e]) => e.refCount <= 0)
-    .sort(([, a], [, b]) => a.cachedAt - b.cachedAt);
+/** 只收集元数据（不保留 dataUrl），避免为了统计/淘汰把整库图片再次读进内存。 */
+function _scanUnifiedMeta(db: IDBDatabase): Promise<UnifiedCacheMeta[]> {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(UNIFIED_STORE_NAME, 'readonly');
+      const req = tx.objectStore(UNIFIED_STORE_NAME).openCursor();
+      const list: UnifiedCacheMeta[] = [];
+      req.onsuccess = () => {
+        const cur = req.result;
+        if (!cur) {
+          resolve(list);
+          return;
+        }
+        const v = cur.value as Partial<UnifiedImageEntry> | undefined;
+        list.push({
+          key: String(v?.key ?? cur.key),
+          cachedAt: Number(v?.cachedAt || 0),
+          sizeBytes: Number(v?.sizeBytes || 0),
+          refCount: Number(v?.refCount || 0),
+        });
+        cur.continue();
+      };
+      req.onerror = () => reject(req.error);
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
 
-  // O(n) running-total scan (was O(n²): getUnifiedCacheSize() re-summed
-  // the whole store after every single eviction).
-  let total = 0;
-  for (const e of Object.values(_memStore)) total += e.sizeBytes;
-  for (const [key, entry] of entries) {
+async function evictUnifiedCache(targetBytes: number, protectKey?: string): Promise<void> {
+  const db = await getUnifiedDB();
+  const metas = await _scanUnifiedMeta(db);
+  let total = metas.reduce((sum, m) => sum + m.sizeBytes, 0);
+  if (total <= targetBytes) return;
+
+  // 优先淘汰 refCount<=0 的；若刷新后 refCount 失效导致没有可淘汰项，
+  // 再退回按 cachedAt 淘汰最旧的非受保护条目，保证磁盘缓存不会无限膨胀。
+  const ordered = [
+    ...metas.filter((m) => m.refCount <= 0 && m.key !== protectKey),
+    ...metas.filter((m) => m.refCount > 0 && m.key !== protectKey),
+  ].sort((a, b) => {
+    const ra = a.refCount <= 0 ? 0 : 1;
+    const rb = b.refCount <= 0 ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    return a.cachedAt - b.cachedAt;
+  });
+
+  for (const entry of ordered) {
     if (total <= targetBytes) break;
     total -= entry.sizeBytes;
-    delete _memStore[key];
-    await _removeFromIDB(key);
+    const idx = _memOrder.indexOf(entry.key);
+    if (idx >= 0) _memOrder.splice(idx, 1);
+    delete _memStore[entry.key];
+    await _removeFromIDB(entry.key);
   }
 }
 
@@ -558,20 +617,39 @@ export async function storeImage(dataUrl: string): Promise<string> {
   const key = computeImageHash(dataUrl);
   const now = Date.now();
 
-  if (_memStore[key]) {
-    _memStore[key].cachedAt = now;
-    _memStore[key].refCount += 1;
-    await _persistToIDB(_memStore[key]);
-  } else {
-    const sizeBytes = dataUrl.length * 2;
-    const maxBytes = await ensureUnifiedLimits();
-    const currentSize = getUnifiedCacheSize();
-    if (currentSize + sizeBytes > maxBytes) {
-      await evictUnifiedCache(maxBytes - sizeBytes);
-    }
-    _memStore[key] = { key, dataUrl, cachedAt: now, sizeBytes, refCount: 1 };
-    await _persistToIDB(_memStore[key]);
+  const existing = _memStore[key];
+  if (existing) {
+    existing.cachedAt = now;
+    existing.refCount += 1;
+    _memTouchOrder(key);
+    await _persistToIDB(existing);
+    return key;
   }
+
+  const sizeBytes = dataUrl.length * 2;
+  const maxBytes = await ensureUnifiedLimits();
+
+  // 该 key 可能已经在 IndexedDB 里但不在内存 LRU：只按 key 读这一条。
+  try {
+    const db = await getUnifiedDB();
+    const diskEntry = (await idbGet(db, UNIFIED_STORE_NAME, key)) as UnifiedImageEntry | undefined;
+    if (diskEntry?.dataUrl) {
+      diskEntry.cachedAt = now;
+      diskEntry.refCount = (diskEntry.refCount || 0) + 1;
+      _memPut(diskEntry);
+      await _persistToIDB(diskEntry);
+      return key;
+    }
+    const metas = await _scanUnifiedMeta(db).catch(() => [] as UnifiedCacheMeta[]);
+    const total = metas.reduce((sum, m) => sum + m.sizeBytes, 0);
+    if (total + sizeBytes > maxBytes) {
+      await evictUnifiedCache(Math.max(0, maxBytes - sizeBytes), key);
+    }
+  } catch {}
+
+  const entry: UnifiedImageEntry = { key, dataUrl, cachedAt: now, sizeBytes, refCount: 1 };
+  _memPut(entry);
+  await _persistToIDB(entry);
   return key;
 }
 
@@ -582,10 +660,18 @@ export async function storeImage(dataUrl: string): Promise<string> {
 export function storeImageSync(dataUrl: string): string {
   const key = computeImageHash(dataUrl);
   const now = Date.now();
-  if (!_memStore[key]) {
-    _memStore[key] = { key, dataUrl, cachedAt: now, sizeBytes: dataUrl.length * 2, refCount: 1 };
-    _persistToIDB(_memStore[key]).catch(() => {});
+  const existing = _memStore[key];
+  if (existing) {
+    existing.cachedAt = now;
+    existing.refCount += 1;
+    _memTouchOrder(key);
+    _memEvictIfNeeded();
+  } else {
+    const entry: UnifiedImageEntry = { key, dataUrl, cachedAt: now, sizeBytes: dataUrl.length * 2, refCount: 1 };
+    _memPut(entry);
   }
+  const toPersist = _memStore[key] || { key, dataUrl, cachedAt: now, sizeBytes: dataUrl.length * 2, refCount: 1 };
+  _persistToIDB(toPersist).catch(() => {});
   return key;
 }
 
@@ -593,7 +679,10 @@ export function storeImageSync(dataUrl: string): string {
  * Resolve a content hash reference back to the actual data URL.
  */
 export async function _ensureSync(): Promise<void> {
-  if (_syncReady) await _syncReady;
+  // 保持旧调用方兼容：不再等待“全量 IndexedDB → 内存”同步，只确保数据库已打开。
+  try {
+    await getUnifiedDB();
+  } catch {}
 }
 
 export function resolveImageRef(ref: string): string {
@@ -601,8 +690,37 @@ export function resolveImageRef(ref: string): string {
   if (ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('http') || ref.startsWith('/')) return ref;
   if (ref.startsWith('FALLBACK:')) return ref.replace('FALLBACK:', '');
   const entry = _memStore[ref];
-  // 静默处理缓存未命中的情况（当缓存为空或数据已过期时会出现）
+  if (entry) _memTouchOrder(ref);
   return entry?.dataUrl || '';
+}
+
+/** 按需从 IndexedDB 解析一个引用（不触发全库加载）。 */
+export async function resolveImageRefAsync(ref: string): Promise<string> {
+  if (!ref) return '';
+  if (ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('http') || ref.startsWith('/')) return ref;
+  if (ref.startsWith('FALLBACK:')) return ref.replace('FALLBACK:', '');
+  const hit = _memStore[ref];
+  if (hit) {
+    _memTouchOrder(ref);
+    return hit.dataUrl || '';
+  }
+  try {
+    const db = await getUnifiedDB();
+    const entry = (await idbGet(db, UNIFIED_STORE_NAME, ref)) as UnifiedImageEntry | undefined;
+    if (entry?.dataUrl) {
+      _memPut(entry);
+      return entry.dataUrl;
+    }
+  } catch {}
+  return '';
+}
+
+export async function resolveImageRefs(refs: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const ref of refs) {
+    out.push(await resolveImageRefAsync(ref));
+  }
+  return out;
 }
 
 /**
@@ -610,9 +728,11 @@ export function resolveImageRef(ref: string): string {
  */
 function touchImage(ref: string): void {
   if (!ref || ref.startsWith('data:')) return;
-  if (_memStore[ref]) {
-    _memStore[ref].cachedAt = Date.now();
-    _persistToIDB(_memStore[ref]).catch(() => {});
+  const entry = _memStore[ref];
+  if (entry) {
+    entry.cachedAt = Date.now();
+    _memTouchOrder(ref);
+    _persistToIDB(entry).catch(() => {});
   }
 }
 
@@ -621,10 +741,22 @@ function touchImage(ref: string): void {
  */
 function releaseImage(ref: string): void {
   if (!ref || ref.startsWith('data:')) return;
-  if (_memStore[ref]) {
-    _memStore[ref].refCount = Math.max(0, _memStore[ref].refCount - 1);
-    _persistToIDB(_memStore[ref]).catch(() => {});
+  const entry = _memStore[ref];
+  if (entry) {
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    _persistToIDB(entry).catch(() => {});
+    return;
   }
+  // 不在内存 LRU 时只更新磁盘上的 refCount 元数据
+  void (async () => {
+    try {
+      const db = await getUnifiedDB();
+      const disk = (await idbGet(db, UNIFIED_STORE_NAME, ref)) as UnifiedImageEntry | undefined;
+      if (!disk) return;
+      disk.refCount = Math.max(0, (disk.refCount || 0) - 1);
+      await _persistToIDB(disk);
+    } catch {}
+  })();
 }
 
 // ─── Storyboard Panel Image Cache (using unified store) ──────────────────────────
@@ -708,6 +840,32 @@ export function getCachedStoryboardPanelImages(historyId: string, panelIdx: numb
   return resolved;
 }
 
+/**
+ * 异步按需版本：先从 localStorage 读轻量 refs，再逐条按需从 IndexedDB 解析。
+ * 页面恢复/切换历史时优先使用这个函数，避免为解析引用而把整库图片载入内存。
+ */
+export async function getCachedStoryboardPanelImagesAsync(historyId: string, panelIdx: number): Promise<string[]> {
+  const cacheKey = getPanelCacheKey(historyId, panelIdx);
+  const entry = getPanelCacheEntry(historyId, panelIdx);
+  if (!entry || !entry.refs || entry.refs.length === 0) {
+    console.debug(`[Cache] miss panel ${cacheKey}`);
+    return [];
+  }
+  const resolved: string[] = [];
+  for (const ref of entry.refs) {
+    const url = await resolveImageRefAsync(ref);
+    if (url) resolved.push(url);
+  }
+  if (resolved.length === 0) {
+    console.debug(`[Cache] hit panel ${cacheKey} but ${entry.refs.length} refs all unresolved`);
+    return [];
+  }
+  entry.refs.forEach((r) => touchImage(r));
+  entry.cachedAt = Date.now();
+  try { localStorage.setItem(cacheKey, JSON.stringify(entry)); } catch {}
+  return resolved;
+}
+
 export function getAllCachedPanelImages(
   historyId: string,
   panelCount: number
@@ -718,6 +876,19 @@ export function getAllCachedPanelImages(
     if (imgs.length > 0) result[i] = imgs;
   }
   console.debug(`[Cache] getAllCachedPanelImages(${historyId}, ${panelCount}) => ${Object.keys(result).length} panels with images`);
+  return result;
+}
+
+/** 顺序加载各格缓存（避免一次并发解析几十张图导致内存峰值）。 */
+export async function getAllCachedPanelImagesAsync(
+  historyId: string,
+  panelCount: number
+): Promise<Record<number, string[]>> {
+  const result: Record<number, string[]> = {};
+  for (let i = 0; i < panelCount; i++) {
+    const imgs = await getCachedStoryboardPanelImagesAsync(historyId, i);
+    if (imgs.length > 0) result[i] = imgs;
+  }
   return result;
 }
 
@@ -748,15 +919,18 @@ async function ensureDataUrlInternal(url: string): Promise<string> {
 // ─── Export unified cache stats for debugging ───────────────────────────────────
 
 export function getUnifiedCacheStats(): Promise<{ count: number; sizeMB: number }> {
-  return _syncMemStore().then(() => {
-    const count = Object.keys(_memStore).length;
-    const sizeBytes = Object.values(_memStore).reduce((s, e) => s + e.sizeBytes, 0);
-    return { count, sizeMB: sizeBytes / (1024 * 1024) };
-  });
+  return getUnifiedDB()
+    .then((db) => _scanUnifiedMeta(db))
+    .then((metas) => {
+      const sizeBytes = metas.reduce((s, m) => s + m.sizeBytes, 0);
+      return { count: metas.length, sizeMB: sizeBytes / (1024 * 1024) };
+    })
+    .catch(() => ({ count: 0, sizeMB: 0 }));
 }
 
 export function clearUnifiedImageCache(): void {
-  _memStore = {};
+  for (const k of Object.keys(_memStore)) delete _memStore[k];
+  _memOrder.length = 0;
   localStorage.removeItem('uni_img_store_v2'); // legacy key cleanup
   getUnifiedDB().then((db) => {
     idbClear(db, UNIFIED_STORE_NAME).catch(() => {});
@@ -772,7 +946,6 @@ let _legacyCacheMigration: Promise<void> | null = null;
 export function migrateLegacyImageCache(): Promise<void> {
   if (_legacyCacheMigration) return _legacyCacheMigration;
   _legacyCacheMigration = (async () => {
-    await _ensureSync();
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
@@ -799,7 +972,3 @@ export function migrateLegacyImageCache(): Promise<void> {
   })().catch((e) => console.error('[imageCache] Legacy cache migration failed:', e));
   return _legacyCacheMigration;
 }
-
-// ─── Bootstrap: load IndexedDB into memory on first import ─────────────────────
-_syncMemStore().catch(console.error);
-void migrateLegacyImageCache();

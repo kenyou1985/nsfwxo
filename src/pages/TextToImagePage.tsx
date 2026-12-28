@@ -1,11 +1,10 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { Settings2, Sparkles, LayoutTemplate } from 'lucide-react';
+import { Settings2, Sparkles, ArrowLeftRight, Loader2 } from 'lucide-react';
 import { TagPanel } from '../components/TagPanel';
 import { ParameterSlider } from '../components/ParameterSlider';
 import { ParameterSelect } from '../components/ParameterSelect';
 import { RunningHubModelPicker } from '../components/RunningHubModelPicker';
 import { DaotaiImagePanel, type DaotaiGenerationMode } from '../components/DaotaiImagePanel';
-import { GenerateButton } from '../components/GenerateButton';
 import { ImageGrid } from '../components/ImageGrid';
 import { TaskList } from '../components/TaskList';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -17,7 +16,7 @@ import type { WeightMode } from '../components/PromptEditor';
 import { buildTxt2ImgNodeList } from '../utils/txt2imgNodeBuilder';
 import { expandPrompt } from '../services/promptApi';
 import { PosePresetSelector } from '../components/PosePresetSelector';
-import { addFavorite, removeFavorite, getFavorites } from '../services/storage';
+import { addFavorite, removeFavorite, getFavorites, getBackendUrl } from '../services/storage';
 import { logger } from '../utils/clientLogger';
 import { getLoraDefault, getCheckpointDefault, getUnetDefault, getDefaultWorkflow, setDefaultWorkflow } from '../services/modelDefaultsService';
 
@@ -26,6 +25,27 @@ interface SelectedTag {
   weight: WeightMode;
   order: number;
 }
+
+interface DaotaiModelOption {
+  key: string;
+  name: string;
+  t2i_only?: boolean;
+}
+
+const DAOTAI_MODEL_FALLBACK: DaotaiModelOption[] = [
+  { key: 'krea2', name: 'Krea2 最强N版（文生图）' },
+  { key: 'qwen-image-2.1', name: 'Qwen-Image-2.1（文生图）' },
+  { key: 'moss', name: 'moss文生图' },
+];
+
+const DAOTAI_RATIO_OPTIONS = [
+  { value: '16:9', label: '16:9 横屏' },
+  { value: '9:16', label: '9:16 竖屏' },
+  { value: '1:1', label: '1:1 方形' },
+  { value: '4:3', label: '4:3 横屏' },
+  { value: '3:4', label: '3:4 竖屏' },
+  { value: '21:9', label: '21:9 宽屏' },
+];
 
 interface TextToImagePageProps {
   apiKey: string;
@@ -89,6 +109,33 @@ export function TextToImagePage({
   // 默认竖屏 9:16（用户要求：默认导演台 Krea2 文生图比例 = 9:16 竖屏）
   const [daotaiRatio, setDaotaiRatio] = useState<string>('9:16');
   const [daotaiBatch, setDaotaiBatch] = useState<number>(1);
+  const [daotaiModels, setDaotaiModels] = useState<DaotaiModelOption[]>(DAOTAI_MODEL_FALLBACK);
+
+  // 拉取后端可用的导演台文生图模型列表（失败时保留内置兜底）
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const base = getBackendUrl().replace(/\/$/, '');
+        const resp = await fetch(`${base}/api/daotai/image/models`);
+        if (!resp.ok) return;
+        const data = (await resp.json()) as { models?: DaotaiModelOption[] };
+        const list = (data.models || [])
+          .filter((m) => m && m.key && (m.t2i_only || m.key === 'qwen-image-2.1'))
+          .map((m) => ({ key: m.key, name: m.name || m.key }));
+        if (!cancelled && list.length > 0) setDaotaiModels(list);
+      } catch {
+        // 保留兜底列表
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (daotaiModels.length > 0 && !daotaiModels.some((m) => m.key === daotaiModelKey)) {
+      setDaotaiModelKey(daotaiModels[0].key);
+    }
+  }, [daotaiModels, daotaiModelKey]);
 
   // Tag management
   const [positiveTags, setPositiveTags] = useState<SelectedTag[]>([]);
@@ -100,11 +147,11 @@ export function TextToImagePage({
   const [displayLang, setDisplayLang] = useState<'en' | 'zh'>('zh');
 
   // UI state — 桌面端两个折叠面板各自独立的 open 状态，避免和移动端的 advancedOpen 互相影响
-  const [basicOpen, setBasicOpen] = useState(true);
   const [loraOpen, setLoraOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [isGeneratingFromPrompt, setIsGeneratingFromPrompt] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [expandedPrompt, setExpandedPrompt] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -385,6 +432,7 @@ export function TextToImagePage({
   }, [params, buildFinalPrompt, buildNegativePrompt]);
 
   const handleGenerate = async () => {
+    if (isSubmitting) return;
     // 导演台模式：底部「开始生成」按钮走导演台 Krea2 / Krea2-muse 通道（免扣费）
     if (generationMode === 'daotai') {
       const userText = daotaiPrompt.trim();
@@ -396,6 +444,7 @@ export function TextToImagePage({
         onError(`任务队列已满（最多 ${MAX_TASKS} 个任务），请等待当前任务完成`);
         return;
       }
+      setIsSubmitting(true);
       try {
         // model 原样透传给后端（后端按 IMG_WF_REGISTRY.key 匹配工作流），未知 key 回落 krea2
         const KNOWN = ['krea2', 'krea2-muse', 'qwen-image-2.1', 'moss'];
@@ -410,6 +459,8 @@ export function TextToImagePage({
         setDaotaiPrompt('');
       } catch (err) {
         onError(err instanceof Error ? err.message : '提交失败');
+      } finally {
+        setIsSubmitting(false);
       }
       return;
     }
@@ -423,6 +474,7 @@ export function TextToImagePage({
       onError(`任务队列已满（最多 ${MAX_TASKS} 个任务），请等待当前任务完成`);
       return;
     }
+    setIsSubmitting(true);
     try {
       const nodeList = buildNodeList();
       const combinedPrompt = customPrompt || params.prompt || finalPrompt;
@@ -430,6 +482,8 @@ export function TextToImagePage({
       onSuccess('任务已提交');
     } catch (err) {
       onError(err instanceof Error ? err.message : '提交失败');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -446,9 +500,137 @@ export function TextToImagePage({
   const allImages = txt2imgTasks.flatMap((t: QueuedTask) => t.images);
 
   const totalSelected = positiveTags.length + negativeTags.length;
+  const officialLabel = `原官方 ${currentDefaultLabel.replace('文生图', '').trim()}`;
+  const dimOptions = (current: number) =>
+    Array.from(new Set([...Array.from({ length: 25 }, (_, i) => 512 + i * 64), current])).sort((a, b) => a - b);
 
   return (
     <div className="space-y-4 animate-fade-in">
+      {/* Sticky 顶部工具栏：模式切换 + 参数 + 开始生成（滚动时始终可见） */}
+      <div className="sticky top-[104px] lg:top-[101px] z-30 rounded-xl border border-border bg-white/95 backdrop-blur-md shadow-lg shadow-primary/5 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 模式切换 */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Sparkles size={14} className={generationMode === 'daotai' ? 'text-accent' : 'text-primary'} />
+            <button
+              type="button"
+              onClick={() => setGenerationMode(generationMode === 'daotai' ? 'official' : 'daotai')}
+              disabled={taskManager.isFull || isSubmitting}
+              title="切换 导演台 Krea2 / 原官方工作流"
+              className="flex items-center gap-1 h-8 px-2.5 rounded-lg border border-border bg-bg-elevated hover:bg-bg-hover text-[11px] font-medium text-text-primary transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <ArrowLeftRight size={11} className="text-text-tertiary" />
+              {generationMode === 'daotai' ? '导演台 Krea2' : officialLabel}
+            </button>
+            <span className={`text-[10px] font-medium whitespace-nowrap ${generationMode === 'daotai' ? 'text-accent' : 'text-text-tertiary'}`}>
+              {generationMode === 'daotai' ? '免扣费' : '扣费'}
+            </span>
+          </div>
+
+          <div className="h-5 w-px bg-border hidden sm:block shrink-0" />
+
+          {generationMode === 'daotai' ? (
+            <>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">模型</span>
+                <select
+                  value={daotaiModelKey}
+                  onChange={(e) => setDaotaiModelKey(e.target.value)}
+                  disabled={taskManager.isFull || isSubmitting}
+                  className="h-8 max-w-[150px] sm:max-w-[190px] rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {daotaiModels.map((m) => (
+                    <option key={m.key} value={m.key}>{m.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">比例</span>
+                <select
+                  value={daotaiRatio}
+                  onChange={(e) => setDaotaiRatio(e.target.value)}
+                  disabled={taskManager.isFull || isSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {DAOTAI_RATIO_OPTIONS.map((r) => (
+                    <option key={r.value} value={r.value}>{r.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">张数</span>
+                <select
+                  value={daotaiBatch}
+                  onChange={(e) => setDaotaiBatch(Number(e.target.value))}
+                  disabled
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary disabled:opacity-70"
+                >
+                  <option value={1}>2 张（固定）</option>
+                </select>
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">宽</span>
+                <select
+                  value={params.width}
+                  onChange={(e) => updateParam('width', Number(e.target.value))}
+                  disabled={taskManager.isFull || isSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {dimOptions(params.width).map((v) => (
+                    <option key={v} value={v}>{v}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">高</span>
+                <select
+                  value={params.height}
+                  onChange={(e) => updateParam('height', Number(e.target.value))}
+                  disabled={taskManager.isFull || isSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {dimOptions(params.height).map((v) => (
+                    <option key={v} value={v}>{v}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">张数</span>
+                <select
+                  value={params.imageCount}
+                  onChange={(e) => updateParam('imageCount', Number(e.target.value))}
+                  disabled={taskManager.isFull || isSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {[1, 2, 3, 4, 5, 6].map((n) => (
+                    <option key={n} value={n}>{n} 张</option>
+                  ))}
+                </select>
+              </label>
+            </>
+          )}
+
+          {/* 开始生成：紧贴张数右侧 */}
+          <button
+            type="button"
+            onClick={handleGenerate}
+            disabled={taskManager.isFull || isSubmitting}
+            title={generationMode === 'official' ? `已选 ${totalSelected} 个标签` : undefined}
+            className={`flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-semibold transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${
+              taskManager.isFull || isSubmitting
+                ? 'bg-bg-elevated text-text-tertiary cursor-not-allowed'
+                : 'bg-primary text-white hover:bg-primary-hover shadow-sm'
+            }`}
+          >
+            {isSubmitting ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+            {isSubmitting ? '生成中…' : taskManager.isFull ? '队列已满' : '开始生成'}
+          </button>
+        </div>
+      </div>
+
       {/* Task list */}
       <TaskList
         tasks={txt2imgTasks}
@@ -457,60 +639,18 @@ export function TextToImagePage({
         onRegenerate={taskManager.regenerateTask}
       />
 
-      {/* 导演台 Krea2 文生图面板 — 状态由本组件持有，传入受控 props */}
-      <DaotaiImagePanel
-        apiKey={apiKey}
-        onError={onError}
-        onSuccess={onSuccess}
-        taskManager={taskManager}
-        generationMode={generationMode}
-        onGenerationModeChange={setGenerationMode}
-        prompt={daotaiPrompt}
-        onPromptChange={setDaotaiPrompt}
-        modelKey={daotaiModelKey}
-        onModelKeyChange={setDaotaiModelKey}
-        ratio={daotaiRatio}
-        onRatioChange={setDaotaiRatio}
-        batch={daotaiBatch}
-        onBatchChange={setDaotaiBatch}
-      />
+      {/* 导演台 Krea2 提示词面板（仅导演台模式显示；参数已移到顶部固定栏） */}
+      {generationMode === 'daotai' && (
+        <DaotaiImagePanel
+          prompt={daotaiPrompt}
+          onPromptChange={setDaotaiPrompt}
+          modelName={daotaiModels.find((m) => m.key === daotaiModelKey)?.name}
+          taskManager={taskManager}
+        />
+      )}
 
       {/* Desktop: Two-column layout */}
       <div className="hidden xl:block">
-        {/* Top row: Size controls + Image count */}
-        <div className="rounded-2xl bg-white border border-border shadow-card p-4 mb-4">
-          <div className="grid grid-cols-3 gap-6">
-            <ParameterSlider
-              label="宽度"
-              value={params.width}
-              min={512}
-              max={2048}
-              step={64}
-              onChange={(v) => updateParam('width', v)}
-              unit="px"
-              disabled={taskManager.isFull}
-            />
-            <ParameterSlider
-              label="高度"
-              value={params.height}
-              min={512}
-              max={2048}
-              step={64}
-              onChange={(v) => updateParam('height', v)}
-              unit="px"
-              disabled={taskManager.isFull}
-            />
-            <ParameterSlider
-              label="图片数量"
-              value={params.imageCount}
-              min={1}
-              max={6}
-              onChange={(v) => updateParam('imageCount', v)}
-              disabled={taskManager.isFull}
-            />
-          </div>
-        </div>
-
         {/* Main content: Tag panel (full width on desktop) */}
         <TagPanel
           positiveTags={positiveTags}
@@ -794,75 +934,10 @@ export function TextToImagePage({
           )}
         </div>
 
-        {/* Desktop: Generate button at bottom */}
-        <div className="pt-2 pb-4">
-          <GenerateButton
-            onClick={handleGenerate}
-            isLoading={false}
-            disabled={taskManager.isFull}
-            label={taskManager.isFull ? '队列已满' : `开始生成${totalSelected > 0 ? ` (${totalSelected}标签)` : ''}`}
-          />
-        </div>
       </div>
 
       {/* Mobile/Tablet: Single column layout */}
       <div className="xl:hidden space-y-3">
-        {/* Size controls — 直接复用 PosePresetSelector 的折叠面板模式 */}
-        <div className="border border-border rounded-xl bg-white overflow-hidden">
-          <div
-            onClick={() => setBasicOpen((v) => !v)}
-            className="w-full px-4 py-3 flex items-center justify-between bg-bg-elevated hover:bg-bg-hover transition-colors cursor-pointer select-none"
-          >
-            <div className="flex items-center gap-2">
-              <LayoutTemplate size={14} className="text-text-tertiary" />
-              <span className="text-sm font-medium text-text-primary">尺寸设置</span>
-            </div>
-            <svg
-              className={`w-4 h-4 text-text-tertiary transition-transform ${basicOpen ? 'rotate-180' : ''}`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </div>
-
-          {basicOpen && (
-            <div className="p-3 border-t border-border">
-              <div className="space-y-4">
-                <ParameterSlider
-                  label="宽度"
-                  value={params.width}
-                  min={512}
-                  max={2048}
-                  step={64}
-                  onChange={(v) => updateParam('width', v)}
-                  unit="px"
-                  disabled={taskManager.isFull}
-                />
-                <ParameterSlider
-                  label="高度"
-                  value={params.height}
-                  min={512}
-                  max={2048}
-                  step={64}
-                  onChange={(v) => updateParam('height', v)}
-                  unit="px"
-                  disabled={taskManager.isFull}
-                />
-                <ParameterSlider
-                  label="图片数量"
-                  value={params.imageCount}
-                  min={1}
-                  max={6}
-                  onChange={(v) => updateParam('imageCount', v)}
-                  disabled={taskManager.isFull}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* Tag Panel — full width on mobile, stacked with editor inline */}
         <TagPanel
             positiveTags={positiveTags}
@@ -1075,15 +1150,6 @@ export function TextToImagePage({
           )}
         </div>
 
-        {/* Generate button at bottom of mobile */}
-        <div className="pt-1 pb-2">
-          <GenerateButton
-            onClick={handleGenerate}
-            isLoading={false}
-            disabled={taskManager.isFull}
-            label={taskManager.isFull ? '队列已满' : `开始生成${totalSelected > 0 ? ` (${totalSelected}标签)` : ''}`}
-          />
-        </div>
       </div>
 
       {/* Generated images gallery */}

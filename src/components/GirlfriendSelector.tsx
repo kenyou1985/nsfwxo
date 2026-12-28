@@ -45,6 +45,8 @@ export function GirlfriendSelector({
   const [activeTab, setActiveTab] = useState<'presets' | 'custom'>('presets');
   const [collapsed, setCollapsed] = useState(true);
   const [genderFilter, setGenderFilter] = useState<'all' | 'female' | 'male'>('all');
+  const [regionFilter, setRegionFilter] = useState<'all' | 'jp' | 'west'>('all');
+  const [searchText, setSearchText] = useState('');
   const [customGirlfriends, setCustomGirlfriends] = useState<CustomGirlfriend[]>(() =>
     getCustomGirlfriends()
   );
@@ -142,6 +144,7 @@ export function GirlfriendSelector({
       setUploadingPreview(null);
       onSelect(preset);
       setActiveTab('custom');
+      setCollapsed(true);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -166,9 +169,32 @@ export function GirlfriendSelector({
     setPreviewModal(gf);
   };
 
-  const presets = DEFAULT_GIRLFRIEND_PRESETS.filter(
-    (p) => genderFilter === 'all' || (p.gender ?? 'female') === genderFilter,
-  );
+  // 选中数字人后自动折叠面板（折叠态在标题栏显示已选角色），需要增减角色时再展开
+  const handleSelectAndCollapse = useCallback((gf: GirlfriendPreset) => {
+    onSelect(gf);
+    setCollapsed(true);
+  }, [onSelect]);
+
+  const selectedNames = activeSelectedIds
+    .map((id) => {
+      const clean = id.startsWith('custom_') ? id.slice(7) : id;
+      const found = [...DEFAULT_GIRLFRIEND_PRESETS, ...customPresets].find(
+        (g) => (g.isCustom ? `custom_${g.id}` : g.id) === id || g.id === clean,
+      );
+      return found?.nameZh || found?.name || clean;
+    })
+    .filter(Boolean);
+
+  const searchLower = searchText.trim().toLowerCase();
+  const presets = DEFAULT_GIRLFRIEND_PRESETS.filter((p) => {
+    if (genderFilter !== 'all' && (p.gender ?? 'female') !== genderFilter) return false;
+    if (regionFilter !== 'all' && p.region !== regionFilter) return false;
+    if (searchLower) {
+      const hay = `${p.name} ${p.nameZh} ${p.description} ${p.tags.join(' ')}`.toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    return true;
+  });
 
   return (
     <>
@@ -179,6 +205,15 @@ export function GirlfriendSelector({
             <Heart size={12} className="text-red-400" />
             <span className="text-xs font-medium text-text-primary">AI 角色</span>
             <ChevronDown size={11} className={`text-text-tertiary transition-transform ${collapsed ? '' : 'rotate-180'}`} />
+            {collapsed && selectedNames.length > 0 && (
+              <span className="ml-1 flex items-center gap-1 min-w-0">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-600 font-medium whitespace-nowrap">
+                  {selectedNames.length > 2
+                    ? `已选 ${selectedNames.length} 位`
+                    : selectedNames.join('、')}
+                </span>
+              </span>
+            )}
           </button>
           <div className="flex items-center gap-1.5">
             <span className="text-[10px] text-text-tertiary">
@@ -230,40 +265,79 @@ export function GirlfriendSelector({
           </button>
         </div>
 
-        {/* 性别分类 */}
+        {/* 性别 / 地区 / 搜索 筛选 */}
         {activeTab === 'presets' && (
-          <div className="flex items-center gap-1 px-3 pt-2">
-            {([
-              ['all', '全部'],
-              ['female', '女'],
-              ['male', '男'],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                onClick={() => setGenderFilter(key)}
-                className={`px-2.5 py-1 rounded-full text-[10px] font-medium transition-all ${
-                  genderFilter === key
-                    ? 'bg-red-500 text-white'
-                    : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 pt-2.5">
+            <div className="flex items-center gap-1">
+              {([
+                ['all', '全部'],
+                ['female', '女'],
+                ['male', '男'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setGenderFilter(key)}
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-medium transition-all ${
+                    genderFilter === key
+                      ? 'bg-red-500 text-white'
+                      : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="w-px h-3.5 bg-border" />
+            <div className="flex items-center gap-1">
+              {([
+                ['all', '全部地区'],
+                ['jp', '日本'],
+                ['west', '欧美'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setRegionFilter(key)}
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-medium transition-all ${
+                    regionFilter === key
+                      ? 'bg-slate-800 text-white'
+                      : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="ml-auto flex items-center gap-1.5">
+              <input
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="搜索角色名…"
+                className="w-36 px-2.5 py-1 rounded-lg bg-bg-elevated border border-transparent focus:border-red-300 focus:bg-white focus:outline-none text-[10px] text-text-primary placeholder:text-text-tertiary/70 transition-colors"
+              />
+            </div>
           </div>
         )}
 
-        {/* Grid — compact circular avatars */}
-        <div className="p-3">
+        {/* Grid — 大尺寸紧密圆形头像，宽屏一行 20 个 */}
+        <div className="px-2 pt-2 pb-2.5">
           {activeTab === 'presets' && (
-            <CompactAvatarGrid
-              girlfriends={presets}
-              selectedIds={activeSelectedIds}
-              onSelect={onSelect}
-              onDoubleClick={handleDoubleClick}
-              onDelete={undefined}
-              disabled={disabled}
-            />
+            <div className="max-h-[600px] overflow-y-auto overscroll-contain pr-0.5">
+              {presets.length === 0 ? (
+                <div className="text-center py-8">
+                  <Image size={22} className="mx-auto text-text-tertiary/20 mb-1.5" />
+                  <p className="text-[11px] text-text-tertiary">没有匹配的角色</p>
+                </div>
+              ) : (
+                <CompactAvatarGrid
+                  girlfriends={presets}
+                  selectedIds={activeSelectedIds}
+                  onSelect={handleSelectAndCollapse}
+                  onDoubleClick={handleDoubleClick}
+                  onDelete={undefined}
+                  disabled={disabled}
+                />
+              )}
+            </div>
           )}
           {activeTab === 'custom' && (
             <>
@@ -277,7 +351,7 @@ export function GirlfriendSelector({
                 <CompactAvatarGrid
                   girlfriends={customPresets}
                   selectedIds={activeSelectedIds}
-                  onSelect={onSelect}
+                  onSelect={handleSelectAndCollapse}
                   onDoubleClick={handleDoubleClick}
                   onDelete={(id, e) => handleDeleteCustom(id.replace('custom_', ''), e)}
                   disabled={disabled}
@@ -450,14 +524,14 @@ export function GirlfriendSelector({
           onClick={() => setPreviewModal(null)}
         >
           <div className="absolute inset-0 bg-black/85 backdrop-blur-sm" />
-          <div className="relative flex flex-col items-center max-w-sm w-full animate-slide-in-bottom">
+          <div className={`relative flex flex-col items-center w-full animate-slide-in-bottom ${previewModal.region ? 'max-w-[340px]' : 'max-w-sm'}`}>
             <button
               onClick={() => setPreviewModal(null)}
               className="absolute -top-10 right-0 w-8 h-8 rounded-full bg-white/10 flex items-center justify-center hover:bg-white/20 transition-colors"
             >
               <X size={16} className="text-white" />
             </button>
-            <div className="relative rounded-2xl overflow-hidden shadow-2xl w-full" style={{ aspectRatio: '9/16' }}>
+            <div className="relative rounded-2xl overflow-hidden shadow-2xl w-full" style={{ aspectRatio: previewModal.region ? '1 / 1' : '9/16' }}>
               <img
                 src={previewModal.portraitUrl}
                 alt={previewModal.name}
@@ -499,7 +573,7 @@ function CompactAvatarGrid({
   disabled,
 }: CompactAvatarGridProps) {
   return (
-    <div className="grid grid-cols-5 gap-2">
+    <div className="grid grid-cols-[repeat(5,minmax(0,1fr))] sm:grid-cols-[repeat(8,minmax(0,1fr))] md:grid-cols-[repeat(10,minmax(0,1fr))] lg:grid-cols-[repeat(14,minmax(0,1fr))] xl:grid-cols-[repeat(20,minmax(0,1fr))] gap-x-1 gap-y-2.5">
       {girlfriends.map((gf) => (
         <AvatarBubble
           key={gf.id}
@@ -562,10 +636,10 @@ function AvatarBubble({
   };
 
   return (
-    <div className="flex flex-col items-center gap-0.5 group">
+    <div className="flex flex-col items-center gap-1 group min-w-0">
       {/* Avatar Circle */}
       <div
-        className={`relative cursor-pointer transition-all ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+        className={`relative w-full cursor-pointer transition-all ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         title={`${girlfriend.nameZh || girlfriend.name} — 双击预览`}
@@ -573,9 +647,9 @@ function AvatarBubble({
         <button
           onClick={handleSetDefault}
           title={isDefault ? '当前默认锚定' : '设为默认锚定'}
-          className={`absolute -top-1 -right-1 z-10 w-4 h-4 rounded-full flex items-center justify-center border ${isDefault ? 'bg-amber-400 border-amber-500 text-white' : 'bg-white/90 border-border text-text-tertiary hover:text-amber-500'}`}
+          className={`absolute -top-0.5 -right-0.5 z-10 w-5 h-5 rounded-full flex items-center justify-center border shadow-sm transition-colors ${isDefault ? 'bg-amber-400 border-amber-500 text-white' : 'bg-white/95 border-border text-text-tertiary hover:text-amber-500'}`}
         >
-          <Star size={9} fill={isDefault ? 'currentColor' : 'none'} />
+          <Star size={11} fill={isDefault ? 'currentColor' : 'none'} />
         </button>
         {/* Ring */}
         <div
@@ -586,18 +660,19 @@ function AvatarBubble({
           }`}
         >
           <div
-            className="w-11 h-11 rounded-full overflow-hidden bg-bg-elevated border-2 border-white/20"
+            className="w-full aspect-square rounded-full overflow-hidden bg-bg-elevated border-2 border-white/30 shadow-[0_1px_4px_rgba(0,0,0,0.10)]"
           >
             {!imgError ? (
               <img
                 src={girlfriend.thumbnailUrl || girlfriend.portraitUrl}
                 alt={girlfriend.name}
-                className="w-full h-full object-cover"
+                loading="lazy"
+                className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-105"
                 onError={() => setImgError(true)}
               />
             ) : (
               <div className="w-full h-full flex items-center justify-center bg-bg-elevated">
-                <Image size={16} className="text-text-tertiary/30" />
+                <Image size={20} className="text-text-tertiary/30" />
               </div>
             )}
           </div>
@@ -605,8 +680,8 @@ function AvatarBubble({
 
         {/* Selected checkmark */}
         {isSelected && (
-          <div className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-red-500 flex items-center justify-center border-2 border-white shadow-sm">
-            <Check size={9} className="text-white" />
+          <div className="absolute bottom-0 right-0 w-5 h-5 rounded-full bg-red-500 flex items-center justify-center border-2 border-white shadow-sm">
+            <Check size={11} className="text-white" />
           </div>
         )}
 
@@ -614,24 +689,24 @@ function AvatarBubble({
         {onDelete && (
           <button
             onClick={handleDelete}
-            className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-500 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-sm hover:bg-red-600"
+            className="absolute -top-0.5 -right-0.5 w-5 h-5 rounded-full bg-red-500 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-sm hover:bg-red-600 z-20"
           >
-            <Trash2 size={8} className="text-white" />
+            <Trash2 size={10} className="text-white" />
           </button>
         )}
 
         {/* Custom badge */}
         {girlfriend.isCustom && (
-          <div className="absolute -top-0.5 -left-0.5 px-1 py-0.5 rounded-full bg-red-500/90 text-white text-[7px] font-medium">
+          <div className="absolute -top-0.5 -left-0.5 px-1 py-0.5 rounded-full bg-red-500/90 text-white text-[8px] font-medium">
             我的
           </div>
         )}
       </div>
 
       {/* Name below */}
-      <span className={`text-[9px] font-medium truncate max-w-[52px] text-center ${
+      <span className={`w-full text-[11px] leading-tight font-medium truncate px-0.5 text-center ${
         isSelected ? 'text-red-500' : 'text-text-secondary'
-      }`}>
+      }`} title={girlfriend.nameZh || girlfriend.name}>
         {girlfriend.nameZh || girlfriend.name}
       </span>
     </div>

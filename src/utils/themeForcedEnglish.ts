@@ -17,6 +17,8 @@
 import type { SequenceTheme, ThemeDuration } from './themeDurationEnglish';
 import { englishThemeText } from './themeH3English';
 import { getForcedThemeTags } from './forcedThemeLabels';
+import { DUAL_GANG_VISUALS, isDualGangTheme } from '../data/dualGangThemes';
+import { buildDualGangNarrative } from './dualGangEnglish';
 
 export type ForcedFirstFrameState = 'clothed' | 'partial' | 'nude' | 'unknown';
 export type ForcedFirstFrameAct = 'facial' | 'penetration' | 'female_oral' | 'male_oral' | 'fingering' | 'none';
@@ -114,6 +116,8 @@ const VISUALS: Record<string, ThemeVisual> = {
 };
 
 function visualsFor(theme: SequenceTheme): ThemeVisual {
+  const dual = DUAL_GANG_VISUALS[theme.title];
+  if (dual) return dual;
   const hit = VISUALS[theme.title];
   if (hit) return hit;
   const raw = [theme.scenario, theme.description].join(' ');
@@ -225,7 +229,7 @@ type ShotSpec =
   | { kind: 'awaitDressed' }
   | { kind: 'undressAfter'; part: 0 | 1 }
   | { kind: 'fleeChaseCatch' | 'threatBegSlap' | 'chokeCarryUndress' }
-  | { kind: 'completeOpening' | 'completeOpeningDressed' | 'standingCarryClimaxEnding' }
+  | { kind: 'completeOpening' | 'completeOpeningDressed' | 'standingCarryClimaxEnding' | 'creampieAftermath' }
   | { kind: 'dressedHold'; variant: number }
   | { kind: 'relayDoggy'; variant: number }
   | { kind: 'standingWallLift'; man: 0 | 1; variant: number }
@@ -234,7 +238,8 @@ type ShotSpec =
   | { kind: 'blowjob'; man: 0; mode: 'normal' | 'pov' | 'close'; variant: number }
   | { kind: 'cowgirlOral'; bottom: 0 | 1; mode: ShotMode; variant: number }
   | { kind: 'doggyOral'; rear: 0 | 1; mouth: 0 | 1; mode: 'normal' | 'pov' | 'close'; variant: number }
-  | { kind: 'foreplay'; stage: 'lick' | 'finger'; mode: 'close' | 'normal' | 'close'; man: 0 | 1; variant: number };
+  | { kind: 'foreplay'; stage: 'lick' | 'finger'; mode: 'close' | 'normal' | 'close'; man: 0 | 1; variant: number }
+  | { kind: 'sixtyNine'; mode: 'normal' | 'manPov' | 'womanPov'; man: 0 | 1 };
 
 function buildCtx(theme: SequenceTheme, total: number, duration: ThemeDuration, multi?: boolean): ForcedCtx {
   const v = visualsFor(theme);
@@ -254,7 +259,7 @@ function man(ctx: ForcedCtx, idx: 0 | 1): string {
 const MAN_OUTFIT = 'black long-sleeve tactical shirts, black cargo trousers and heavy boots';
 // 每次多人镜头都重复一次“演员锁定”。Pika / H3 没有上传两位男主的参考图，只能靠文本锁定；
 // 只在顶部 subject_definitions 写一次不够，脱衣镜头仍会把黑人男生成第二个白人男。
-const CAST_LOCK = 'CAST LOCK — exact headcount: this film contains exactly three people: Subject 1 (the one adult woman), Subject 2 (ONE dark-skinned Black man with deep dark-brown skin, short black buzz cut and full beard) and Subject 3 (ONE fair-skinned white man with short dark-blond hair and clean-shaven face). Each person appears exactly once in the whole shot. In frame there are never more than three people: never a fourth person, no extra man, no extra woman, never two Black men, never two white men, never a clone, twin, duplicate, reflection, mirror copy or lookalike of either man. When both men are in frame there is exactly one Black man on one side and exactly one white man on the side where the shot places him. Do not draw any additional male figure from the reference pictures. If a POV actor is the camera, only the other man may appear as a separate visible person. If a shot shows three men or two men of the same skin tone, that shot is invalid.';
+const CAST_LOCK = 'Cast: <Picture 1> (the woman), Subject 2 (the Black man) and Subject 3 (the white man); each appears once.';
 
 function establishShot(ctx: ForcedCtx): string {
   return `Static medium-wide shot, ${ctx.opening}. <Picture 1>, an adult woman in ${ctx.outfit}, walks alone, then spots ${ctx.multi ? 'two men' : 'a man'} stepping out of the shadows ahead. Her face floods with fear, she spins around and starts running away. Her face and full outfit are clearly visible.`;
@@ -308,7 +313,7 @@ function threatBegSlapShot(ctx: ForcedCtx): string {
 
 function chokeCarryUndressShot(ctx: ForcedCtx): string {
   return ctx.multi
-    ? `Continuous medium tracking shot, ${ctx.opening} into ${ctx.setting}. The dark-skinned Black man (Subject 2, tall muscular, short black buzz cut, full beard) steps behind kneeling <Picture 1>, clamps one hand around her throat and squeezes until she chokes and goes completely limp. He swings her limp body over his shoulder and carries her from ${ctx.opening} into ${ctx.setting} while the fair-skinned white man (Subject 3, tall muscular, short dark-blond hair, clean-shaven) follows them inside; the Black man lays her on ${ctx.surface}. Standing over her, the Black man and the white man immediately tear off all her clothes and strip off their own shirts and trousers until all three are completely nude. Throughout the undressing and after it, the two men stay two unmistakably different people: one Black man with deep dark-brown skin, short black hair and a beard, and one white man with fair skin, short dark-blond hair and no beard; each man appears exactly once, never clones or twins, never two white men and never two Black men. All three are fully dressed at the start of this shot and completely nude by the end. This is the only carry and the only undressing in the entire film.`
+    ? `Continuous medium tracking shot, ${ctx.opening} into ${ctx.setting}. The dark-skinned Black man (Subject 2, tall muscular, short black buzz cut, full beard) steps behind kneeling <Picture 1>, clamps one hand around her throat and squeezes until she chokes and goes completely limp. He swings her limp body over his shoulder and carries her from ${ctx.opening} into ${ctx.setting} while the fair-skinned white man (Subject 3, tall muscular, short dark-blond hair, clean-shaven) follows them inside; the Black man lays her on ${ctx.surface}. Standing over her, the Black man and the white man immediately tear off all her clothes and strip off their own shirts and trousers until all three are completely nude. Throughout the undressing and after it, the two men remain two unmistakably different people: one Black man with deep dark-brown skin, short black hair and a full beard, and one white man with fair skin, short dark-blond hair and a clean-shaven face; each man appears exactly once, one of each. All three are fully dressed at the start of this shot and completely nude by the end. This is the only carry and the only undressing in the entire film.`
     : `Continuous medium tracking shot, ${ctx.opening} into ${ctx.setting}. ${cap(man(ctx, 0))} steps behind kneeling <Picture 1>, clamps one hand around her throat and squeezes until she chokes and goes completely limp. He swings her limp body over his shoulder and carries her from ${ctx.opening} into ${ctx.setting}, then lays her on ${ctx.surface}. Standing over her, he immediately tears off all her clothes and strips off his own shirt and trousers until both are completely nude. Both are fully dressed at the start of this shot and completely nude by the end. This is the only carry and the only undressing in the entire film.`;
 }
 
@@ -387,17 +392,27 @@ function standingRearSupport(ctx: ForcedCtx): string {
   return `she braces both palms flat on a wall or a sturdy piece of furniture that is actually visible in ${ctx.setting} (never a wall or object that is not in the scene), or when nothing is within reach she rests both hands on her own thighs while arching her back and pushing her buttocks out`;
 }
 
+/** 打桩机专用 POV：复用已跑出干净成片的 dualGangEnglish pileCreampieShot 写法。
+ *  彻底抹掉男方身体、第二根阴茎与多余人物；女方仰躺、头朝画面下方、臀部抬高居中，单根阴茎从画面上缘垂直插入。 */
+function pileDriverPovShot(ctx: ForcedCtx, who: string): string {
+  const pic = '<Picture 1>';
+  const otherOff = ctx.multi
+    ? ` ${cap(who === man(ctx, 0) ? man(ctx, 1) : man(ctx, 0))} is completely off-screen and absent; only ${who} and ${pic} are in this shot.`
+    : '';
+  const whoName = who.replace(/^the /, '');
+  return `Rear-view over-the-back camera in the pile-driver position on ${ctx.surface}: the camera hovers low directly behind the naked ${whoName}'s bare heels and looks forward past his hips between his legs. The naked ${whoName} faces away from the camera, crouching over ${pic} with his bare back, shoulders and the back of his head rising toward the top edge of the frame, his bare buttocks and heavy hanging testicles in the center, and both of his bare feet planted flat on ${ctx.surface} at the lower left and lower right of the frame. His thighs are bent and spread wide, and his own single thick erect penis extends forward from his crotch and angles downward between his legs into ${pic}. Naked ${pic} lies flat on her back on ${ctx.surface} beneath him with her hips lifted high to meet his crotch, her knees folded back beside her shoulders and her legs spread wide on either side of his hips; her upturned breasts, flat belly and open-mouthed face are visible below him between his spread thighs. His thick erect penis descends and sinks slowly inch by inch into her wet pink vagina until his entire length is buried to the hilt; her labia hug the thick base. He drags the whole wet length almost all the way out to the glans and sinks it slowly back to the root: long, slow, heavy, full-length deep strokes, again and again, never rushing. Thick creamy white fluid leaks from her stretched pussy around his buried shaft, oozing over his cock and her perineum and dripping onto ${ctx.surface}; her breasts tremble with each slow descent. Both are completely nude.${otherOff}`;
+}
 function poseMechanics(ctx: ForcedCtx, pose: Pose, who: string): string {
   const pic = '<Picture 1>';
   switch (pose) {
     case 'doggy': return `${pic} is on her hands and knees on ${ctx.surface}; ${who} kneels behind her, grips her hips and thrusts his erect penis into her vagina from behind.`;
-    case 'cowgirl': return `${cap(who)} lies on his back on ${ctx.surface}; ${pic} straddles him facing him, his erect penis inside her vagina as she rides him upright.`;
-    case 'standingRear': return `${pic} stays on her feet in ${ctx.setting} with her back toward ${who}, bent forward at the waist with her feet apart; ${standingRearSupport(ctx)}. ${cap(who)} stands directly behind her, grips her hips and thrusts his erect penis into her wet vagina from behind while the same position continues.`;
-    case 'liftedLeg': return `${pic} stays in ${ctx.setting} with her back toward ${who}, bent forward at the waist; ${standingRearSupport(ctx)}. ${cap(who)} stands directly behind her and wraps one arm under one of her thighs, lifting that knee high and opening her leg wide at hip height while she balances on her other leg; he keeps his erect penis buried in her wet vagina from behind and continues deep thrusts in this raised-leg standing rear-entry pose for the entire shot. He does not withdraw or lower her leg.`;
+    case 'cowgirl': return `${cap(who)} lies on his back on ${ctx.surface}; ${pic} straddles his hips facing him in cowgirl, knees spread on either side of his torso. His erect penis stays fully inside her wet vagina and she rides him steadily, rising and sinking so the whole shaft slides in and out of her on every stroke.`;
+    case 'standingRear': return `${pic} stays on her feet in ${ctx.setting} with her back toward ${who}, bent deeply forward at the waist with her feet apart; ${standingRearSupport(ctx)}. Her buttocks are pushed back against ${who}'s groin. ${cap(who)} stands completely behind her on the same straight line, his chest facing her back and both of them facing the same direction; his hips press flush against her buttocks and his thick erect penis stays buried in her wet vagina, entering from behind, while he grips her hips and keeps thrusting.`;
+    case 'liftedLeg': return `${pic} is in ${ctx.setting} with her back toward ${who}, bent forward at the waist with her hands resting on a real support or her own thighs. ${cap(who)} stands directly behind her and hooks one arm under her thigh, lifting that knee high and wide at hip height while his other hand holds her hip; his erect penis stays buried in her wet vagina from behind in deep steady strokes.`;
     case 'standingCarry': return `${cap(who)} stands upright directly behind ${pic} in ${ctx.setting} and holds her completely off the floor in a suspended rear-entry carry from behind: ${pic} faces away from him with her back pressed against his chest, her arms reaching back and wrapping around his neck and shoulders, her breasts free and uncovered in full view, her legs lifted clear of the floor and flexed at the knees with her bare thighs spread wide. ${who} cups and supports her bare thighs from underneath with both hands — one hand under each thigh just above the back of her knee, his forearms staying below and beside her thighs, never crossing in front of her belly or the camera's view of her body and the penetration point — holding her whole weight high against his body; her feet dangle in the air, her legs do not wrap around his waist, his hands never hold her buttocks or waist. Neither of his hands ever grips, guides or touches his own penis. His thick erect penis enters her wet vagina from behind and below and drives up into her with hard deep upward strokes, bouncing her body against his chest and making her bare breasts bounce freely. She is passively lifted and rocked by his thrusts, she does not ride or thrust herself.`;
     case 'missionary': return `${pic} lies on her back on ${ctx.surface}; ${who} kneels between her spread thighs and thrusts his erect penis into her vagina from the front.`;
-    case 'pileDriver': return `Strict first-person POV from ${who}'s own eyes looking steeply down in the pile-driver position (打桩机姿势): <Picture 1> lies flat on her back on ${ctx.surface}, shoulders and upper back pressed to ${ctx.surface}, hips lifted high, both legs folded back toward her chest with knees bent and spread wide apart. Only ${who}'s one huge, thick, erect penis enters the frame from the TOP center edge, hugely foreshortened and enormous in the foreground, and slowly sinks straight DOWN into her wet vagina. He lowers it with deliberate control until the whole thick shaft is buried all the way to the hilt and its base presses flush against her outer labia — no part of the shaft stays outside, no gap, no shallow tip-only poking. He holds the full-depth insertion, slowly draws back only halfway, then sinks the entire length to the hilt again in a slow, heavy, languid rhythm — no rapid jackhammering, no violent fast slamming, no quick short jabs. ${who}'s own face, head, hair, shoulders, chest, abs, torso, waist, hips, thighs, legs, hands and arms NEVER appear in frame — he is completely off-camera and disembodied, and no male hands touch her hips, thighs, buttocks or belly. Every full insertion makes her labia stretch around the thick base, her raised hips shift, her bare breasts sway and her mouth fall open in pleasure. Thick white viscous fluid visibly oozes and flows out of her filled vagina around the base of his thick shaft on every slow stroke, coating her labia and his shaft, stretching in creamy white strands and dripping down her buttocks onto ${ctx.surface}.`
-    default: return `${cap(who)} lies on his back on ${ctx.surface}; ${pic} straddles him facing away toward his feet, riding his erect penis while he holds her hips.`;
+    case 'pileDriver': return pileDriverPovShot(ctx, who);
+    default: return `${cap(who)} lies on his back on ${ctx.surface}; ${pic} straddles him facing away toward his feet in reverse cowgirl, riding his erect penis with knees spread on either side of his body. His penis stays fully inside her wet vagina as she rises and sinks, the whole shaft sliding in and out on each stroke.`;
   }
 }
 
@@ -405,42 +420,39 @@ function closeMechanics(ctx: ForcedCtx, pose: Pose, who: string, variant: number
   const fluid = variant % 2 === 0 ? 'clear fluid coats his shaft and her inner thighs' : 'white cream gathers around the base of his shaft';
   switch (pose) {
     case 'doggy': return `Extreme close-up from behind on ${who}'s hips and <Picture 1>'s bare buttocks. His thick erect penis slides deep into her wet vagina in doggy position; her flesh ripples with each stroke and ${fluid}.`;
-    case 'cowgirl': return `Extreme close-up low between their hips in cowgirl position. <Picture 1> sinks down onto ${who}'s thick erect penis, her wet vagina stretching around his shaft as she rises and falls; her thighs flare beside him and ${fluid}.`;
+    case 'cowgirl': return `Close-up low between their hips in cowgirl position. <Picture 1> rides ${who}'s erect penis, sinking down until her labia meet his groin and rising to show the shaft sliding out, then sinking fully again; ${fluid}.`;
     case 'standingRear': return `Extreme close-up from behind on their hips in ${ctx.setting}. <Picture 1> stays bent forward at the waist, ${standingRearSupport(ctx)}, while ${who} drives his thick erect penis into her wet vagina from behind with steady strokes; her lips cling to his shaft and ${fluid}. Both feet stay on the floor.`;
     case 'liftedLeg': return `Extreme close-up from behind and slightly below on their hips in ${ctx.setting}. <Picture 1> stays bent forward at the waist, ${standingRearSupport(ctx)}, one thigh lifted and held wide open high beside her hip by ${who}'s forearm hooked under her knee; her other foot stays planted on the floor while ${who} drives his thick erect penis into her wet vagina from behind in the same raised-leg standing rear-entry pose with steady deep strokes; her lips cling to his shaft and ${fluid}.`;
     case 'standingCarry': return `Extreme close-up from behind and slightly below on <Picture 1>'s bare buttocks, lifted spread thighs and the penetration point in the suspended rear-entry carry in ${ctx.setting}. ${who} stands upright directly behind her with her back pressed against his chest, her arms reaching back around his neck and shoulders, her feet dangling above the floor; both his hands cup the undersides of her bare thighs — one hand under each thigh just above the back of her knee — with his forearms staying below and beside her thighs and never crossing in front of the penetration; his thick erect penis slides in and out of her wet vagina from behind and below in full view; ${fluid}.`;
     case 'missionary': return `Extreme close-up at their joined hips in missionary position. ${who}'s thick erect penis slides deep into <Picture 1>'s wet vagina between her spread thighs; ${fluid}.`;
-    case 'pileDriver': return `Extreme close-up at the joined genitals in pile-driver position (打桩机姿势), ${who} kneeling upright above <Picture 1>'s raised hips with her thighs folded back and spread wide. His thick erect penis descends straight down from above in slow, heavy, controlled strokes: it slides all the way down into her wet vagina until his entire thick shaft is buried to the hilt and its base sits flush against her stretched outer labia — nothing of the shaft remains visible outside, no gap and no half-insertion. He pauses deep, slowly withdraws only halfway, then sinks it all the way home again in the same slow deliberate rhythm — no rapid hammering and no violent fast slamming. Each full-depth insertion visibly stretches her lips around his thick base and pushes creamy white fluid out around the seal. Thick white viscous fluid visibly oozes and pours out of her filled vagina around the buried base of his shaft on each deep stroke, creamy white strands stretching between her open labia and his base, smearing over her inner thighs and dripping down onto ${ctx.surface}.`;
-    default: return `Extreme close-up from behind in reverse cowgirl. <Picture 1>'s bare buttocks fill the foreground as ${who}'s thick erect penis slides into her wet vagina from below; ${fluid}.`;
+    case 'pileDriver': return `Close-up at hip level of the real pile-driver position on ${ctx.surface}: <Picture 1> is folded in half, her shoulders on the surface, her hips and buttocks hoisted high off it, knees bent back beside her shoulders and ears, feet lifted near her head. ${who} kneels upright above her raised hips, his hands cupping her lower back, his single erect penis extending down from his body and sliding into her wet vagina from above in slow deep strokes.`;
+    default: return `Close-up from behind in reverse cowgirl. <Picture 1>'s bare buttocks fill the foreground as ${who}'s erect penis slides up into her wet vagina from below; she sinks down onto him and rises again and again; ${fluid}.`;
   }
 }
 
 function insertionShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'insert' }>): string {
   const who = man(ctx, spec.man);
   const other = man(ctx, spec.man === 0 ? 1 : 0);
+  if (spec.pose === 'pileDriver') return pileDriverPovShot(ctx, who);
   if (spec.mode === 'lowAngle') {
     const fluid = spec.variant % 2 === 0 ? 'Clear fluid coats his shaft and her inner thighs.' : 'White cream gathers around the base of his shaft.';
     if (spec.pose === 'standingCarry') {
-      return `Extreme low-angle close-up from near floor level tilted upward in ${ctx.setting} at the suspended rear-entry carry seen from behind her. ${ctx.multi ? `EXACTLY THREE people exist in ${ctx.setting}: <Picture 1>, ${cap(who)} who holds her up behind her, and ${cap(other)} — the other clearly different man, who stays apart at the side in the background watching; never a clone, never any extra man. ${cap(other)} stands one body-width aside, one hand resting on his own hip (arm akimbo) and the other hand hanging relaxed at his side; he never grips, holds, guides or strokes his own penis, and his arms stay at his sides and never enter the camera's line of sight or block any part of <Picture 1> or the penetration. ` : `EXACTLY TWO PEOPLE are in this shot: <Picture 1> and ONE man — ${cap(who)}. `}${cap(who)} stands upright directly behind <Picture 1>, her back pressed against his chest, her arms reaching back around his neck and shoulders, her bare buttocks and lifted spread thighs filling the frame, her feet dangling above the floor. Both his hands cup the undersides of her bare thighs from underneath — one hand under each thigh just above the back of her knee — his forearms staying below and beside her thighs and never crossing the camera's sightline, never covering her buttocks, her thighs or the penetration point; neither hand ever grips, guides or touches his own penis. His thick erect penis drives up into her wet vagina from behind and below in full view with deep hard strokes, visibly sliding in and out, her buttocks bouncing against his hips with every thrust. The extreme low camera frames her lifted spread thighs, his hands supporting her thighs, her bouncing buttocks and the penetration point in unobstructed view; her face is not in this frame; ${ctx.multi ? `no clone of either man and no extra man beyond these three.` : `${who} is the one and only man in this scene and no second man, no other man and no clone of him exists.`} ${fluid} ${ctx.multi ? 'All three are' : 'Both are'} completely nude; no cut, no position change.`;
+      return `Extreme low-angle close-up from floor level behind <Picture 1> in ${ctx.setting}, tilted upward in the suspended rear-entry carry. Naked ${who} stands upright behind her, her back against his chest, her arms around his neck, her knees bent and spread, feet dangling. His hands cup the undersides of her bare thighs while his erect penis drives up into her wet vagina from behind and below in deep rapid strokes; her buttocks bounce against his hips. ${ctx.multi ? `${cap(other)} stands one body-width aside in the background, hands on his hips, watching.` : ''} ${fluid}`;
     }
-    return `Extreme low-angle worm's-eye close-up from below, camera near the floor tilted steeply upward in ${ctx.setting}, on <Picture 1>'s bare buttocks and thighs and the penetration point during ${POSE_LABEL[spec.pose]} with ${who}; his thick erect penis slides into her wet vagina in full view. ${fluid} Both are completely nude; third-person low-angle view, no cut.`;
+    return `Extreme low-angle close-up from the floor looking upward in ${ctx.setting} at <Picture 1>'s bare buttocks and the penetration point during ${POSE_LABEL[spec.pose]} with ${who}; his erect penis slides deep into her wet vagina. ${fluid}`;
   }
   if (spec.mode === 'close') {
     return `${closeMechanics(ctx, spec.pose, who, spec.variant)} Both are nude in ${ctx.setting}.`;
   }
   if (spec.mode === 'normal' && spec.pose === 'standingRear') {
-    const fluid = spec.variant % 2 === 0 ? 'Clear glossy fluid coats his shaft and her inner thighs.' : 'Thick white cream gathers around the base of his shaft and drips down her inner thighs.';
-    return `Single continuous medium-wide shot, no cuts, in ${ctx.setting}. The camera is placed low at hip-to-upper-thigh height, just behind and slightly to one side of <Picture 1> — a low rear-side three-quarter angle with an open sightline between her parted legs straight onto her exposed vagina and the penetration point. Naked <Picture 1> stands on both feet with her legs spread wide apart and bends deeply forward at the waist, pushing her hips back and arching her back. She braces one palm on a real in-scene support, while her other hand reaches back and firmly pulls one bare buttock outward to the side, spreading her buttocks apart so that her pink wet vagina and stretched vaginal opening are completely exposed and unobstructed to the camera. Naked ${who} stands directly behind her; his thick erect penis enters her wet vagina from behind and is clearly visible in the open gap she has created: the huge glistening shaft runs from his groin behind her straight into her exposed pink vaginal entrance, and the junction where his penis enters her vagina is the sharpest, brightest, most centered detail in the frame. His hands grip her waist or hips from above without covering her vulva, her spread buttock or his shaft. He thrusts with long, deep, steady strokes: the thick shaft slides almost all the way out until only the tip remains, then drives all the way back in balls-deep, her stretched lips clinging to and dragging along the shaft, her exposed buttocks rippling against his hips, and every insertion visibly sinking into her vagina in full view. The camera never looks from directly behind her back; no buttock, thigh, hip, hand or man's body hides the penetration, and the exact point where his thick shaft sinks into her wet vagina stays fully visible and unobstructed for the entire shot. ${fluid} ${ctx.multi ? `Only ${who} and <Picture 1> are in frame; ${other} is off-screen.` : `Only ${who} and <Picture 1> are in frame.`} Both are nude. No cut, no position change.`;
+    return `Single continuous strict side-profile shot, no cuts, camera perpendicular to their bodies at hip height in ${ctx.setting}, bright even lighting. Starts as a side-on medium-wide two-shot: naked <Picture 1> stands in profile facing right, bent forward at the waist with feet apart, buttocks pushed back against ${who}, hands braced on a real support. Naked ${who} stands directly behind her in profile facing the same direction, chest to her back, hips flush against her buttocks, hands gripping her hips; his erect penis enters her wet vagina from behind in deep steady strokes. The camera slowly pushes straight in from the side throughout the shot, moving smoothly from medium-wide to a tight close-up of their joined hips: his thick shaft visibly slides in and out of her stretched wet labia, clear glossy fluid coats his shaft and her inner thighs, and her flesh ripples around him with every stroke. Both bodies stay in strict side profile and their joined genitals stay clearly visible in the center of frame. ${ctx.multi ? `${other} is off-screen.` : ''} Both are completely nude.`;
   }
   if (spec.mode === 'normal' && spec.pose === 'liftedLeg') {
-    const fluid = spec.variant % 2 === 0 ? 'Clear glossy fluid coats his shaft and her inner thighs.' : 'Thick white cream gathers around the base of his shaft and drips down her inner thighs.';
-    return `Single continuous medium-wide shot, no cuts, in ${ctx.setting}, strictly side-on pure profile view — a 90-degree lateral profile of both bodies seen from the side at hip height, NOT from behind, NOT a three-quarter angle. Naked <Picture 1> stands sideways in pure profile on one supporting foot, her torso bent forward at the waist in profile, her back arched and her bare buttocks pushed out; she braces her hands on a real in-scene support or on her own thighs. Naked ${who} stands directly behind her in the same pure lateral profile and wraps one arm under one of her knees, lifting that thigh high and wide open at hip height beside her hip in profile; his other hand grips her hip. The camera sits squarely to the side of them with an open unobstructed line of sight straight to the penetration point at the center of the frame: his thick erect penis drives into her wet vagina from behind in full side profile, sliding almost all the way out and back balls-deep again and again in deep, rapid strokes; her raised leg stays lifted, her lips cling to his thick shaft, her buttocks ripple and the penetration is clearly visible, centered and never covered by hands, hair or thighs. ${fluid} ${ctx.multi ? `Only ${who} and <Picture 1> are in frame; ${other} is off-screen.` : `Only ${who} and <Picture 1> are in frame.`} Both are nude. No cut, no position change.`;
-  }
-  if (spec.pose === 'pileDriver') {
-    return `Single continuous strict first-person POV shot, no cuts, from ${who}'s own eyes looking steeply down in ${ctx.setting}. The camera IS the man's viewpoint: ${cap(who)} is completely off-camera and disembodied. His face, head, hair, shoulders, chest, abs, torso, waist, hips, thighs and legs NEVER appear, and NO male hands or arms appear anywhere in the frame — no hands on her hips, thighs, buttocks or belly, no hands spreading or gripping her flesh, and no hand holding or guiding the penis. Only ONE part of the man exists in the image: his enormous, thick, erect penis hanging vertically straight down from the TOP center edge of the frame, hugely foreshortened and massive in the foreground. Naked <Picture 1> lies on her back on ${ctx.surface} below the camera, her shoulders and upper back pressed down, hips lifted, both legs folded back toward her chest with knees bent and spread wide apart, her bare breasts and face visible lower in the frame with her mouth open in pleasure. He lowers his huge shaft slowly and deliberately straight DOWN: the whole thick length slides into her wet vagina until his shaft is buried all the way to the hilt and its thick base sits flush against her outer labia — nothing of the shaft remains outside, no gap, no half-insertion and no shallow tip-only poking. He holds that full-depth insertion for a beat, then slowly draws back only about halfway and again sinks the entire length all the way home. The rhythm is slow, heavy, controlled and languid, taking about two seconds per full descent — absolutely NO rapid jackhammering, NO fast or violent slamming, NO quick short jabs and NO bouncing-half-out strokes. On every full insertion her labia visibly stretch around the thick base, her raised hips shift, her breasts sway gently and she moans. Thick white viscous fluid visibly oozes out of her filled vagina around the buried base with each slow deep stroke, coating her labia and the base of his shaft in creamy white and dripping down her buttocks onto ${ctx.surface}. The slow full-length penetration and the white fluid stay clearly visible in this same POV frame for the entire shot, no cut, no position change. ${ctx.multi ? `The other man ${other} is completely off-screen; only <Picture 1> and the viewer's own disembodied huge penis at the top frame edge are visible.` : `Only <Picture 1> and the viewer's own disembodied huge penis at the top frame edge are visible; no other person exists in this shot.`} Both are nude.`;
+    const fluid = spec.variant % 2 === 0 ? 'Clear glossy fluid coats his shaft and her inner thighs.' : 'Thick white cream gathers around the base of his shaft.';
+    return `Single continuous side-on medium-wide shot, no cuts, in ${ctx.setting}. Naked <Picture 1> is bent forward in profile on one supporting foot, hands braced on a real support. Naked ${who} stands behind her and hooks one arm under her thigh, lifting that knee high and wide at hip height while his other hand holds her hip. His erect penis drives into her wet vagina from behind in deep steady strokes. ${fluid} ${ctx.multi ? `${other} is off-screen.` : ''} Both are completely nude.`;
   }
   if (spec.mode === 'pov' && spec.pose === 'standingCarry') {
-    return `Strict first-person POV shot from <Picture 1>'s own eyes looking down in the suspended rear-entry carry in ${ctx.setting}: the camera IS <Picture 1>'s point of view, held completely off the floor with her back pressed to ${who}'s chest, facing away from him. From her own eyes the frame contains ONLY her own two bare breasts bouncing freely with every thrust, her own bare belly and stomach, her own lifted spread thighs at the left and right lower frame edges, plus ${who}'s two hands cupping her bare thighs from underneath entering at the bottom frame edges and the base of his thick erect penis sliding in and out of her own wet vagina from below at the bottom center. Her own face, head, hair, shoulders and mouth NEVER appear in frame; there is no third-person view and no mirror, and ${who}'s face, head, hair and torso never appear in frame; no other man exists in this shot. The camera stays aimed downward at her own breasts, belly and thighs the entire shot, rocking with his deep hard thrusts as her breasts bounce and her thighs tremble; clear fluid clings to the shaft where it enters her. Both stay completely nude; no cut, no position change, nobody dresses.`;
+    return `First-person POV from <Picture 1>'s eyes looking down in ${ctx.setting} during the suspended rear-entry carry. She is held off the floor with her back against ${who}'s chest, facing away from him. The frame shows her own bare breasts bouncing at the top, her belly, her lifted and spread thighs at the lower sides, ${who}'s hands cupping her thighs from underneath, and his erect penis sliding in and out of her wet vagina at the lower center. The camera bobs with each deep thrust. Both are completely nude.`;
   }
   if (spec.mode === 'pov') {
     const eye: Record<Pose, string> = {
@@ -466,32 +478,33 @@ function insertionShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'insert' 
 }
 
 function cowgirlOralShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'cowgirlOral' }>): string {
+  const pic = '<Picture 1>';
   const bottomRole = spec.bottom === 1 ? 'the fair-skinned white man' : 'the dark-skinned Black man';
   const topRole = spec.bottom === 1 ? 'the dark-skinned Black man' : 'the fair-skinned white man';
   const mode = spec.mode ?? (spec.variant === 1 ? 'pov' : spec.variant === 2 ? 'close' : 'normal');
-  const noKiss = 'absolute rule: NO KISSING and no lip or face contact between them — his lips never touch her face. ';
+  const core = `${cap(bottomRole)}, fully naked, lies flat on his back on ${ctx.surface}, his single erect penis deep inside <Picture 1>'s vagina. Naked <Picture 1> straddles his hips facing him in cowgirl, her knees spread on either side of his torso, and rides his shaft with steady upward and downward rocks of her hips. She bends her upper body forward and bows her head down toward naked ${topRole}'s groin: ${topRole} stands beside ${ctx.surface} at her head, his single erect penis extending forward into her mouth; her lips wrap tight around his shaft as she sucks and bobs her head up and down on it. ${cap(topRole)} rests one hand lightly on the back of her head and the other on his own hip, his arms clear of her face. Her hips keep rocking on ${bottomRole}'s shaft while her mouth works on ${topRole}'s shaft. Exactly two penises exist in this shot and each is attached to its own man: ${bottomRole}'s single penis stays in her wet vagina below, and ${topRole}'s single penis stays in her mouth above; the two shafts never cross, overlap, merge or swap holes, and no third shaft appears. All three are completely nude and clearly distinct.`;
   if (mode === 'close') {
-    return `Extreme close-up in ${ctx.setting} on <Picture 1>'s stretched lips and throat as ${topRole}'s thick erect penis is already buried deep in her mouth and down her throat from the very first frame, saliva dripping from her chin; her head is turned sideways toward ${topRole} standing beside her shoulder and stays turned, her lips sealed around his shaft the whole shot. ${cap(topRole)}'s hand rests on the back of her head while his other hand rests on his own hip (arm akimbo); neither hand ever grips, guides, holds or strokes his own penis, and his arms stay out of the camera's sightline and never block her face, her mouth or the penetration below. Directly beneath her in the lower frame, ${bottomRole}'s thick erect penis visibly slides in and out of her wet vagina as her hips keep riding him in cowgirl. ${noKiss}${cap(topRole)} stands upright beside her head, his face above and apart from her face. All three are completely nude; no cut, no position change.`;
+    return `Medium close-up at chest-to-hip height in ${ctx.setting}, showing both actions together. ${core} Her bowed head, working mouth, his single shaft and her face fill the upper foreground; her riding hips and ${bottomRole}'s single penis entering her vagina from below fill the lower part of the frame.`;
   }
   if (mode === 'pov') {
-    return `Strict first-person POV shot in ${ctx.setting}: the camera IS ${topRole}'s own eyes tilted down at about 45 degrees at <Picture 1> in the middle foreground. The viewer's own face, head, hair, shoulders, chest and torso NEVER appear in frame, and no third-person camera ever shows ${topRole} as a separate person — only his point of view exists; ${noKiss}The viewer stands beside her head. From the very first frame naked <Picture 1>'s head is turned sideways toward the camera with her open mouth already stretched around the viewer's thick erect penis, buried deep in her throat in the lower-near foreground; the viewer's own hand enters from the top frame edge holding the back of her head while the viewer's other hand stays on his own hip out of frame — the viewer never grips, guides or strokes his own penis, and his arms never block her face, her mouth or the lower penetration. In the lower-middle frame she straddles ${bottomRole}, who lies on his back on ${ctx.surface}; ${bottomRole}'s thick erect penis is visibly buried in her wet vagina and her hips ride up and down on it the whole time. ${bottomRole} is a clearly different man from the viewer. Only <Picture 1>'s face and mouth, the viewer's own hand and penis at the frame edges, her riding torso and ${bottomRole}'s body with his penetrating penis beneath her are visible. Both penetrations are visible in the same frame: the viewer in her mouth and throat, ${bottomRole} in her vagina. All three are completely nude; no cut, no switching, no position change.`;
+    return `Cowgirl-oral POV — continuous face-level POV from ${topRole}'s own eyes looking down at ${pic} in ${ctx.setting}. The viewer's face, head, shoulders, chest, torso and arms stay behind the camera and never appear in frame; only the viewer's own single thick erect penis hangs down from the bottom center edge of the frame into her open mouth, and the viewer's own hand rests on the back of her head at the top-left edge. Naked ${pic} kneels astride ${bottomRole} and looks straight up into the camera, her face upright and large in the center of the frame, chin lifted, eyes meeting the viewer's eyes, her lips stretched wide and sealed tight around the viewer's shaft as her head bobs up and down and she sucks him. Her bare shoulders and the long curve of her arching back fall away behind her head in soft focus as she leans forward from the waist; in the creamy blurred background beyond her shoulders, ${bottomRole} lies on his back on ${ctx.surface} with both hands gripping her hips as her hips rock steadily on his lap, his own single erect penis sliding in and out of her vagina below her raised hips. The sharp focus stays on her upturned face, her wet lips and the viewer's own shaft in the foreground; everything beyond her shoulders is soft bokeh. Exactly one sharply focused shaft in the foreground — the viewer's own in her mouth. All three are completely nude.`;
   }
-  return `Static front three-quarter medium-wide shot, ${ctx.setting}, cowgirl vaginal ride with simultaneous side oral from the very first frame. Naked ${bottomRole} lies on his back on ${ctx.surface}, his thick erect penis visibly inside <Picture 1>'s wet vagina; naked <Picture 1> straddles him facing him and rides his cock upright in cowgirl the whole shot. Her head is already turned sideways toward naked ${topRole}, who stands upright beside her head at arm's length, and her open mouth is already stretched around his thick erect penis buried deep in her mouth and throat; she keeps sucking him while her hips keep riding ${bottomRole}. ${cap(topRole)} stands beside her head with one hand resting on the back of her head and his other hand resting on his own hip (arm akimbo); neither hand ever grips, guides, holds or strokes his own penis, and his arms never block her face, her mouth or the penetration below; his face is above and clearly apart from her face — ${noKiss}Both penetrations are visible at once: ${bottomRole} in her vagina beneath her, ${topRole} in her mouth beside her. All three are completely nude and clearly distinct: exactly one dark-skinned Black man and one fair-skinned white man, never clones, never two white men, never two Black men, never a third man; no cut, no position change.`;
+  return `One continuous third-person medium-wide shot, no cuts, front three-quarter angle in ${ctx.setting}: simultaneous cowgirl vaginal sex and leaning-forward blowjob. ${core}`;
 }
-
 function doggyOralShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'doggyOral' }>): string {
-  const rear = man(ctx, spec.rear);
-  const mouth = man(ctx, spec.mouth);
+  const pic = '<Picture 1>';
   const rearRole = spec.rear === 0 ? 'the dark-skinned Black man' : 'the fair-skinned white man';
   const mouthRole = spec.mouth === 0 ? 'the dark-skinned Black man' : 'the fair-skinned white man';
+  const rearLabel = rearRole.replace('the ', '');
+  const mouthLabel = mouthRole.replace('the ', '');
+  const core = `Naked ${pic} is on her hands and knees on ${ctx.surface} in ${ctx.setting}, knees spread wide, back arched, bare buttocks raised high, her head lowered and facing ${mouthRole}. FROM BEHIND: ${cap(rearRole)}, completely naked, kneels on ${ctx.surface} directly behind her buttocks on both knees, knees wide, hips level with hers, both hands gripping her hips; his single thick erect penis is buried deep inside her wet pink vagina and slides in and out in steady deep doggy strokes, his hips slapping against her raised buttocks. AT HER FACE: ${cap(mouthRole)}, completely naked, stands upright right in front of her head with his hips at her lips, his single thick erect penis extending forward deep into her open mouth; her lips are sealed tight around his shaft as she sucks and bobs her head, her own hands resting on his thighs. Both penetrations happen at the same time and both stay clearly visible in the same frame: the kneeling man's penis in her vagina at her raised buttocks behind, the standing man's penis in her mouth at her face in front. Exactly two clearly different penises exist, each attached to its own man — ${rearLabel} kneels behind her buttocks, ${mouthLabel} stands at her head — the two shafts never cross, overlap, merge or swap holes, and no third shaft appears. All three are completely nude and clearly distinct.`;
   if (spec.mode === 'pov') {
-    return `Strict first-person POV shot in ${ctx.setting}: the camera IS ${mouthRole}'s own eyes, standing at <Picture 1>'s head at standing eye height and tilted downward along her naked body in a medium-close POV framing. The viewer's own face, head, hair, shoulders, chest and torso NEVER appear in frame, and no third-person camera ever shows ${mouthRole} as a separate person — only his point of view exists. Naked <Picture 1> is on her hands and knees on ${ctx.surface}, her head raised at the viewer's hip level in the lower foreground; the viewer's own hand enters from the frame edge to rest on the back of her head while the viewer's other hand stays on his own hip out of frame — the viewer never grips, guides or strokes his own penis, and his arms never block her face, her mouth or the penetration; the viewer's own thick erect penis enters from the bottom-near edge deep into her mouth and throat. Her arched back, raised bare buttocks and spread knees extend clearly into the background behind her head; directly behind her hips, ${rearRole} — the clearly different other man — kneels and drives his thick erect penis into her wet vagina from behind in steady hard doggy thrusts, his shaft visibly sliding in and out of her vagina and his hips slapping against her buttocks in the same frame. Both penetrations are clearly visible at once: the viewer in her mouth and throat, ${rearRole} in her vagina from behind. Only <Picture 1>, the viewer's own hand and penis at the frame edges, and ${rearRole}'s clearly separate body behind her are visible; ${rearRole} and the viewer are never clones. All three are completely nude; no cut, no position change, nobody dresses.`;
+    return `Strict first-person dual-oral POV shot: the camera IS ${mouthRole}'s own eyes in ${ctx.setting}, standing at her face and looking down at <Picture 1> on all fours before him. The viewer's own face, head, shoulders, chest, belly, pecs, nipples and torso are completely behind the camera and NEVER appear in frame — nothing of the viewer's body is visible except his single thick erect penis. Only the viewer's own single thick erect penis enters the frame, rising from the bottom center edge straight up into <Picture 1>'s open mouth; her face is right in front of the camera in the center foreground, lips stretched wide around the viewer's shaft as she bobs and sucks it, her own hands gripping the bedsheets beneath her shoulders. Behind her head, her bare shoulders and long arched back slope away toward the upper background, where her round raised buttocks and spread knees are clearly framed; the completely naked ${rearLabel} kneels directly behind her hips on ${ctx.surface}, both hands gripping her waist, his own single thick erect penis clearly visible in the upper background as its slick shaft slides in and out of her wet pink vagina from behind in deep doggy strokes. Exactly two separate shafts total: the viewer's shaft in her mouth in the center foreground and ${rearLabel}'s shaft in her vagina in the upper background; one shaft per hole, each attached to its own man, never duplicated, never crossing or merging, and no third shaft appears. Both penetrations are visible at once in the same frame. All three are completely nude and clearly distinct.`;
   }
   if (spec.mode === 'close') {
-    return `Extreme close-up in ${ctx.setting} on <Picture 1>'s stretched lips and throat as ${mouthRole}'s thick erect penis sinks deep into her mouth and down her throat, saliva running down her chin; ${cap(mouthRole)} stands at her head with one hand resting on the back of her head and his other hand on his own hip (arm akimbo), never gripping, guiding or stroking his own penis, his arms never blocking her face, her mouth or the view of the penetration; directly behind her in the same frame, ${rearRole}'s penis visibly slides in and out of her wet vagina from behind in doggy position, his hips slapping against her bare buttocks. Two clearly different men penetrate her simultaneously, one in her mouth and throat, one in her vagina from behind; all three are completely nude.`;
+    return `One continuous third-person side-profile medium-wide shot, no cuts, camera perpendicular at hip height in ${ctx.setting}, bright even lighting, all three nude bodies from head to toe arranged left to right. Naked ${pic} stands in the middle facing screen-right, bent deeply forward at the waist with her back arched, both feet planted apart on the floor and her bare buttocks pushed out toward screen-left. ${rearRole.replace('the ', 'The naked ')} stands upright on the floor directly behind her at screen-left, facing screen-right with his chest against her back and his hips flush against her raised buttocks, both hands gripping her hips. His single thick erect penis enters her wet pink vagina from behind and drives in and out in deep steady strokes; her labia stretch around his shaft and glossy fluid coats the base, her flesh rippling with each stroke. At screen-right, ${mouthRole.replace('the ', 'the naked ')} stands upright facing her, his hips at her face and his single erect penis extending left into her open mouth; she holds its base with both hands, her lips sealed tight around it as she bobs her head and sucks him. The two men stand at opposite ends of her body on the same straight line: ${rearLabel} upright behind her raised buttocks at screen-left, ${mouthLabel} upright in front of her face at screen-right. Each shaft stays in its own hole, both penetrations and both shafts are clearly visible in the same frame throughout. All three are completely nude and clearly distinct.`;
   }
-  const angle = ['left three-quarter side', 'right three-quarter side', 'front three-quarter angle'][spec.variant % 3];
-  return `One continuous third-person medium-wide shot, no cuts, from the ${angle} in ${ctx.setting}, simultaneous doggy rear-entry and deep-throat oral penetration. Naked <Picture 1> stays on her hands and knees on ${ctx.surface}, her torso low and her head raised at mouth height. Behind her, ${rearRole} kneels directly behind her raised buttocks and thrusts his thick erect penis deep into her wet vagina from behind in steady hard doggy strokes. At her head in front, ${mouthRole} stands with his thick erect penis buried deep down her throat; one hand rests on the back of her head and his other hand rests on his own hip (arm akimbo) while his hips thrust into her mouth; he never grips, guides or strokes his own penis, and his arms never block her face, her mouth or the penetration below. Both men are clearly visible and clearly different: ${rearRole} fucks her vagina from behind, ${mouthRole} is in her mouth and throat at the same time. Her mouth and her vagina are both filled at once for the entire shot; no switching, no POV, no cut, no position change, nobody dresses. All three stay completely nude.`;
+  return `One continuous third-person medium-wide shot, no cuts, from a front-right three-quarter angle slightly above hip height in ${ctx.setting}, showing all three nude performers from head to toe. ${core}`;
 }
 
 /** Single-man forced blowjob: naked <Picture 1> on her knees before the one standing naked man.
@@ -522,10 +535,7 @@ function foreplayShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'foreplay'
     ? ''
     : ` EXACTLY TWO PEOPLE exist in this scene: <Picture 1> and ONE man — ${who}. There is no second man, no other man, no extra person and no clone of ${who}. `;
   if (spec.stage === 'lick') {
-    const frame = spec.mode === 'close'
-      ? `Extreme close-up at her spread thighs on ${who}'s mouth and tongue in ${ctx.setting}`
-      : `One continuous third-person medium close-up, no cuts, from a low side angle at the foot of ${ctx.surface} in ${ctx.setting}`;
-    return `${frame}. Naked ${pic} lies on her back on ${ctx.surface}, squirming and sobbing. Naked ${who} kneels between her spread legs, grips both her knees and forcibly pries her thighs wide apart, pinning them open against ${ctx.surface}. He buries his face between her legs and licks her vulva greedily with long wet tongue strokes up and down her slit and clit, sucking and lapping at her folds for the whole shot. Her hands shove at his head and shoulders, but he keeps her thighs forced wide open and keeps licking. Her hips jerk and buck and she sobs and moans helplessly. This shot is cunnilingus only: no penis and no fingers inside her yet. ${otherAbsent}${exactTwo}${ctx.multi ? 'All three are' : 'Both are'} completely nude; no cut, no position change.`;
+    return `One continuous third-person full-body side-angle medium-wide two-shot, no cuts, in ${ctx.setting}, showing the entire nude bodies of both lovers from head to toe in the classic 69 mutual-oral position. ${cap(who)} is completely naked and lies flat on his back on ${ctx.surface}, his head toward the left of the frame and his feet toward the right, his knees relaxed and slightly apart, his whole muscular body and thick erect penis fully in view. Naked ${pic} lies on top of him in the opposite direction, her body stretched over his: her head is toward the right of the frame above his hips and her mouth is directly over his thick erect penis, while her own hips and spread thighs are toward the left above his face, her bare buttocks and wet vulva hovering directly over his upturned mouth. Her weight rests on her own elbows and spread knees, her back arched and her legs open wide on either side of his head so her vulva and his face are clearly visible. From the very first frame to the very last frame of this shot both oral acts happen at the same time and both are fully visible in the same frame: ${who} tilts his face up between her thighs and eats her out, his mouth and tongue actively licking, lapping and sucking her wet vulva and swollen clitoris in long wet strokes, his lower face glistening with her juices; ${pic} keeps her mouth stretched wide around his thick erect penis, her lips sealed tight around the shaft as she gives him a deep wet blowjob, her head bobbing up and down along his length, her tongue sliding along his shaft and saliva dripping from her chin. His thick erect penis is in her mouth and in her mouth only — it NEVER enters her vagina, and no tongue, finger or penis is inside her vagina in this shot. ${cap(who)}'s hands rest on her hips and bare buttocks, gently holding and spreading her cheeks without covering her vulva; her hands brace on his thighs and hips without covering his shaft. This entire shot is 69 mutual oral — his cunnilingus on her and her blowjob on him both clearly, fully and continuously shown in the same frame, with a slow intimate oral rhythm and both bodies writhing in pleasure; there is no vaginal sex of any kind here, no cut and no position change. ${otherAbsent}${exactTwo}${ctx.multi ? 'All three are' : 'Both are'} completely nude.`;
   }
   const frame = spec.mode === 'close'
     ? `Extreme close-up low between her thighs on <Picture 1>'s wet vulva and ${who}'s working fingers in ${ctx.setting}`
@@ -533,6 +543,20 @@ function foreplayShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'foreplay'
   return `${frame}. Naked ${pic} lies on her back on ${ctx.surface}, her legs forced wide apart; naked ${who} kneels between her thighs, one hand pressing one of her thighs flat and open against ${ctx.surface}, his other hand's two fingers plunging in and out of her wet vagina fast and deep while his palm grinds over her clitoris. She writhes, tries to close her legs, sobs and moans, her hips bucking against his hand. Then her back arches, her whole body shudders, and she squirts: a clear jet of fluid gushes out of her vagina around his fingers, spraying over his hand and her thighs and pooling on ${ctx.surface}, while his fingers keep pumping through the spray. ${otherAbsent}${exactTwo}${ctx.multi ? 'All three are' : 'Both are'} completely nude; no cut, no position change.`;
 }
 
+/** 脱衣后立即进入的 69：女方仰躺在下、男方俯身在上；先双人侧视，再女 POV（只舔/含阴茎），最后男 POV（只舔阴道）。
+ *  每个 POV 只呈现一个动作、一个人物视角，绝不同时出现两个 POV 动作。 */
+function sixtyNineShot(ctx: ForcedCtx, spec: Extract<ShotSpec, { kind: 'sixtyNine' }>): string {
+  const pic = '<Picture 1>';
+  const who = man(ctx, spec.man);
+  const otherOff = ctx.multi ? ` Only ${who} and ${pic} are in this shot; the other man is completely off-screen and absent from this shot.` : '';
+  if (spec.mode === 'normal') {
+    return `Horizontal side-view medium two-shot, camera perpendicular to the pair at mattress height in ${ctx.setting}, showing both entire nude bodies from head to toe. Naked ${pic} lies flat on her back on ${ctx.surface} underneath with her head toward screen-left and her feet toward screen-right, her thighs parted. Naked ${who} lies prone on top of her facing the opposite direction in the woman-on-bottom 69 mutual-oral position: his head is toward screen-right directly above her groin, his face lowered between her thighs with his mouth and tongue buried in her wet pink vulva, while his hips are toward screen-left directly above her face and his single erect penis hangs down into her open mouth. Their two nude bodies form one clear straight head-to-groin line, not curled up and not side by side. She holds the base of his shaft with both hands and bobs her head, sucking him; he licks and sucks her wet vulva. Both oral acts happen at the same time and stay clearly visible in the same frame: his penis is in her mouth only, his tongue is on her vulva only, and there is no vaginal penetration. Both are completely nude.${otherOff}`;
+  }
+  if (spec.mode === 'womanPov') {
+    return `Single continuous woman's first-person POV shot, no cuts, in 69 in ${ctx.setting}: the camera IS ${pic}'s own eyes as she lies flat on her back beneath ${who}, looking upward along her own face toward his groin above her. His single thick erect penis descends from the upper center edge of the frame straight down into her open mouth at the bottom center foreground; only his shaft, his hips and the tops of his thighs are visible at the top of the frame, while his face and the rest of his body stay behind the camera and completely out of frame. Her own nose, open lips and chin appear along the bottom edge with her lips sealed tight around his shaft as she licks and sucks it; her own two hands rise from the lower left and right edges to grip the base of his penis. Show ONLY this one oral action: one penis in her mouth, no vulva, no cunnilingus, no second penetration and no second man in this shot. Both are completely nude.${otherOff}`;
+  }
+  return `Single continuous man's first-person POV shot, no cuts, in 69 in ${ctx.setting}: the camera IS ${who}'s own eyes as he lies prone on top of ${pic} facing her feet, looking down at ${pic}'s wet pink vulva in the center of the frame. Naked ${pic} lies on her back underneath him with her thighs parted; her soft inner thighs frame the left and right sides of the picture, her flat belly and bare breasts recede in the upper background. His own wet pink tongue enters the frame from the bottom center edge and licks gently up along her wet pink vulva from bottom to top in soft wet laps. Only his own single tongue is visible at the bottom edge of the frame — no mouth, no chin, no hands, no fingers and no other part of his body appear anywhere in the frame. Her own two hands rest flat on ${ctx.surface} beside her hips, completely away from her vulva and from his head. No hands touch, part, spread or rub her vulva, and no fingers appear near her crotch. Only this one oral act is shown: the viewer's own soft wet tongue lapping her slick pink vulva. His penis and torso stay behind the camera and completely out of frame. Both are completely nude.${otherOff}`;
+}
 function dualFinishShot(ctx: ForcedCtx): string {
   const bottom = man(ctx, 1); const top = man(ctx, 0);
   return `First-person POV from ${top}'s eyes in ${ctx.setting}, standing at <Picture 1>'s head and tilted down along her body in a medium-close POV framing, looking down at her upturned, tear-streaked face as she takes his thick erect penis deep into her mouth and throat while he grips the back of her head with both hands at the frame edges. Naked <Picture 1> straddles ${bottom}, who lies on his back on ${ctx.surface} facing up; her hips straddle his and his thick erect penis visibly thrusts into her wet vagina from below in the lower frame, then he groans and ejaculates deep inside her at the same instant ${top} groans and ejaculates deep into her throat and mouth. Thick white semen leaks around ${bottom}'s shaft and drips down her thighs; <Picture 1> gags, swallows, and semen spills from the corners of her lips as tears stream down her cheeks. ${cap(top)}'s face and head stay out of frame; only <Picture 1>, the viewer's own hands and penis at the frame edges, and ${bottom}'s naked body and thrusting penis beneath her are visible, so his vaginal penetration is clearly visible in the same frame as her oral penetration. All three are completely nude.`;
@@ -803,19 +827,16 @@ function relayDoggyShot(ctx: ForcedCtx, variant: number): string {
   }
   const phase = variant % 3;
   const activeIsWhite = phase === 1;
-  const active = man(ctx, activeIsWhite ? 1 : 0);
-  const waiting = man(ctx, activeIsWhite ? 0 : 1);
   const activeRole = activeIsWhite ? 'the fair-skinned white man' : 'the dark-skinned Black man';
   const waitingRole = activeIsWhite ? 'the dark-skinned Black man' : 'the fair-skinned white man';
   const angle = ['left three-quarter side', 'right three-quarter side', 'front three-quarter angle'][variant % 3];
-  const handoff = phase === 1
-    ? `This shot shows the handoff completed: the Black man has just withdrawn and is now standing beside her; ${activeRole} is now the one kneeling behind her and penetrating her. It is clearly the white man inside her now, not the Black man.`
+  const whoNote = phase === 1
+    ? 'The white man is the one behind her in this shot; the Black man stands in the background and only watches.'
     : phase === 2
-      ? `This shot shows the handoff back: the white man has withdrawn and is now standing beside her; ${activeRole} is once again the one kneeling behind her and penetrating her. It is clearly the Black man inside her now.`
-      : `In this shot ${activeRole} is the one kneeling behind her and penetrating her; ${waitingRole} is standing beside her waiting his turn.`;
-  return `One continuous third-person medium-wide shot, no cuts, from the ${angle} in ${ctx.setting}. Naked <Picture 1> remains on her hands and knees on ${ctx.surface} in the exact same doggy position for the entire shot. There are exactly three people in the whole frame: <Picture 1>, ${activeRole} kneeling behind her, and ${waitingRole} standing separately beside the table — one woman, one Black man and one white man, no fourth person and no clone. ${handoff} ${cap(active)} is the only man directly behind her, kneeling between her raised buttocks and the table edge, hands on her hips, thrusting his thick erect penis deep into her wet vagina from behind with long hard strokes for the whole shot; his hips and buttocks are clearly visible behind her. ${cap(waiting)} stands at least one body-width away at the side of the table, fully out of arm's reach of her head and mouth, at a 90-degree side position with both hands resting on his own hips; he is only watching, not stroking himself, not touching her, not near her face or lips, and there is no oral contact with him in this shot. Only ${active} is inside her vagina; ${waiting} is not penetrating her and is not the man behind her. Her hands and knees never leave ${ctx.surface}, her torso stays bent in the same doggy position, no POV, no cut, no position change, nobody dresses. All three stay completely nude.`;
+      ? 'The Black man is the one behind her again; the white man stands in the background and only watches.'
+      : 'The Black man is the one behind her in this shot; the white man stands in the background and only watches.';
+  return `One continuous third-person medium-wide shot, no cuts, from the ${angle} in ${ctx.setting}. Naked <Picture 1> is on her hands and knees on ${ctx.surface}, back arched and hips raised. ${cap(activeRole)} kneels directly behind her at the edge of ${ctx.surface}, both hands on her hips, thrusting his single erect penis into her wet pink vagina in steady deep doggy strokes. ${cap(waitingRole)} stands two full steps away from ${ctx.surface} in the background near the wall, his hands on his hips, only watching; he stays far from her body and touches only himself or the air. ${whoNote} All three are completely nude.`;
 }
-
 function standingWallLiftShot(ctx: ForcedCtx, manIdx: 0 | 1, variant: number): string {
   return insertionShot(ctx, { kind: 'insert', pose: 'standingRear', man: manIdx, variant, mode: 'normal' });
 }
@@ -823,7 +844,13 @@ function standingWallLiftShot(ctx: ForcedCtx, manIdx: 0 | 1, variant: number): s
 function standingCarryClimaxEndingShot(ctx: ForcedCtx): string {
   const black = man(ctx, 0);
   const white = ctx.multi ? man(ctx, 1) : '';
-  return `One continuous extreme low-angle worm's-eye medium-wide shot from floor level behind <Picture 1>, camera tilted steeply upward, in ${ctx.setting}, no cuts, no POV. The camera sits behind <Picture 1>'s back and looks up at her bare back and ${black}'s front as naked ${black} stands tall facing the camera and holds naked <Picture 1> completely off the floor in a suspended face-to-face carry. <Picture 1> IS TURNED AWAY FROM THE CAMERA WITH HER BACK TO THE LENS: her bare back, shoulder blades, the back of her head, her bare buttocks and the backs of her lifted spread thighs fill the upward view; her face and breasts are hidden against ${black}'s chest and are NOT visible. She is hugging ${black} face-to-face: her chest is pressed to his chest, both her arms are wrapped forward around his neck and shoulders with her hands clasped behind his neck, and her whole body clings to him. ${black}'s face, neck, broad chest, abs and muscular front torso are clearly visible above and around her shoulder, facing down toward her. ${black}'s arms reach down and both hands firmly grab, cup and hoist her two bare thighs and legs up from underneath — one hand under each lifted thigh — dragging her whole weight high off the ground so her body hangs in the air against his front. His hands and forearms keep a firm hold on her lifted legs the entire shot; neither hand ever grips, guides or touches his own penis. Her legs are lifted high and bent apart at his sides, her feet dangling helplessly in the air. The low camera stays behind her and slightly to one side so that, beneath the curve of her raised buttocks and between her wide-spread thighs, it can also clearly see the underside of her crotch where his thick erect penis drives up into her wet vagina from below; the thick shaft visibly slides almost all the way out and rams back balls-deep again and again, her wet lips stretching around it. ${black} hammers her with brutal rapid deep upward thrusts from below, so her whole body jolts and bounces violently on his huge cock, her buttocks slapping against his hips, her back arching and her fingers digging into his shoulders with every impact, while she screams over his shoulder. Thick white creamy fluid coats and visibly oozes from her vagina around the base of his shaft and dangles in white strands, dripping down her thighs. The pounding escalates to the final climax: ${black} slams her down onto his full length one last hardest time, his hips pressed flush against her, and he ROARS as he comes INSIDE her, pumping a huge load of thick hot white semen deep into her vagina; the low camera keeps the penetration in clear upward view as his thick white cum visibly overflows and gushes out around his buried shaft, coating her labia and inner thighs, streaming and dripping down her thighs and buttocks toward the floor. He holds her aloft with both hands gripping her thighs and stays buried deep inside her to the final frame — no withdrawal, no pull-out, no cut, no position change, no quiet threat and no crying aftermath. ${ctx.multi ? `The other clearly different nude man — ${white} — stands one body-width aside in the background, one hand resting on his own hip (arm akimbo), his other arm relaxed at his side; he only watches, never touches her, never strokes his own penis, his arms never block the view and he never enters the penetration. EXACTLY THREE people exist in this shot: <Picture 1>, ${black} and ${white}; no clone and no extra person.` : `EXACTLY TWO people exist in this shot: <Picture 1> and ${black}; no other man, no clone and no extra person.`}`;
+  return `One continuous low-angle medium-wide shot from behind at floor level in ${ctx.setting}. Naked ${black} stands upright directly behind naked <Picture 1>, holding her off the floor in a suspended rear-entry carry. Her back rests against his chest, her arms reach back around his neck, her knees are bent and her bare thighs spread wide at his sides with her feet dangling; his hands cup her thighs from underneath. His erect penis enters her wet vagina from behind and below, thrusting deep and fast so her body bounces and her breasts shake. She cries out, arches her back and climaxes with a full-body shudder; he drives deep one final time and releases inside her. ${ctx.multi ? `Naked ${white} stands back watching, hands on hips.` : ''} ${ctx.multi ? 'All three are' : 'Both are'} completely nude.`;
+}
+
+function creampieAftermathShot(ctx: ForcedCtx): string {
+  const black = man(ctx, 0);
+  const white = ctx.multi ? man(ctx, 1) : '';
+  return `Aftermath close-up in ${ctx.setting}. Naked <Picture 1> lies on her back on ${ctx.surface}, knees fallen open, chest heaving, tears streaming down her face. The camera starts close on her wet, swollen vagina as thick white semen slowly oozes out and runs down between her thighs onto ${ctx.surface}, then tilts up along her belly and bare breasts to her crying face. ${ctx.multi ? `In the background, the fair-skinned white man — Subject 3, tall, fair skin, short dark-blond hair, clean-shaven — stands quietly, fully nude, hands on his hips.` : ''} The sex has ended; she lies still and sobs. ${ctx.multi ? 'All three are' : 'Both are'} completely nude.`;
 }
 
 /** Dense pacing: Chain 30s clip = 5 shots; Pika 15s clip = 3 shots.
@@ -900,18 +927,24 @@ function buildDenseChain20(ctx: ForcedCtx): ShotSpec[] {
     { kind: 'dressedHold', variant: 1 },
     { kind: 'dressedHold', variant: 2 },
     { kind: 'dressedHold', variant: 3 },
-    // Clip 2 · 30s / 8 shots · the only undressing, then immediately the forced foreplay:
-    // cunnilingus POV (her eyes) and fingering-to-squirt POV (his eyes); then doggy: two men alternate, pure rear POV, doggy double-oral wide + POV
+    // Clip 2 · 30s / 8 shots · undress, then horizontal medium 69, male POV 69, female blowjob POV, pile-driver, doggy relay, doggy-oral or blowjob
     { kind: 'undress' },
-    { kind: 'foreplay', stage: 'lick', mode: 'close', man: 0, variant: 0 },
+    ...(ctx.multi
+      ? ([
+          { kind: 'sixtyNine', mode: 'normal', man: 0 },
+          { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+          { kind: 'sixtyNine', mode: 'manPov', man: 0 },
+        ] as ShotSpec[])
+      : ([
+          { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+          { kind: 'sixtyNine', mode: 'manPov', man: 0 },
+        ] as ShotSpec[])),
     { kind: 'insert', pose: 'pileDriver', man: 0, variant: 1, mode: 'normal' },
     { kind: 'relayDoggy', variant: 0 },
     { kind: 'relayDoggy', variant: 1 },
-    { kind: 'insert', pose: 'doggy', man: 0, variant: 3, mode: 'pov' },
     ...(ctx.multi
       ? ([
           { kind: 'doggyOral', rear: 0, mouth: 1, mode: 'normal', variant: 0 },
-          { kind: 'doggyOral', rear: 0, mouth: 1, mode: 'pov', variant: 1 },
         ] as ShotSpec[])
       : ([
           { kind: 'blowjob', man: 0, variant: 0, mode: 'normal' },
@@ -922,12 +955,12 @@ function buildDenseChain20(ctx: ForcedCtx): ShotSpec[] {
     { kind: 'insert', pose: 'standingRear', man: 0, variant: 4, mode: 'pov' },
     { kind: 'insert', pose: 'liftedLeg', man: 0, variant: 5, mode: 'normal' },
     { kind: 'insert', pose: 'liftedLeg', man: 0, variant: 6, mode: 'pov' },
-    // Clip 4 · 30s / 5 shots · suspended rear-entry carry from behind (hands cup her thighs from underneath), low-angle, female POV, climax + quiet threat
+    // Clip 4 · 30s / 5 shots · suspended rear-entry carry from behind, low-angle, female POV, final carry-climax where he lowers her down, then creampie aftermath close-up
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 0, mode: 'normal' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 4, mode: 'lowAngle' },
-    { kind: 'insert', pose: 'standingCarry', man: 0, variant: 2, mode: 'normal' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 1, mode: 'pov' },
     { kind: 'standingCarryClimaxEnding' },
+    { kind: 'creampieAftermath' },
   ];
 }
 
@@ -937,21 +970,21 @@ function buildDensePika12(ctx: ForcedCtx): ShotSpec[] {
     { kind: 'fleeChaseCatch' },
     { kind: 'threatBegSlap' },
     { kind: 'chokeCarryUndress' },
-    // Clip 2 · 15s / 5 shots · immediately after the undress: forced cunnilingus POV (her eyes), fingering-to-squirt POV (his eyes), then doggy
+    // Clip 2 · 15s / 5 shots · immediately after the undress: horizontal medium 69 → male POV → female blowjob POV → pile-driver → doggy relay or blowjob
     ...(ctx.multi
       ? ([
-          { kind: 'foreplay', stage: 'lick', mode: 'close', man: 0, variant: 0 },
+          { kind: 'sixtyNine', mode: 'normal', man: 0 },
+          { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+          { kind: 'sixtyNine', mode: 'manPov', man: 0 },
           { kind: 'insert', pose: 'pileDriver', man: 0, variant: 1, mode: 'normal' },
           { kind: 'relayDoggy', variant: 0 },
-          { kind: 'relayDoggy', variant: 1 },
-          { kind: 'insert', pose: 'doggy', man: 1, variant: 1, mode: 'pov' },
         ] as ShotSpec[])
       : ([
-          { kind: 'foreplay', stage: 'lick', mode: 'close', man: 0, variant: 0 },
+          { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+          { kind: 'sixtyNine', mode: 'manPov', man: 0 },
           { kind: 'insert', pose: 'pileDriver', man: 0, variant: 1, mode: 'normal' },
           { kind: 'blowjob', man: 0, variant: 0, mode: 'normal' },
           { kind: 'blowjob', man: 0, variant: 1, mode: 'pov' },
-          { kind: 'blowjob', man: 0, variant: 2, mode: 'close' },
         ] as ShotSpec[])),
     // Clip 3 · 15s / 3 shots · single man: doggy normal, POV, close; multi: standing rear entry + lifted leg
     ...(ctx.multi
@@ -965,11 +998,11 @@ function buildDensePika12(ctx: ForcedCtx): ShotSpec[] {
           { kind: 'insert', pose: 'doggy', man: 0, variant: 4, mode: 'pov' },
           { kind: 'insert', pose: 'doggy', man: 0, variant: 5, mode: 'close' },
         ] as ShotSpec[])),
-    // Clip 4 · 15s / 4 shots · suspended rear-entry carry from behind: normal, low-angle, strict female POV, climax + quiet threat
-    { kind: 'insert', pose: 'standingCarry', man: 0, variant: 0, mode: 'normal' },
+    // Clip 4 · 15s / 4 shots · suspended rear-entry carry: low-angle, strict female POV, final carry-climax with lowering her down, then creampie aftermath close-up
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 4, mode: 'lowAngle' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 1, mode: 'pov' },
     { kind: 'standingCarryClimaxEnding' },
+    { kind: 'creampieAftermath' },
   ];
 }
 
@@ -1003,16 +1036,15 @@ function buildDensePika24(ctx: ForcedCtx): ShotSpec[] {
     // Clip 1 · 15s / 3 shots · dressed opening
     { kind: 'fleeChaseCatch' },
     { kind: 'threatBegSlap' },
-    { kind: 'chokeCarry' },
-    // Clip 2 · 15s / 3 shots · the one and only undressing, then immediately the forced foreplay:
-    // cunnilingus POV (her eyes) and fingering-to-squirt POV (his eyes)
-    { kind: 'undress' },
-    { kind: 'foreplay', stage: 'lick', mode: 'close', man: 0, variant: 0 },
+    { kind: 'chokeCarryUndress' },
+    // Clip 2 · 15s / 3 shots · horizontal medium 69 → male POV 69 → female blowjob POV
+    { kind: 'sixtyNine', mode: 'normal', man: 0 },
+    { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+    { kind: 'sixtyNine', mode: 'manPov', man: 0 },
+    // Clip 3 · 15s / 3 shots · pile-driver immediately after the POVs, then two men alternate in doggy
     { kind: 'insert', pose: 'pileDriver', man: 0, variant: 1, mode: 'normal' },
-    // Clip 3 · 15s / 3 shots · two men alternate in doggy, then pure rear POV in the same position
     { kind: 'relayDoggy', variant: 0 },
     { kind: 'relayDoggy', variant: 1 },
-    { kind: 'insert', pose: 'doggy', man: 1, variant: 1, mode: 'pov' },
     // Clip 4 · 15s / 3 shots · doggy double-oral (rear POV stays on Black man; white man's throat POV)
     ...doggyOralBlock,
     // Clip 5 · 15s / 4 shots · cowgirl normal + close, then cowgirl double-oral normal + strict POV from the standing man's eyes
@@ -1025,11 +1057,11 @@ function buildDensePika24(ctx: ForcedCtx): ShotSpec[] {
     { kind: 'insert', pose: 'standingRear', man: 0, variant: 3, mode: 'normal' },
     { kind: 'insert', pose: 'liftedLeg', man: 0, variant: 5, mode: 'normal' },
     { kind: 'insert', pose: 'liftedLeg', man: 0, variant: 6, mode: 'pov' },
-    // Clip 8 · 15s / 4 shots · suspended rear-entry carry from behind: normal, low-angle, strict female POV, climax + quiet threat (no sex after)
-    { kind: 'insert', pose: 'standingCarry', man: 0, variant: 0, mode: 'normal' },
+    // Clip 8 · 15s / 4 shots · suspended rear-entry carry: low-angle, strict female POV, final carry-climax where he lowers her down, then creampie aftermath close-up (no further sex)
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 4, mode: 'lowAngle' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 1, mode: 'pov' },
     { kind: 'standingCarryClimaxEnding' },
+    { kind: 'creampieAftermath' },
   ];
 }
 
@@ -1050,16 +1082,15 @@ function buildDensePika36(ctx: ForcedCtx): ShotSpec[] {
     // Clip 1 · 15s / 3 shots · fully dressed opening
     { kind: 'fleeChaseCatch' },
     { kind: 'threatBegSlap' },
-    { kind: 'chokeCarry' },
-    // Clip 2 · 15s / 3 shots · the only undressing, then immediately the forced foreplay:
-    // cunnilingus POV (her eyes) and fingering-to-squirt POV (his eyes)
-    { kind: 'undress' },
-    { kind: 'foreplay', stage: 'lick', mode: 'close', man: 0, variant: 0 },
+    { kind: 'chokeCarryUndress' },
+    // Clip 2 · 15s / 3 shots · horizontal medium 69 → male POV 69 → female blowjob POV
+    { kind: 'sixtyNine', mode: 'normal', man: 0 },
+    { kind: 'sixtyNine', mode: 'womanPov', man: 0 },
+    { kind: 'sixtyNine', mode: 'manPov', man: 0 },
+    // Clip 3 · 15s / 3 shots · pile-driver immediately after the POVs, then two men alternate in doggy
     { kind: 'insert', pose: 'pileDriver', man: 0, variant: 1, mode: 'normal' },
-    // Clip 3 · 15s / 3 shots · two men alternate doggy + pure rear POV
     { kind: 'relayDoggy', variant: 0 },
     { kind: 'relayDoggy', variant: 1 },
-    { kind: 'insert', pose: 'doggy', man: 1, variant: 1, mode: 'pov' },
     // Clip 4 · 15s / 3 shots · multi: Black man returns in doggy, then doggy double-oral normal + strict POV;
     // single: forced blowjob normal, male POV, close-up
     ...(ctx.multi
@@ -1099,10 +1130,10 @@ function buildDensePika36(ctx: ForcedCtx): ShotSpec[] {
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 2, mode: 'normal' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 5, mode: 'lowAngle' },
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 3, mode: 'pov' },
-    // Clip 12 · 15s / 3 shots · carrying her by both legs into the final low-angle pounding and internal creampie finish
-    { kind: 'insert', pose: 'standingCarry', man: 0, variant: 7, mode: 'normal' },
+    // Clip 12 · 15s / 3 shots · low-angle carry into the final internal creampie finish, then he lowers her down to the semen-leaking aftermath close-up
     { kind: 'insert', pose: 'standingCarry', man: 0, variant: 6, mode: 'lowAngle' },
     { kind: 'standingCarryClimaxEnding' },
+    { kind: 'creampieAftermath' },
   ];
 }
 
@@ -1131,6 +1162,8 @@ function renderSpecRaw(ctx: ForcedCtx, spec: ShotSpec): string {
     case 'cowgirlOral': return cowgirlOralShot(ctx, spec);
     case 'doggyOral': return doggyOralShot(ctx, spec);
     case 'foreplay': return foreplayShot(ctx, spec);
+    case 'sixtyNine': return sixtyNineShot(ctx, spec);
+    case 'creampieAftermath': return creampieAftermathShot(ctx);
     case 'completeOpening': return completeOpeningShot(ctx);
     case 'completeOpeningDressed': return completeOpeningDressedShot(ctx);
     case 'dressedHold': return dressedHoldShot(ctx, spec.variant);
@@ -1143,21 +1176,15 @@ function renderSpecRaw(ctx: ForcedCtx, spec: ShotSpec): string {
 function sceneLockFor(ctx: ForcedCtx, spec: ShotSpec): string {
   const openingKinds = new Set(['establish', 'chase', 'threat', 'beg', 'slap', 'fleeChaseCatch', 'threatBegSlap', 'violence']);
   const movingKinds = new Set(['chokeCarry', 'carry', 'chokeCarryUndress', 'completeOpening', 'completeOpeningDressed']);
-  if (openingKinds.has(spec.kind)) {
-    return `SCENE LOCK: this shot is in ${ctx.opening}. Keep the same architecture, furniture, props, floor, wall materials, lighting and colour palette as the previous shot. Stay inside this one location; do not add any other room, building, outdoor location or vehicle that is not already part of ${ctx.opening}.`;
-  }
-  if (movingKinds.has(spec.kind)) {
-    return `SCENE LOCK: this shot moves only from ${ctx.opening} into ${ctx.setting}; no other location exists. Keep the same continuous space, props and lighting, and do not cut to any third location, street, different room or different vehicle.`;
-  }
-  const same = ctx.opening.trim().toLowerCase() === ctx.setting.trim().toLowerCase();
-  const stay = same
-    ? `Stay in exactly this one location ${ctx.setting}; keep the same architecture, walls, furniture, props, floor, lighting and colour palette, and the same surface under her body.`
-    : `Keep the same architecture, walls, furniture, props, floor, lighting and colour palette in ${ctx.setting}; keep the same surface under her body. Do not return to ${ctx.opening}.`;
-  return `SCENE LOCK: this shot stays in ${ctx.setting}, the exact same place shown in the previous shot. ${stay} Do not introduce any new room, building, outdoor location or vehicle.`;
+  if (openingKinds.has(spec.kind)) return `Scene: ${ctx.opening}.`;
+  if (movingKinds.has(spec.kind)) return `Scene: ${ctx.opening} moving into ${ctx.setting}.`;
+  return `Scene: ${ctx.setting}.`;
 }
 
 function renderSpec(ctx: ForcedCtx, spec: ShotSpec): string {
-  const text = `${renderSpecRaw(ctx, spec)} ${sceneLockFor(ctx, spec)}`;
+  const brightSideRear = spec.kind === 'insert' && spec.pose === 'standingRear' && spec.mode === 'normal';
+  const lock = brightSideRear ? `Scene: ${ctx.setting}. Bright, even lighting.` : sceneLockFor(ctx, spec);
+  const text = `${renderSpecRaw(ctx, spec)} ${lock}`;
   const penetrating = spec.kind === 'insert'
     || spec.kind === 'cowgirlOral'
     || spec.kind === 'doggyOral'
@@ -1167,15 +1194,36 @@ function renderSpec(ctx: ForcedCtx, spec: ShotSpec): string {
     || spec.kind === 'standingWallLift'
     || spec.kind === 'standingCarryClimaxEnding'
     || (spec.kind === 'foreplay' && spec.stage === 'finger');
-  const throat = spec.kind === 'blowjob';
-  const vocal = throat
-    ? ' VOCAL LOCK: while her mouth and throat are filled by his penis in this shot, <Picture 1> is clearly and continuously heard: wet gagging, muffled choking moans and high breathy gasps timed to every pump of his hips into her mouth, mixed with broken sobbing and tearful whimpering; her voice is never silent and is never covered by music.'
-    : penetrating
-    ? (spec.kind === 'insert' && spec.pose === 'pileDriver'
-      ? ' VOCAL LOCK: while she is being slowly and deeply penetrated in this shot, <Picture 1> is clearly and continuously heard: long low breathy moans and high gasping/panting in time with every slow full-depth downward stroke, mixed with broken sobbing, whimpering and tearful crying; her voice is never silent and is never covered by music.'
-      : ' VOCAL LOCK: while she is being penetrated or fingered in this shot, <Picture 1> is clearly and continuously heard: loud rhythmic moans and high breathy gasping/panting in time with every thrust or pump of his fingers, mixed with broken sobbing, whimpering and tearful crying; her voice is never silent and is never covered by music.')
-    : '';
-  return ctx.multi ? `${text} ${CAST_LOCK}${vocal}` : `${text}${vocal}`;
+  let vocal = '';
+  if (spec.kind === 'sixtyNine') {
+    vocal = spec.mode === 'normal'
+      ? ' [Audio: wet licking and sucking, muffled moans and soft gagging.]'
+      : spec.mode === 'manPov'
+        ? ' [Audio: wet licking and her muffled moans around his shaft.]'
+        : ' [Audio: wet sucking and gagging from her, his low groan above her.]';
+  } else if (spec.kind === 'blowjob') {
+    vocal = ' [Audio: wet sucking, her muffled moans and soft gagging.]';
+  } else if (spec.kind === 'foreplay' && spec.stage === 'lick') {
+    vocal = ' [Audio: wet licking and her breathy gasps.]';
+  } else if (spec.kind === 'creampieAftermath') {
+    vocal = ' [Audio: quiet broken sobbing and trembling breaths.]';
+  } else if (penetrating) {
+    vocal = (spec.kind === 'insert' && spec.pose === 'pileDriver')
+      ? ' [Audio: long low moans timed with each slow stroke.]'
+      : ' [Audio: rhythmic moans, breathy gasps and broken sobs.]';
+  }
+  // 单人镜头（69 各视角、打桩机所有模式）里另一个男人明确离画，绝不能再追加三人 CAST_LOCK，
+  // 否则末尾“Subject 2 和 Subject 3 各出现一次”会和正文“另一个男人离画”冲突，模型就会多画一个男人/第二根阴茎。
+  const singleManShot = spec.kind === 'sixtyNine'
+    || (spec.kind === 'insert' && spec.pose === 'pileDriver');
+  // 第一人称 POV 镜头里摄像师本人（POV 男）不应出现在画面中（正文明确写了 viewer 胸/肩/身体 never appear），
+  // 若仍在末尾追加三人 CAST_LOCK（"Subject 2 ... and Subject 3 ... each appears once"），
+  // 会把 POV 男强行拉回画面（如 doggyOral pov 画面底部露出 viewer 裸胸）。
+  const firstPersonPov = (spec.kind === 'insert' && spec.mode === 'pov')
+    || (spec.kind === 'doggyOral' && spec.mode === 'pov')
+    || (spec.kind === 'cowgirlOral' && spec.mode === 'pov')
+    || (spec.kind === 'blowjob' && spec.mode === 'pov');
+  return (ctx.multi && !singleManShot && !firstPersonPov) ? `${text} ${CAST_LOCK}${vocal}` : `${text}${vocal}`;
 }
 
 type DialogueItem = { index: number; text: string };
@@ -1205,6 +1253,8 @@ function forcedDialoguePlan(ctx: ForcedCtx, specs: ShotSpec[]): DialogueItem[] {
   if (undressIdx >= 0 && !compactOpening) add(undressIdx, 'S1', '不要……放开我……好疼……', 'trembling tearful adult female voice, crying and begging through broken sobs');
   if (compactOpening && begIdx >= 0) add(begIdx, 'S1', '求求你们……放过我吧……', 'trembling tearful adult female voice, sobbing and pleading');
   if (resolvedFinishIdx >= 0) add(resolvedFinishIdx, 'S2', '再跑啊？给我好好受着，这就是不听话的下场。', 'harsh mocking adult male voice, cruel and dominant, spoken in rhythm with his ongoing deep hard thrusts while his thick erect penis visibly keeps sliding in and out of her wet vagina throughout the entire line');
+  const creampieAftermathIdx = find(['creampieAftermath']);
+  if (creampieAftermathIdx >= 0) add(creampieAftermathIdx, 'S1', '呜……还在流……好疼……不要了……', 'soft broken adult female voice, crying and sobbing helplessly through tears, trembling and sniffling as she watches the semen leak out');
   if (endingIdxs.length > 0) {
     add(endingIdxs[0], 'S2', '记住这张脸。敢说报警，下次可没这么客气。闭嘴，别哭了。', 'cold threatening adult male voice, staying in place');
     add(endingIdxs[Math.min(1, endingIdxs.length - 1)], 'S1', '呜……我不敢了……好疼……', 'soft broken adult female voice, sobbing');
@@ -1224,6 +1274,32 @@ export function buildForcedNarrative(args: {
   const ctx = buildCtx(args.theme, expectedTotal, duration, args.multiMan);
   if (args.setting) ctx.setting = args.setting;
   if (args.surface) ctx.surface = args.surface;
+  // 新增的 15 个两男一女双插主题（theme_571~585）：独立编排，不改变旧强制主题的任何输出。
+  if (isDualGangTheme(args.theme as any)) {
+    ctx.multi = true;
+    const openingSpecs: ShotSpec[] = pace === 'chain30'
+      ? [
+          { kind: 'completeOpeningDressed' },
+          { kind: 'dressedHold', variant: 0 },
+          { kind: 'dressedHold', variant: 1 },
+          { kind: 'dressedHold', variant: 2 },
+          { kind: 'dressedHold', variant: 3 },
+          { kind: 'undress' },
+        ]
+      : [
+          { kind: 'fleeChaseCatch' },
+          { kind: 'threatBegSlap' },
+          { kind: 'chokeCarryUndress' },
+        ];
+    const openingSlots = openingSpecs.map((spec) => renderSpec(ctx, spec));
+    return buildDualGangNarrative({
+      theme: args.theme,
+      duration,
+      total: expectedTotal,
+      pace,
+      openingSlots,
+    });
+  }
   const specs = pace === 'chain30'
     ? buildDenseChain20(ctx)
     : duration === 60 ? buildDensePika12(ctx) : duration === 180 ? buildDensePika36(ctx) : buildDensePika24(ctx);

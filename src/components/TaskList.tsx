@@ -3,6 +3,7 @@ import { X, Download, Clock, Coins, CheckCircle, XCircle, Loader2, RotateCcw, Zo
 import type { QueuedTask } from '../types';
 import { downloadZip, downloadImage } from '../services/runninghub';
 import { MAX_TASKS } from '../hooks/useTaskManager';
+import { TaskLogPanel } from './TaskLogPanel';
 
 interface TaskListProps {
   tasks: QueuedTask[];
@@ -200,6 +201,8 @@ function TaskCard({ task, onCancel, onRegenerate }: { task: QueuedTask; onCancel
             </button>
           </div>
         </div>
+
+        <TaskLogPanel taskId={task.taskId || null} active={isActive} />
 
         {/* Prompt preview */}
         {task.prompt && (

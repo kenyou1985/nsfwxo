@@ -1,7 +1,7 @@
 /** 强制凌辱主题的关系与人数组合标注（仅用于图生视频主题库展示与筛选）。 */
 
 export type ForcedCastTag = '两男两女' | '两男一女' | '一男两女' | '多男一女';
-export type ForcedRelationTag = '强奸' | '轮奸';
+export type ForcedRelationTag = '强奸' | '轮奸' | '轮奸暴力双插';
 export type ForcedRelationFilter = '全部' | ForcedRelationTag | ForcedCastTag;
 
 /** 单人强奸/强制插入主题：默认强制凌辱里未列入多人组合的都属于这一类。 */
@@ -54,12 +54,35 @@ const MULTI_CAST_BY_THEME: Record<string, ForcedCastTag> = {
   theme_568: '多男一女',
   theme_569: '多男一女',
   theme_570: '多男一女',
+  // 新增 15 个两男一女·双插为主（theme_571 ~ theme_585）
+  theme_571: '两男一女',
+  theme_572: '两男一女',
+  theme_573: '两男一女',
+  theme_574: '两男一女',
+  theme_575: '两男一女',
+  theme_576: '两男一女',
+  theme_577: '两男一女',
+  theme_578: '两男一女',
+  theme_579: '两男一女',
+  theme_580: '两男一女',
+  theme_581: '两男一女',
+  theme_582: '两男一女',
+  theme_583: '两男一女',
+  theme_584: '两男一女',
+  theme_585: '两男一女',
 };
 
 /** 同时包含单人强奸与多人轮奸两种情节的主题；其余多人主题主标注为轮奸。 */
 const BOTH_RAPE_AND_GANG = new Set(['theme_541', 'theme_548', 'theme_550', 'theme_553', 'theme_560']);
 
-export const FORCED_RELATION_FILTERS: ForcedRelationFilter[] = ['全部', '强奸', '轮奸', '两男两女', '两男一女', '一男两女', '多男一女'];
+/** 新增 15 个两男一女·双插为主主题（theme_571 ~ theme_585）：独立剧本，单加「轮奸暴力双插」标签与旧轮奸主题区分。 */
+const VIOLENT_DOUBLE_PENETRATION_THEMES = new Set([
+  'theme_571', 'theme_572', 'theme_573', 'theme_574', 'theme_575',
+  'theme_576', 'theme_577', 'theme_578', 'theme_579', 'theme_580',
+  'theme_581', 'theme_582', 'theme_583', 'theme_584', 'theme_585',
+]);
+
+export const FORCED_RELATION_FILTERS: ForcedRelationFilter[] = ['全部', '强奸', '轮奸', '轮奸暴力双插', '两男两女', '两男一女', '一男两女', '多男一女'];
 
 export function getForcedThemeTags(themeId: string, category: string): string[] {
   if (category !== '强制凌辱') return [];
@@ -70,6 +93,9 @@ export function getForcedThemeTags(themeId: string, category: string): string[] 
     : BOTH_RAPE_AND_GANG.has(themeId)
       ? ['强奸', '轮奸']
       : ['轮奸'];
+  if (VIOLENT_DOUBLE_PENETRATION_THEMES.has(themeId) && !relations.includes('轮奸暴力双插')) {
+    relations.push('轮奸暴力双插');
+  }
   return [...relations, cast];
 }
 
@@ -77,6 +103,7 @@ export function forcedThemeTagClass(tag: string): string {
   switch (tag) {
     case '强奸': return 'bg-red-50 border-red-200 text-red-600';
     case '轮奸': return 'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-700';
+    case '轮奸暴力双插': return 'bg-rose-100 border-rose-300 text-rose-700';
     case '两男两女': return 'bg-sky-50 border-sky-200 text-sky-700';
     case '两男一女': return 'bg-indigo-50 border-indigo-200 text-indigo-700';
     case '一男两女': return 'bg-teal-50 border-teal-200 text-teal-700';

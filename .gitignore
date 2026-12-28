@@ -39,3 +39,15 @@ test_det16_4seg_1route.py
 .artifacts/
 scripts/_tmp_*
 src/data/_head_themeLibrary.ts
+
+# 本地运行产物 / 备份 / 临时调试（2026-12-28 推送前清理）
+Videos/
+research/.cache/
+_probe_batch.txt
+*.bak-*
+*.broken-*
+backend/data/backend.pid
+backend/data/backups/
+backend/rh_h3_web/rh_cancel_watch.json
+backend/server-9000.log.prev
+backend/rh_h3_web/可以/

@@ -1,4 +1,12 @@
-import { getDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
+import { getDefaultDaotaiWorkflow, setDefaultDaotaiWorkflow, daotaiWorkflowMeta } from '../utils/daotaiWorkflow';
+import { buildExpandThemePoseReference } from '../utils/expandThemePoseReference';
+import { countScriptShots, EXPAND_VIDEO_PLANNED_SECONDS, EXPAND_VIDEO_SHOT_COUNT, finalizeExpandThemePrompt, getExpandVideoAutoParams } from '../utils/expandThemeFinalizer';
+import {
+  PIKA_MODEL_OPTIONS,
+  DURATION_OPTIONS,
+  RESOLUTION_OPTIONS,
+  ASPECT_RATIO_OPTIONS,
+} from '../utils/daotaiVideoOptions';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { extractVideoPromptFromImagePrompt } from '../utils/videoPromptExtractor';
 import { normalizeKrea2Prompt } from '../utils/krea2Prompt';
@@ -33,7 +41,7 @@ import {
   AlertCircle, Settings, Eye, Tag, History, Trash2, Plus, Clock,
   Image, Zap, X, Download, User, Heart, Star, Clapperboard,
   ChevronLeft, ChevronRight, Video, ZoomIn, RefreshCw, Bookmark,
-  Grid3X3, ShieldCheck, Play, Maximize2,
+  Grid3X3, ShieldCheck, Play, Maximize2, SlidersHorizontal,
 } from 'lucide-react';
 import {
   expandPrompt,
@@ -428,12 +436,12 @@ import {
   getExpandSession, saveExpandSession, clearExpandSession,
   getRandomSession, saveRandomSession, clearRandomSession,
   getStoryboardSession, saveStoryboardSession, clearStoryboardSession,
-  cacheStoryboardPanelImages, getAllCachedPanelImages,
-  addFavorite, removeFavorite, getFavorites, clearFavorites, isFavorited,
+  cacheStoryboardPanelImages,
+  addFavorite, removeFavorite, getFavorites, getFavoritesAsync, clearFavorites, isFavorited,
   type ExpandHistoryItem, type RandomHistoryItem, type StoryboardHistoryItem, type FavoriteItem,
-  resolvePanelImages,
+  resolvePanelImagesAsync,
 } from '../services/storage';
-import { loadCachedOrExtractPanelImages, getCachedImages, getCachedStoryboardPanelImages, storeImage, _ensureSync } from '../services/imageCacheService';
+import { loadCachedOrExtractPanelImages, getCachedImages, getAllCachedPanelImagesAsync, getCachedStoryboardPanelImagesAsync, storeImage } from '../services/imageCacheService';
 import { extractImagesFromZipAsDataUrls } from '../services/runninghub';
 import { useFinishedTaskImages } from '../contexts/FinishedTaskImagesContext';
 import { MAX_TASKS, type TaskManagerReturn } from '../hooks/useTaskManager';
@@ -1466,7 +1474,10 @@ function extractWardrobe(text: string): string {
 /** 图片提示词 → 视频分镜：保留图片姿势/场景，追加一个连贯的第二种插入姿势。 */
 function isImageLikePrompt(t: string): boolean {
   const x = String(t || '');
-  return !/\[Shot\s+\d+\]/i.test(x) && x.length > 80 && /(?:camera|lens|photorealistic|depth of field|8K)/i.test(x);
+  // 剧本里的 “SHOT 1: ... Camera: ...” 是多镜头剧本，不是单张图片提示词；
+  // 否则会被误送进 expandImagePromptToShots，把 26 个剧本镜头压成单个画面反复扩写。
+  return !/\[Shot\s+\d+\]/i.test(x) && !/^\s*SHOT\s+\d+\b/im.test(x)
+    && x.length > 80 && /(?:camera|lens|photorealistic|depth of field|8K)/i.test(x);
 }
 
 /**
@@ -3077,6 +3088,26 @@ async function urlToDataUrl(url: string): Promise<string> {
   });
 }
 
+/**
+ * 解析参考图给后端：data URL / http(s) URL 直接交给后端下载（后端 _video_ref_value 原生支持），
+ * 只有相对路径（/presets/...）或 blob URL 才需要前端转 data URL；
+ * 并且加超时保护，避免某个外链头像慢/挂起时点击“生视频”毫无反馈。
+ */
+async function resolveRefForSubmit(url: string): Promise<string> {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (u.startsWith('data:')) return u;
+  if (/^https?:\/\//i.test(u)) return u;
+  try {
+    return await Promise.race([
+      urlToDataUrl(u),
+      new Promise<string>((_, reject) => setTimeout(() => reject(new Error('ref timeout')), 4000)),
+    ]);
+  } catch {
+    return u;
+  }
+}
+
 async function gfUrlToFile(portraitUrl: string, id: string): Promise<File> {
   const res = await fetch(portraitUrl);
   const blob = await res.blob();
@@ -3479,10 +3510,26 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const savedExpand = getExpandSession();
   const [input, setInput] = useState(savedExpand?.input || '');
   const [type, setType] = useState<'image' | 'video'>(savedExpand?.type || 'image');
-  const [videoShotCount, setVideoShotCount] = useState(() => getH3ShotCount());
-  const [videoClarity, setVideoClarity] = useState(0.2);
-  const [videoSegments, setVideoSegments] = useState(4);
-  const [videoRoutes, setVideoRoutes] = useState(1);
+  // 智能扩写视频默认 26 镜 / 120 秒，与图生视频主题预设库的标准模板保持一致
+  const [videoShotCount] = useState(() => EXPAND_VIDEO_SHOT_COUNT);
+  const latestExpandPromptRef = useRef('');
+  // 复用图生视频（导演台 Pika）的固定顶部生视频设置菜单
+  const [activeWorkflowId, setActiveWorkflowId] = useState<string>(() => {
+    const wf = getDefaultDaotaiWorkflow();
+    return PIKA_MODEL_OPTIONS.some((o) => o.id === wf) ? wf : '2137036636148441089';
+  });
+  const [defaultWorkflowId, setDefaultWorkflowId] = useState<string>(() => {
+    const wf = getDefaultDaotaiWorkflow();
+    return PIKA_MODEL_OPTIONS.some((o) => o.id === wf) ? wf : '2137036636148441089';
+  });
+  const [menuCollapsed, setMenuCollapsed] = useState(false);
+  const [duration, setDuration] = useState(15);
+  const [shotsPerSeg, setShotsPerSeg] = useState(1);
+  const [targetSegs, setTargetSegs] = useState('2');
+  const [loopRoutes, setLoopRoutes] = useState(2);
+  const [resolution, setResolution] = useState(0.5);
+  const [aspectRatio, setAspectRatio] = useState('9:16');
+  const [poseRefLabel, setPoseRefLabel] = useState('');
   const [mainVideo, setMainVideo] = useState<{loading:boolean;url?:string;error?:string}>({ loading: false });
   const [cardVideoStates, setCardVideoStates] = useState<Record<string, { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number }>>({});
   const [count, setCount] = useState(savedExpand?.count || 5);
@@ -3512,10 +3559,44 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   useEffect(() => {
     if (!digitalHumanMode && selectedGirlfriend) setSelectedGirlfriend(null);
   }, [digitalHumanMode, selectedGirlfriend, setSelectedGirlfriend]);
+  // 与图生视频保持一致：切换 Pika / pika30s 时同步默认参数；当前已有 26 镜主题提示词时自动匹配分段/并发
+  useEffect(() => {
+    const auto = getExpandVideoAutoParams(activeWorkflowId, latestExpandPromptRef.current);
+    if (auto) {
+      setDuration(auto.duration);
+      setResolution(auto.resolution);
+      setShotsPerSeg(auto.shotsPerSeg);
+      setTargetSegs(String(auto.targetSegs));
+      setLoopRoutes(auto.loopRoutes);
+    } else if (activeWorkflowId === '2137047039325614081') {
+      setDuration(30);
+      setTargetSegs('1');
+      setLoopRoutes(1);
+      setResolution(0.2);
+      setShotsPerSeg(1);
+    } else if (activeWorkflowId === '2137036636148441089') {
+      setDuration(15);
+      setTargetSegs('2');
+      setLoopRoutes(2);
+      setResolution(0.5);
+      setShotsPerSeg(1);
+    }
+  }, [activeWorkflowId]);
   const [batchVideoLoading, setBatchVideoLoading] = useState(false);
   const [outputPrompts, setOutputPrompts] = useState<string[]>(savedExpand?.outputPrompts || []);
   const [selectedOutputIdx, setSelectedOutputIdx] = useState(savedExpand?.selectedOutputIdx || 0);
   const [outputText, setOutputText] = useState(savedExpand?.outputText || '');
+  latestExpandPromptRef.current = (outputText || results[selectedOutputIdx]?.prompt || '').trim();
+  const applyExpandVideoAutoParams = useCallback((promptText: string) => {
+    const auto = getExpandVideoAutoParams(activeWorkflowId, promptText);
+    if (!auto) return false;
+    setDuration(auto.duration);
+    setResolution(auto.resolution);
+    setShotsPerSeg(auto.shotsPerSeg);
+    setTargetSegs(String(auto.targetSegs));
+    setLoopRoutes(auto.loopRoutes);
+    return true;
+  }, [activeWorkflowId]);
   useEffect(() => {
     const done = readMainVideoDone();
     if (outputText && done[outputText]) setMainVideo({ loading: false, url: done[outputText] });
@@ -3550,19 +3631,20 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const [generatingMain, setGeneratingMain] = useState(false);
   const [girlfriendUploading, setGirlfriendUploading] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() => getFavorites());
+  useEffect(() => { getFavoritesAsync().then(setFavorites).catch(() => {}); }, []);
 
   const handleToggleFavorite = useCallback((imageUrl: string, prompt?: string) => {
     // Use imageRef for lookup since addFavorite stores the URL in imageRef field
     const existing = favorites.find((f) => f.imageRef === imageUrl);
     if (existing) {
       removeFavorite(existing.id);
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
     } else {
       const added = addFavorite({ imageUrl, prompt, source: 'expand', r18: r18Mode });
       if (!added) {
         console.error('[handleToggleFavorite] addFavorite returned false — URL mismatch or duplicate:', imageUrl.slice(0, 80));
       }
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
     }
   }, [favorites, r18Mode]);
 
@@ -3648,6 +3730,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       setMainVideo({ loading: false });
       setCardVideoStates({});
       try {
+        // 借鉴图生视频主题预设库的姿势/镜头递进（仅在点击生成时按需加载主题库，不拖慢首屏）
+        setPoseRefLabel('');
+        let expandInput = input.trim();
+        try {
+          const poseRef = await buildExpandThemePoseReference(expandInput);
+          if (poseRef) {
+            expandInput = `${expandInput}\n\n${poseRef.block}`;
+            setPoseRefLabel(poseRef.titles.join('、'));
+          }
+        } catch (e) {
+          console.warn('[expand] theme pose reference skipped:', e);
+        }
         const baseId = `h3-${Date.now()}`;
         const ids = Array.from({ length: count }, (_, i) => `${baseId}-${i}`);
         // 先用 N 个空槽位让 UI 立即可见
@@ -3680,7 +3774,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                 settled = true;
                 if (err) reject(err); else resolve(value);
               };
-              void streamExpandPrompt(input.trim(), 'script', r18Mode, 1, i, undefined, false, undefined, {
+              void streamExpandPrompt(expandInput, 'script', r18Mode, 1, i, undefined, false, undefined, {
                 onStart: () => {
                   if (runId !== expandRunIdRef.current) return;
                   if (type !== 'video') setResults((prev) => prev.map((r, idx) => idx === i ? { ...r, prompt: '生成中…' } : r));
@@ -3723,14 +3817,50 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               console.warn(`[expand] script too short (${scriptText.length}), fallback to theme: ${input.slice(0, 80)}`);
               scriptText = `${input.trim()}\n\n${scriptText}`.trim();
             }
+            // 默认 26 镜 / 120 秒。模型偶尔仍按旧的 12 镜模板输出时，补发一次明确的 26 镜请求。
+            if (countScriptShots(scriptText) < EXPAND_VIDEO_SHOT_COUNT) {
+              try {
+                const retryWith26 = await new Promise<string>((resolve, reject) => {
+                  let acc = '';
+                  let settled = false;
+                  const finish = (value: string, err?: Error) => {
+                    if (settled) return;
+                    settled = true;
+                    if (err) reject(err); else resolve(value);
+                  };
+                  void streamExpandPrompt(
+                    `${expandInput}\n\nIMPORTANT: return a complete 120-second screenplay with EXACTLY 26 numbered SHOT headings SHOT 1..SHOT 26, each 60-100 words, varied director's shot sizes, camera movements, angles and 4 first-person POV shots. Do not stop at 12 shots and do not return a summary.`,
+                    'script', r18Mode, 1, i, undefined, false, undefined,
+                    {
+                      onDelta: ({ text }) => { acc += text; },
+                      onEnd: ({ prompt }) => finish((prompt || acc).trim()),
+                      onError: ({ message }) => finish('', new Error(message || '扩写失败')),
+                      onDone: () => finish(acc.trim()),
+                    },
+                  ).catch((err) => finish('', err instanceof Error ? err : new Error(String(err))));
+                });
+                if (retryWith26 && !isModelRefusal(retryWith26)) {
+                  scriptText = retryWith26.trim();
+                } else if (retryWith26 && isModelRefusal(retryWith26)) {
+                  const cleaned = stripModelRefusal(retryWith26);
+                  if (cleaned.length >= 300) scriptText = cleaned;
+                }
+              } catch (e) {
+                console.warn('[expand] 26-shot retry skipped:', e);
+              }
+            }
 
-            // Step 3: 统一走英文 12 镜 H3 模板，锚定参考图，禁止中文旧模板
+            // Step 3: 统一走英文 26 镜 / 120 秒 H3 模板，锚定参考图并套用图生视频主题模板的导演分镜/POV 格式
             const hasMaleRole = /(\bman\b|\bmale\b|\bhe\b|\bhis\b|\bhim\b|男子|男人|男性|男友|男主|大叔|痴汉|猥琐|色狼|老汉|叔叔|黑人|黑男|男)/i.test(`${scriptText} ${input}`);
             const h3Anchors = selectedAnchors.length ? selectedAnchors : ([getDefaultAnchor('female'), getDefaultAnchor('male')].filter(Boolean) as GirlfriendPreset[]);
-            let h3 = normalizeDialogueSpeakers(applyAnchorNames(buildH3FromScript(scriptText, hasMaleRole, hasMaleRole, videoShotCount, input, r18Mode), h3Anchors));
+            const buildExpandH3 = (src: string) => {
+              const built = normalizeDialogueSpeakers(applyAnchorNames(buildH3FromScript(src, hasMaleRole, hasMaleRole, EXPAND_VIDEO_SHOT_COUNT, input, r18Mode), h3Anchors));
+              return built ? finalizeExpandThemePrompt(built, { topic: input.trim(), plannedSeconds: EXPAND_VIDEO_PLANNED_SECONDS }) : '';
+            };
+            let h3 = buildExpandH3(scriptText);
             if (!h3) {
-              // 剧本不是 12 镜时，不让整张卡失败：用当前主题再请求一次，
-              // 明确要求 12 个 SHOT；绝不回退到上一主题/固定动作模板。
+              // 剧本解析失败时，不让整张卡失败：用当前主题再请求一次，
+              // 明确要求 26 个 SHOT；绝不回退到上一主题/固定动作模板。
               const retryScript = await new Promise<string>((resolve, reject) => {
                 let acc = '';
                 let settled = false;
@@ -3740,7 +3870,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                   if (err) reject(err); else resolve(value);
                 };
                 void streamExpandPrompt(
-                  `${input.trim()}\n\nIMPORTANT: return EXACTLY 12 numbered SHOT headings SHOT 1..SHOT 12, each with concrete visual action and no summary.`,
+                  `${expandInput}\n\nIMPORTANT: return a complete 120-second screenplay with EXACTLY 26 numbered SHOT headings SHOT 1..SHOT 26, each with concrete visual action, camera coverage and 4 first-person POV shots; no summary.`,
                   'script', r18Mode, 1, i, undefined, false, undefined,
                   {
                     onDelta: ({ text }) => { acc += text; },
@@ -3751,7 +3881,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                 ).catch((err) => finish('', err instanceof Error ? err : new Error(String(err))));
               });
               if (retryScript) {
-                h3 = normalizeDialogueSpeakers(applyAnchorNames(buildH3FromScript(retryScript, hasMaleRole, hasMaleRole, videoShotCount, input, r18Mode), h3Anchors));
+                h3 = buildExpandH3(retryScript);
               }
             }
             if (!h3) throw new Error('模型未产出有效分镜（可能触发内容审核或被截断）；请切换模型或改写主题后重试');
@@ -3782,6 +3912,10 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
           settled.push(item);
           setResults((prev) => prev.map((r) => r.id === item.id ? { ...r, prompt: item.prompt } : r));
           setOutputPrompts((prev) => { const next = [...prev]; next[item.index] = item.prompt; return next; });
+          // 生成出 26 镜 / 120s 主题提示词后，立即按当前 Pika 工作流自动匹配顶部参数
+          if (!item.error && item.prompt && !item.prompt.startsWith('[错误]')) {
+            applyExpandVideoAutoParams(item.prompt);
+          }
         }
 
         // 排序并更新 UI
@@ -4112,54 +4246,74 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const videoText = overridePrompt || outputText;
     if (!videoText.trim()) { onError('请先生成或选择提示词'); return; }
     if (!digitalHumanMode) { onError('请先开启数字人锚定，才能生成视频'); return; }
+    const vk = cardKey || videoText;
+    // 立即进入加载态：任何锚点解析/上传/提交都不能让按钮看起来“没反应”
+    setCardVideoStates(prev => ({ ...prev, [vk]: { loading: true, startTime: Date.now() } }));
+    setMainVideo({ loading: true });
     const anchorList = selectedAnchors.length ? selectedAnchors : ([selectedGirlfriend, getDefaultAnchor('female'), getDefaultAnchor('male')].filter(Boolean) as GirlfriendPreset[]);
     const femaleAnchor = anchorList.find((g) => g.gender === 'female') || getDefaultAnchor('female');
-    if (!femaleAnchor) { onError('没有可用数字人'); return; }
+    if (!femaleAnchor) {
+      setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false } }));
+      setMainVideo({ loading: false });
+      onError('没有可用数字人');
+      return;
+    }
     const resultId = results[selectedOutputIdx]?.id;
     let image = '';
     // 智能扩写生视频：数字人锚定优先使用默认/已选头像，绝不复用旧生成图
-    try {
-      image = await urlToDataUrl(femaleAnchor.portraitUrl);
-    } catch {
-      try {
-        const file = await gfUrlToFile(femaleAnchor.portraitUrl, femaleAnchor.id);
-        const up = await uploadImage(apiKey, file);
-        image = up.downloadUrl || up.imagePath;
-      } catch {}
-    }
+    image = await resolveRefForSubmit(femaleAnchor.portraitUrl);
     image = image || overrideImage || (resultId ? genState[resultId]?.images?.[0] : '') || '';
-    if (!image) { onError('请先锚定数字人或生成图片'); return; }
+    if (!image) {
+      setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false } }));
+      setMainVideo({ loading: false });
+      onError('请先锚定数字人或生成图片');
+      return;
+    }
     const key = apiKey;
-    if (!key) { onError('请先配置 RunningHub API Key'); return; }
+    if (!key) {
+      setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false } }));
+      setMainVideo({ loading: false });
+      onError('请先配置 RunningHub API Key');
+      return;
+    }
     const wantsMalePicture = /<Picture\s*2>/i.test(videoText);
     let maleImage = '';
     const maleAnchor = anchorList.find((g) => g.gender === 'male') || getDefaultAnchor('male');
     if (wantsMalePicture && maleAnchor) {
-      try { maleImage = await urlToDataUrl(maleAnchor.portraitUrl); } catch {}
+      maleImage = await resolveRefForSubmit(maleAnchor.portraitUrl);
     }
     let extraAnchorImages: string[] = maleImage ? [maleImage] : [];
     if (anchorList[2] && /<Picture\s*3>/i.test(videoText)) {
-      try { extraAnchorImages.push(await urlToDataUrl(anchorList[2].portraitUrl)); } catch {}
+      const third = await resolveRefForSubmit(anchorList[2].portraitUrl);
+      if (third) extraAnchorImages.push(third);
     }
     // H3 只允许明确引用的参考图；没有 <Picture 3> 时强制最多 2 张，避免 H3 把多余参考图当成新人物
     const maxRefs = /<Picture\s*3>/i.test(videoText) ? 3 : 2;
     extraAnchorImages = extraAnchorImages.slice(0, Math.max(1, maxRefs - 1));
-    const vk = cardKey || videoText;
-    setCardVideoStates(prev => ({ ...prev, [vk]: { loading: true, startTime: Date.now() } }));
-    setMainVideo({ loading: true });
     try {
+      const _isPika = activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081';
+      const _autoMatch = getExpandVideoAutoParams(activeWorkflowId, videoText);
+      const _stateSegs = Math.max(1, Math.min(16, Math.round(Number(targetSegs) || 2)));
+      const _defaultSegs = activeWorkflowId === '2137047039325614081' ? 1 : activeWorkflowId === '2137036636148441089' ? 2 : -1;
+      // 如果状态还是工作流默认段数（例如提示词刚生成/刷新恢复），用 26 镜主题节奏自动覆盖为 8 段
+      const _segsStale = !!_autoMatch && _stateSegs === _defaultSegs && _autoMatch.targetSegs !== _defaultSegs;
+      const _segsNum = _segsStale && _autoMatch ? _autoMatch.targetSegs : _stateSegs;
+      const _autoPerSeg = computePerSegShots(videoText, _segsNum, _isPika ? _segsNum : Math.max(1, loopRoutes), videoShotCount || 20);
+      const _perSeg = _segsStale && _autoMatch
+        ? _autoMatch.shotsPerSeg
+        : (shotsPerSeg > 0 ? Math.max(1, Math.min(4, shotsPerSeg)) : _autoPerSeg);
+      const _loopRoutes = _isPika ? _segsNum : Math.max(1, Math.min(16, Math.round(Number(loopRoutes) || 1)));
       const body = {
         firstFrameUrl: image,
         // firstFrameUrl 已经是 Picture 1；media 只放额外参考图，避免后端把同一张图重复算成 refs=3
         media: extraAnchorImages.map((u) => ({ type: 'reference_image', url: u })),
-        workflow_id: getDefaultDaotaiWorkflow(),
-        duration: 15,
-        resolution: videoClarity,
-        aspect_ratio: '9:16',
-        // 12 分镜 / 4 段 = 每段 3 分镜，对齐 16 段合成工作流
-        shots_per_seg: computePerSegShots(videoText, videoSegments, videoRoutes, videoShotCount || 20),
-        target_segs: videoSegments,
-        loop_routes: videoRoutes,
+        workflow_id: activeWorkflowId,
+        duration,
+        resolution,
+        aspect_ratio: aspectRatio,
+        shots_per_seg: _perSeg,
+        target_segs: _segsNum,
+        loop_routes: _loopRoutes,
         instance: 'plus',
       };
       // 智能扩写卡片里已经是完整 H3；不能再拿 H3 当图片提示词二次 build，否则会把上一版女女/男模板混进来
@@ -4200,7 +4354,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       try {
         const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
         records.unshift({ id: `${localId}-${Date.now()}`, prompt: videoText, images: [url], coins: null,
-          taskId: platId, nodeInfoList: [], createdAt: Date.now(), workflowId: '2110330160000516098' });
+          taskId: platId, nodeInfoList: [], createdAt: Date.now(), workflowId: activeWorkflowId });
         localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 50)));
       } catch {}
       onSuccess('视频已生成');
@@ -4211,7 +4365,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       clearMainPending();
       onError(msg);
     }
-  }, [outputText, selectedOutputIdx, results, genState, digitalHumanMode, selectedGirlfriend, videoClarity, videoSegments, videoShotCount, videoRoutes, onError, onSuccess]);
+  }, [outputText, selectedOutputIdx, results, genState, digitalHumanMode, selectedGirlfriend, selectedAnchors, apiKey, activeWorkflowId, duration, resolution, aspectRatio, shotsPerSeg, targetSegs, loopRoutes, videoShotCount, onError, onSuccess]);
 
   // 每张卡独立提交；不要做全局串行，否则第二、三张卡会看起来无法点击
   const handleMainGenerateVideo = runMainGenerateVideo;
@@ -4529,8 +4683,187 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     }
   }, [taskManager, apiKey, digitalHumanMode, selectedGirlfriend, imageModel, img2imgAspectRatio]);
 
+  const _topVideoPrompt = (
+    outputText
+    || results[selectedOutputIdx]?.prompt
+    || results.find((r) => r.prompt && !r.prompt.startsWith('[错误]'))?.prompt
+    || ''
+  ).trim();
+  const _topVideoPromptValid = !!_topVideoPrompt && !_topVideoPrompt.startsWith('[错误]');
+  const _pikaWorkflow = activeWorkflowId === '2137036636148441089' || activeWorkflowId === '2137047039325614081';
+  const _autoLoopRoutes = _pikaWorkflow ? Math.max(1, Math.min(16, Number(targetSegs) || 1)) : loopRoutes;
+  const _expandWfMeta = daotaiWorkflowMeta(activeWorkflowId);
+  const _topVideoReady = type === 'video' && _topVideoPromptValid && digitalHumanMode;
+  const _topVideoHint = !_topVideoPromptValid
+    ? '先生成或选择下方视频提示词'
+    : !digitalHumanMode
+      ? '请先开启数字人锚定'
+      : '';
+
   return (
     <div className="space-y-4">
+      {type === 'video' && (
+        <div className="sticky top-[104px] lg:top-[101px] z-30 rounded-2xl border border-fuchsia-200/80 bg-white/95 backdrop-blur-md shadow-lg shadow-fuchsia-500/5">
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border">
+            <span className="text-xs font-semibold text-text-primary flex items-center gap-1.5 shrink-0">
+              <SlidersHorizontal size={14} className="text-primary" />
+              生视频设置
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {PIKA_MODEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setActiveWorkflowId(opt.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] border transition-all ${
+                    activeWorkflowId === opt.id
+                      ? 'border-fuchsia-500 bg-fuchsia-500/10 text-fuchsia-600 font-medium'
+                      : 'border-border bg-bg-elevated text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  {opt.label}
+                  {defaultWorkflowId === opt.id && <span className="ml-1 text-[9px] text-fuchsia-500">默认</span>}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setDefaultDaotaiWorkflow(activeWorkflowId as Parameters<typeof setDefaultDaotaiWorkflow>[0]);
+                  setDefaultWorkflowId(activeWorkflowId);
+                  onSuccess(`已设为默认视频模型：${_expandWfMeta.label}`);
+                }}
+                className="px-2 py-1 rounded-lg text-[11px] border border-amber-400 text-amber-600 hover:bg-amber-500/10"
+              >
+                ★ 设为默认
+              </button>
+            </div>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMenuCollapsed((v) => !v)}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-text-secondary hover:text-text-primary"
+                title={menuCollapsed ? '展开生成参数' : '收起生成参数'}
+              >
+                {menuCollapsed ? '展开参数' : '收起参数'}
+                <ChevronDown size={13} className={`transition-transform ${menuCollapsed ? '' : 'rotate-180'}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!_topVideoReady) {
+                    onError(_topVideoHint || '当前不能生成视频');
+                    return;
+                  }
+                  void handleMainGenerateVideo(_topVideoPrompt).catch((err) => {
+                    onError(err instanceof Error ? err.message : '视频生成失败');
+                  });
+                }}
+                disabled={mainVideo.loading || batchVideoLoading}
+                className={`flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                  mainVideo.loading || batchVideoLoading
+                    ? 'bg-bg-elevated text-text-secondary cursor-not-allowed'
+                    : !_topVideoReady
+                      ? 'bg-gradient-to-r from-purple-300 to-pink-300 text-white hover:opacity-90'
+                      : 'bg-gradient-to-r from-purple-500 to-pink-500 text-white hover:opacity-90 shadow-sm'
+                } disabled:cursor-not-allowed`}
+              >
+                {mainVideo.loading || batchVideoLoading ? (
+                  <><Loader2 size={13} className="animate-spin" /> 提交中...</>
+                ) : (
+                  <><Clapperboard size={13} /> 生成视频（{_expandWfMeta.short === 'Pika' ? 'Pika 多段 6 参考' : _expandWfMeta.short === 'pika30s' ? 'pika30s' : _expandWfMeta.label}）</>
+                )}
+              </button>
+            </div>
+          </div>
+          {!menuCollapsed && (
+            <div className="px-3 py-2 space-y-1">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">每段时长</span>
+                  <select
+                    value={duration}
+                    onChange={(e) => setDuration(Number(e.target.value))}
+                    className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                  >
+                    {DURATION_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">清晰度</span>
+                  <select
+                    value={resolution}
+                    disabled={activeWorkflowId === '2137047039325614081'}
+                    title={activeWorkflowId === '2137047039325614081' ? 'pika30s 固定清晰度 0.2（默认）' : undefined}
+                    onChange={(e) => setResolution(Number(e.target.value))}
+                    className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50 disabled:opacity-60"
+                  >
+                    {RESOLUTION_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">画幅比例</span>
+                  <select
+                    value={aspectRatio}
+                    onChange={(e) => setAspectRatio(e.target.value)}
+                    className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                  >
+                    {ASPECT_RATIO_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">每段分镜数</span>
+                  <select
+                    value={shotsPerSeg}
+                    onChange={(e) => setShotsPerSeg(Number(e.target.value))}
+                    className="h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50"
+                  >
+                    {[1, 2, 3, 4].map((n) => (
+                      <option key={n} value={n}>{n} 个分镜/段</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">目标段数</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={targetSegs}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setTargetSegs(v);
+                      if (_pikaWorkflow) setLoopRoutes(Math.max(1, Math.min(16, Number(v) || 1)));
+                    }}
+                    placeholder="1-16"
+                    className="w-[64px] h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary placeholder-slate-500 focus:outline-none focus:border-primary/50"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+                  <span className="shrink-0">并发路数</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={_autoLoopRoutes}
+                    readOnly={_pikaWorkflow}
+                    title={_pikaWorkflow ? 'Pika 并发路数自动匹配目标段数，无需手动设置' : undefined}
+                    className={`w-[64px] h-7 px-2 rounded-md bg-bg-elevated border border-border text-[11px] text-text-primary focus:outline-none focus:border-primary/50 ${_pikaWorkflow ? 'opacity-70 cursor-not-allowed' : ''}`}
+                  />
+                </label>
+              </div>
+              {_topVideoHint && !mainVideo.loading && (
+                <p className="text-[10px] text-text-tertiary">{_topVideoHint}</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <div className="rounded-2xl bg-white border border-border shadow-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div className="flex items-center gap-2">
@@ -4539,41 +4872,14 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               输入简单描述
               {r18Mode && <span className="ml-2 text-xs text-red-500 font-medium">(R18)</span>}
             </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <button onClick={() => setShowHistory(!showHistory)} className={`flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium transition-all ${showHistory ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'}`}>
               <History size={12} />历史记录
             </button>
-            <div className="flex flex-wrap items-center gap-2">
-              {type === 'video' && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-text-tertiary">
-                  <label>清晰度</label>
-                  <input type="number" min={0.2} max={1} step={0.2} value={videoClarity}
-                    onChange={(e) => setVideoClarity(Math.min(1, Math.max(0.2, Number(e.target.value) || 0.2)))}
-                    className="w-10 sm:w-12 px-1 py-0.5 rounded border border-border bg-white text-center" />
-                  <label>段数</label>
-                  <input type="number" min={2} max={16} step={1} value={videoSegments}
-                    onChange={(e) => setVideoSegments(Math.min(16, Math.max(2, Math.round(Number(e.target.value) || 4))))}
-                    className="w-12 px-1 py-0.5 rounded border border-border bg-white text-center" />
-                  <label>分镜</label>
-                  <select value={videoShotCount} onChange={(e) => { const n = Number(e.target.value); setVideoShotCount(n); try { localStorage.setItem('nsfwxo_video_shot_count', String(n)); } catch {} }}
-                    className="px-1 py-0.5 rounded border border-border bg-white text-center text-[10px]">
-                    <option value={12}>12 / 60s</option>
-                    <option value={20}>20 / 120s</option>
-                    <option value={30}>30 / 180s</option>
-                  </select>
-                  <label>并发</label>
-                  <input type="number" min={1} max={16} step={1} value={videoRoutes}
-                    onChange={(e) => setVideoRoutes(Math.min(16, Math.max(1, Math.round(Number(e.target.value) || 1))))}
-                    className="w-12 px-1 py-0.5 rounded border border-border bg-white text-center" />
-                </div>
-              )}
-              <div className="flex gap-1 flex-shrink-0">
-                {(['image', 'video'] as const).map((t) => (
-                  <button key={t} onClick={() => setType(t)} className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${type === t ? 'bg-primary text-white' : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'}`}>{t === 'image' ? '生图' : '生视频'}</button>
-                ))}
-              </div>
-            </div>
+          </div>
+          <div className="flex gap-1 flex-shrink-0">
+            {(['image', 'video'] as const).map((t) => (
+              <button key={t} onClick={() => setType(t)} className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${type === t ? 'bg-primary text-white' : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'}`}>{t === 'image' ? '生图' : '生视频'}</button>
+            ))}
           </div>
         </div>
 
@@ -4582,6 +4888,9 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
           rows={3}
           className={`w-full border rounded-xl px-4 py-3 text-sm placeholder:text-text-secondary focus:outline-none transition-colors resize-none ${r18Mode ? 'bg-red-50/50 border-red-200 focus:border-red-400' : 'bg-bg-elevated border-border focus:border-primary'}`}
         />
+        {type === 'video' && poseRefLabel && (
+          <p className="mt-1.5 text-[11px] text-fuchsia-600">姿势参考主题预设库：{poseRefLabel}</p>
+        )}
 
         <div className="mt-3">
           <PromptImageModelControls imageModel={imageModel} setImageModel={setImageModel} img2imgAspectRatio={img2imgAspectRatio} setImg2imgAspectRatio={setImg2imgAspectRatio} />
@@ -4683,7 +4992,9 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                 if (!digitalHumanMode || !selectedGirlfriend) { onError('请先锚定数字人'); return; }
                 const img = genState[result.id]?.images?.[0] || selectedGirlfriend.portraitUrl;
                 if (!img) { onError('请先选择数字人'); return; }
-                void handleMainGenerateVideo(result.prompt, img, result.id);
+                void handleMainGenerateVideo(result.prompt, img, result.id).catch((err) => {
+                  onError(err instanceof Error ? err.message : '视频生成失败');
+                });
               }}
               onUseAsOutput={() => {
                 const idx = results.findIndex((r) => r.id === result.id);
@@ -4984,6 +5295,7 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const [videoSegments, setVideoSegments] = useState(4);
   const [videoRoutes, setVideoRoutes] = useState(1);
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() => getFavorites());
+  useEffect(() => { getFavoritesAsync().then(setFavorites).catch(() => {}); }, []);
   // Track selected image index per card (for 长视频 1.1 selection)
   const [selectedImageIndices, setSelectedImageIndices] = useState<Record<number, number>>({});
 
@@ -5146,10 +5458,10 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const existing = favorites.find((f) => f.imageRef === imageUrl);
     if (existing) {
       removeFavorite(existing.id);
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
     } else {
       addFavorite({ imageUrl, prompt, source: 'random', r18: r18Mode });
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
     }
   };
 
@@ -7092,6 +7404,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
   const [historyTab, setHistoryTab] = useState<'history' | 'favorites'>('history');
   const [history, setHistory] = useState<StoryboardHistoryItem[]>(() => getStoryboardHistory());
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() => getFavorites());
+  useEffect(() => { getFavoritesAsync().then(setFavorites).catch(() => {}); }, []);
   const [genStates, setGenStates] = useState<Record<string, { loading: boolean; images: string[] }>>({});
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchVideoLoading, setBatchVideoLoading] = useState(false);
@@ -7672,64 +7985,45 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       panelImageSample: historyItem?.panelImages ? Object.values(historyItem.panelImages)[0]?.slice(0, 2) : null,
       panelCount: saved.panels.length,
     });
-    const initial: Record<string, { loading: boolean; images: string[] }> = {};
-
-    // Source of truth: historyItem.panelImages — the same field the
-    // history list now reads. resolvePanelImages already strips orphan
-    // hash refs and empty strings, leaving only data: / blob: / http:
-    // URLs that <img src> can actually render.
-    if (historyItem?.panelImages) {
-      const resolved = resolvePanelImages(historyItem.panelImages);
-      for (const [idx, imgs] of Object.entries(resolved)) {
-        initial[`${hid}_${idx}`] = { loading: false, images: imgs };
+    let cancelled = false;
+    (async () => {
+      const initial: Record<string, { loading: boolean; images: string[] }> = {};
+      if (historyItem?.panelImages) {
+        const resolved = await resolvePanelImagesAsync(historyItem.panelImages);
+        if (cancelled) return;
+        for (const [idx, imgs] of Object.entries(resolved)) {
+          initial[`${hid}_${idx}`] = { loading: false, images: imgs };
+        }
       }
-    }
-
-    if (Object.keys(initial).length > 0) {
-      // Merge, don't replace: switching theme tabs must keep peer themes' images.
-      setGenStates((prev) => ({ ...prev, ...initial }));
-    }
-
-    // Background: for any panel slot still empty, ask the per-panel zip
-    // for its images and write them back into panelImages. This is a
-    // single zip download per missing panel — no unified-store, no
-    // djb2 legacy cache, no inline sha256 of the first 2 KB. The point
-    // is to be boring and reliable: if the zip is still on RunningHub
-    // we re-extract, and we never overwrite a fresh live task result
-    // with a stale zip image.
-    for (let i = 0; i < saved.panels.length; i++) {
-      const key = `${hid}_${i}`;
-      const hasUsable = (initial[key]?.images || []).some(
-        (img) => img && (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http')),
-      );
-      if (hasUsable) continue;
-
-      const panelZip = historyItem?.panelZipUrls?.[i] || historyItem?.zipUrl;
-      if (!panelZip) continue;
-
-      extractImagesFromZipAsDataUrls(panelZip)
-        .then((images) => {
-          const usable = images.filter((img) => img && img.startsWith('data:'));
-          if (usable.length === 0) return;
-          setGenStates((prev) => {
-            const existing = prev[key];
-            // Don't clobber a later-arriving value (e.g. live task finish).
-            if (existing?.images.length > 0 && existing.images[0]?.startsWith('data:')) return prev;
-            return { ...prev, [key]: { loading: false, images: usable } };
+      if (Object.keys(initial).length > 0) {
+        setGenStates((prev) => ({ ...prev, ...initial }));
+      }
+      for (let i = 0; i < saved.panels.length; i++) {
+        if (cancelled) return;
+        const key = `${hid}_${i}`;
+        const hasUsable = (initial[key]?.images || []).some(
+          (img) => img && (img.startsWith('data:') || img.startsWith('blob:') || img.startsWith('http')),
+        );
+        if (hasUsable) continue;
+        const panelZip = historyItem?.panelZipUrls?.[i] || historyItem?.zipUrl;
+        if (!panelZip) continue;
+        extractImagesFromZipAsDataUrls(panelZip)
+          .then((images) => {
+            if (cancelled) return;
+            const usable = images.filter((img) => img && img.startsWith('data:'));
+            if (usable.length === 0) return;
+            setGenStates((prev) => {
+              const existing = prev[key];
+              if (existing?.images.length > 0 && existing.images[0]?.startsWith('data:')) return prev;
+              return { ...prev, [key]: { loading: false, images: usable } };
+            });
+          })
+          .catch((err) => {
+            console.debug('[storyboard:restore] panel zip extraction failed for', hid, i, err);
           });
-          // Note: do NOT call updateStoryboardHistoryImages here. Each
-          // entry's dataURLs are 1-2MB of base64, and the history list
-          // is bounded only by MAX_HISTORY (200) — writing 4 panels ×
-          // 4 imgs × ~1.5MB per entry is ~24MB, which busts the 5-10MB
-          // localStorage quota and cascades into a QuotaExceededError
-          // that locks out all subsequent history writes. The image
-          // cache (img_cache_<hash>_N) is the right place for that data
-          // and is already populated by the live task path.
-        })
-        .catch((err) => {
-          console.debug('[storyboard:restore] panel zip extraction failed for', hid, i, err);
-        });
-    }
+      }
+    })().catch((err) => console.debug('[storyboard:restore] failed:', err));
+    return () => { cancelled = true; };
   }, []); // intentionally empty — only runs once on mount
 
   // ── Derived active values (must be before useEffects that depend on them) ──
@@ -7884,9 +8178,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     const count = themeOutlineStates[activeThemeTab]?.panels.length || 0;
     if (!hid || count === 0 || !sbHistoryIdIsReal) return;
     let cancelled = false;
-    _ensureSync().then(() => {
+    (async () => {
+      const cached = await getAllCachedPanelImagesAsync(hid, count);
       if (cancelled) return;
-      const cached = getAllCachedPanelImages(hid, count);
       if (Object.keys(cached).length === 0) return;
       setGenStates((prev) => {
         const next = { ...prev };
@@ -7900,7 +8194,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
         }
         return changed ? next : prev;
       });
-    });
+    })().catch(() => {});
     return () => { cancelled = true; };
   }, [activeThemeTab, themeOutlineStates, sbHistoryIdIsReal]);
 
@@ -8644,10 +8938,9 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       setCurrentHistoryId(state.historyId);
       const hid = state.historyId;
       const count = state.panels.length;
-      // 统一图片缓存（IndexedDB → 内存）是异步同步的，冷启动同步读只会拿到空数组，
-      // 表现为“切回已完成的主题图片不见了”。先等同步完成再回填。
-      _ensureSync().then(() => {
-        const cachedImages = getAllCachedPanelImages(hid, count);
+      // 按需异步读取该主题缓存（避免冷启动整库载入）
+      (async () => {
+        const cachedImages = await getAllCachedPanelImagesAsync(hid, count);
         if (Object.keys(cachedImages).length === 0) return;
         setGenStates((prev) => {
           const next = { ...prev };
@@ -8656,7 +8949,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
           }
           return next;
         });
-      }).catch(() => {});
+      })().catch(() => {});
     }
 
     // Don't announce "loaded" for in-flight themes — that message
@@ -8692,30 +8985,20 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
       // Restore cached images for this history entry; merge into
       // existing genStates instead of replacing, so peer themes keep
       // their cached images intact.
-      const cachedImages = getAllCachedPanelImages(historyId, state.panels.length);
-      if (Object.keys(cachedImages).length > 0) {
+      // 按需异步回填该主题的缓存图片（只补空槽位，保留其它主题已加载图）
+      (async () => {
+        const cachedImages = await getAllCachedPanelImagesAsync(historyId, state.panels.length);
+        if (Object.keys(cachedImages).length === 0) return;
         setGenStates((prev) => {
           const next = { ...prev };
           for (const [idx, imgs] of Object.entries(cachedImages)) {
-            next[`${historyId}_${idx}`] = { loading: false, images: imgs };
-          }
-          return next;
-        });
-      }
-      // 冷启动时上面同步读可能为空：等统一缓存同步完成后再补一次（只补空槽位）。
-      _ensureSync().then(() => {
-        const late = getAllCachedPanelImages(historyId, state.panels.length);
-        if (Object.keys(late).length === 0) return;
-        setGenStates((prev) => {
-          const next = { ...prev };
-          for (const [idx, imgs] of Object.entries(late)) {
             const key = `${historyId}_${idx}`;
             if (next[key]?.images?.length) continue;
             next[key] = { loading: false, images: imgs };
           }
           return next;
         });
-      }).catch(() => {});
+      })().catch(() => {});
       saveStoryboardSession({
         plot: theme.title, panelCount, panels: state.panels, expandedPanel: null,
         themeId: theme.id, themeTitle: theme.title, outlineArc: state.outlineArc,
@@ -8920,7 +9203,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     const initial: Record<string, { loading: boolean; images: string[] }> = {};
 
     if (item.panelImages) {
-      const resolved = resolvePanelImages(item.panelImages);
+      const resolved = await resolvePanelImagesAsync(item.panelImages);
       for (const [idx, imgs] of Object.entries(resolved)) {
         initial[`${item.id}_${idx}`] = { loading: false, images: imgs };
       }
@@ -8992,11 +9275,11 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
     );
     if (existing) {
       removeFavorite(existing.id);
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
     } else {
       const ok = addFavorite({ imageUrl, prompt, source: 'storyboard', r18: r18Mode });
       if (ok) {
-        setFavorites(getFavorites());
+        getFavoritesAsync().then(setFavorites).catch(() => {});
       } else {
         onError?.('收藏失败：存储空间已满，请先清理浏览器数据');
       }
@@ -10960,11 +11243,10 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
                                     }
                                     setGenStates((prev) => ({ ...prev, ...initial }));
                                   };
-                                  fill(getAllCachedPanelImages(hid, state.panels.length));
-                                  // 冷启动同步读可能为空：同步完成后补一次。
-                                  _ensureSync()
-                                    .then(() => fill(getAllCachedPanelImages(hid, state.panels.length)))
-                                    .catch(() => {});
+                                  (async () => {
+                                    const cached = await getAllCachedPanelImagesAsync(hid, state.panels.length);
+                                    fill(cached);
+                                  })().catch(() => {});
                                 }
                               }}
                               className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-primary text-white hover:bg-primary/90 transition-all"
@@ -11210,7 +11492,7 @@ function StoryboardMode({ onError, onSuccess, loading, setLoading, r18Mode, task
               <FavoritesList
                 favorites={favorites}
                 r18Mode={r18Mode}
-                onRemove={(id) => { removeFavorite(id); setFavorites(getFavorites()); }}
+                onRemove={(id) => { removeFavorite(id); getFavoritesAsync().then(setFavorites).catch(() => {}); }}
                 onClear={() => { clearFavorites(); setFavorites([]); }}
               />
             )}
@@ -11712,7 +11994,9 @@ function StoryboardHistoryList({ history, onLoad, onDelete }: {
     const next: Record<string, string[]> = {};
     const needZip: Array<{ hid: string; panelIdx: number; zipUrl: string; count: number }> = [];
 
+    void (async () => {
     for (const h of history) {
+      if (cancelled) return;
       // Tier 0: read panelImages directly off the history entry. The
       // live task completion path used to write dataURLs here; if those
       // made it in (i.e. the user generated this entry before the quota
@@ -11727,7 +12011,8 @@ function StoryboardHistoryList({ history, onLoad, onDelete }: {
         continue;
       }
       if (h.panelImages) {
-        const resolved = resolvePanelImages(h.panelImages);
+        const resolved = await resolvePanelImagesAsync(h.panelImages);
+        if (cancelled) return;
         for (let p = 0; p < h.panel_count && collected.length < 6; p++) {
           const imgs = resolved[p] || [];
           for (const img of imgs) {
@@ -11745,7 +12030,8 @@ function StoryboardHistoryList({ history, onLoad, onDelete }: {
       // a synchronous read of panel_image_cache_<hid>_<i> entries —
       // each entry's refs resolve to dataURLs via the unified store.
       for (let p = 0; p < h.panel_count && collected.length < 6; p++) {
-        const imgs = getCachedStoryboardPanelImages(h.id, p);
+        const imgs = await getCachedStoryboardPanelImagesAsync(h.id, p);
+        if (cancelled) return;
         for (const img of imgs) {
           if (img && !seen.has(img)) { seen.add(img); collected.push(img); }
           if (collected.length >= 6) break;
@@ -11784,6 +12070,7 @@ function StoryboardHistoryList({ history, onLoad, onDelete }: {
         });
       }).catch((err) => console.debug('[StoryboardHistoryList] fallback failed for', req.hid, err));
     }
+    })();
 
     return () => { cancelled = true; };
   }, [history]);

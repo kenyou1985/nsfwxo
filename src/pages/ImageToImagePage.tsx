@@ -1,9 +1,7 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { ImagePlus, Sparkles, User, Shirt, MapPin, Plus } from 'lucide-react';
+import { ImagePlus, Sparkles, User, Shirt, MapPin, Plus, Loader2 } from 'lucide-react';
 import { ImageUploader } from '../components/ImageUploader';
 import { GirlfriendSelector } from '../components/GirlfriendSelector';
-import { ParameterSlider } from '../components/ParameterSlider';
-import { GenerateButton } from '../components/GenerateButton';
 import { TaskList } from '../components/TaskList';
 import { TagPanel } from '../components/TagPanel';
 import { StoryboardSection } from '../components/StoryboardSection';
@@ -1380,8 +1378,222 @@ export function ImageToImagePage({
     </>
   );
 
+  const singleGenerateDisabled = !params.uploadedImagePath || taskManager.isFull || girlfriendUploading;
+  const multiGenerateDisabled = !multiRefImages.some(img => img.path) || !multiRefPrompt.trim() || taskManager.isFull || multiRefSubmitting;
+  const museGenerateDisabled = !multiRefImages.some(img => img.path) || !multiRefPrompt.trim() || taskManager.isFull || krea2MuseSubmitting;
+  const actionButtonClass = (disabled: boolean) =>
+    `flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-semibold transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${
+      disabled
+        ? 'bg-bg-elevated text-text-tertiary cursor-not-allowed'
+        : 'bg-primary text-white hover:bg-primary-hover shadow-sm'
+    }`;
+
   return (
     <div className="space-y-4 animate-fade-in">
+      {/* Sticky 顶部工具栏：模型切换 + 参数 + 开始生成（滚动时始终可见） */}
+      <div className="sticky top-[104px] lg:top-[101px] z-30 rounded-xl border border-border bg-white/95 backdrop-blur-md shadow-lg shadow-primary/5 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 模型 / 模式切换 */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ImagePlus size={14} className="text-primary" />
+            <span className="text-xs font-semibold text-text-primary hidden sm:inline whitespace-nowrap">图生图模型</span>
+            <div className="flex items-center gap-0.5 rounded-lg bg-bg-elevated p-0.5">
+              <button
+                type="button"
+                onClick={() => setImg2imgMode('single')}
+                disabled={taskManager.isFull}
+                title="单图编辑：上传一张参考图进行编辑"
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all whitespace-nowrap disabled:opacity-50 ${
+                  img2imgMode === 'single'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'text-text-tertiary hover:text-text-primary'
+                }`}
+              >
+                单图编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => setImg2imgMode('multi')}
+                disabled={taskManager.isFull}
+                title="多图编辑：最多上传 3 张参考图融合"
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all whitespace-nowrap disabled:opacity-50 ${
+                  img2imgMode === 'multi'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'text-text-tertiary hover:text-text-primary'
+                }`}
+              >
+                多图编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => setImg2imgMode('krea2-muse')}
+                disabled={taskManager.isFull}
+                title="导演台 Krea2-muse 角色参考写真：1-3 张参考图，免扣费"
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all whitespace-nowrap disabled:opacity-50 ${
+                  img2imgMode === 'krea2-muse'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'text-text-tertiary hover:text-text-primary'
+                }`}
+              >
+                导演台 Krea2-muse<span className="ml-1 text-[9px] opacity-80">免扣费</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="h-5 w-px bg-border hidden sm:block shrink-0" />
+
+          {img2imgMode === 'single' && (
+            <>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">数量</span>
+                <select
+                  value={params.batchSize}
+                  onChange={(e) => updateParam('batchSize', Number(e.target.value))}
+                  disabled={taskManager.isFull}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n} value={n}>{n} 张</option>
+                  ))}
+                </select>
+              </label>
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">比例</span>
+                <div className="flex items-center gap-0.5 rounded-lg bg-bg-elevated p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setAspectRatio('portrait')}
+                    disabled={taskManager.isFull}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium transition-all whitespace-nowrap disabled:opacity-50 ${
+                      aspectRatio === 'portrait'
+                        ? 'bg-primary text-white shadow-sm'
+                        : 'text-text-tertiary hover:text-text-primary'
+                    }`}
+                  >
+                    竖屏 9:16
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAspectRatio('landscape')}
+                    disabled={taskManager.isFull}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium transition-all whitespace-nowrap disabled:opacity-50 ${
+                      aspectRatio === 'landscape'
+                        ? 'bg-primary text-white shadow-sm'
+                        : 'text-text-tertiary hover:text-text-primary'
+                    }`}
+                  >
+                    横屏 16:9
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleGenerate}
+                disabled={singleGenerateDisabled}
+                className={actionButtonClass(singleGenerateDisabled)}
+              >
+                {girlfriendUploading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                {girlfriendUploading ? '上传中…' : taskManager.isFull ? '队列已满' : '开始生成'}
+              </button>
+            </>
+          )}
+
+          {img2imgMode === 'multi' && (
+            <>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">宽高比</span>
+                <select
+                  value={multiRefAspectRatio}
+                  onChange={(e) => setMultiRefAspectRatio(e.target.value)}
+                  disabled={taskManager.isFull || multiRefSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {['1:1', '3:4', '4:3', '2:3', '3:2', '9:16', '16:9'].map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">分辨率</span>
+                <select
+                  value={multiRefResolution}
+                  onChange={(e) => setMultiRefResolution(Number(e.target.value))}
+                  disabled={taskManager.isFull || multiRefSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {[1024, 1536, 2048, 3072, 4096].map((r) => (
+                    <option key={r} value={r}>{r}px</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">抽卡数</span>
+                <select
+                  value={multiRefCount}
+                  onChange={(e) => setMultiRefCount(Math.max(1, Math.min(8, Number(e.target.value) || 1)))}
+                  disabled={taskManager.isFull || multiRefSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n} value={n}>{n} 张</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => handleMultiRefGenerate()}
+                disabled={multiGenerateDisabled}
+                className={actionButtonClass(multiGenerateDisabled)}
+              >
+                {multiRefSubmitting ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                {multiRefSubmitting ? '提交中…' : taskManager.isFull ? '队列已满' : '开始生成'}
+              </button>
+            </>
+          )}
+
+          {img2imgMode === 'krea2-muse' && (
+            <>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">宽高比</span>
+                <select
+                  value={krea2MuseRatio}
+                  onChange={(e) => setKrea2MuseRatio(e.target.value)}
+                  disabled={taskManager.isFull || krea2MuseSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-text-tertiary whitespace-nowrap">张数</span>
+                <select
+                  value={krea2MuseBatch}
+                  onChange={(e) => setKrea2MuseBatch(Number(e.target.value))}
+                  disabled={taskManager.isFull || krea2MuseSubmitting}
+                  className="h-8 rounded-lg border border-border bg-bg-elevated px-2 text-xs font-medium text-text-primary focus:outline-none focus:border-primary disabled:opacity-50"
+                >
+                  {[1, 2, 3, 4].map((n) => (
+                    <option key={n} value={n}>{n} 张</option>
+                  ))}
+                </select>
+              </label>
+              <span className="text-[10px] text-text-tertiary whitespace-nowrap hidden xl:inline">后端固定返回 2 张</span>
+              <button
+                type="button"
+                onClick={() => handleKrea2MuseGenerate()}
+                disabled={museGenerateDisabled}
+                className={actionButtonClass(museGenerateDisabled)}
+              >
+                {krea2MuseSubmitting ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                {krea2MuseSubmitting ? '提交中…' : taskManager.isFull ? '队列已满' : '开始生成'}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
       {/* Task list */}
       <TaskList
         tasks={img2imgTasks}
@@ -1389,58 +1601,6 @@ export function ImageToImagePage({
         onClearCompleted={taskManager.clearCompleted}
         onRegenerate={taskManager.regenerateTask}
       />
-
-      {/* 图生图模型选择 */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <span className="text-sm font-medium text-text-primary">图生图模型</span>
-          <div className="flex gap-1 flex-wrap">
-            <button
-              onClick={() => setImg2imgMode('single')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                img2imgMode === 'single'
-                  ? 'bg-primary text-white'
-                  : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-              }`}
-              disabled={taskManager.isFull}
-            >
-              单图编辑
-            </button>
-            <button
-              onClick={() => setImg2imgMode('multi')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                img2imgMode === 'multi'
-                  ? 'bg-primary text-white'
-                  : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-              }`}
-              disabled={taskManager.isFull}
-            >
-              多图编辑
-            </button>
-            <button
-              onClick={() => setImg2imgMode('krea2-muse')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                img2imgMode === 'krea2-muse'
-                  ? 'bg-primary text-white'
-                  : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-              }`}
-              disabled={taskManager.isFull}
-            >
-              导演台 Krea2-muse<span className="ml-1 text-[10px] text-accent">免扣费</span>
-            </button>
-          </div>
-        </div>
-        {img2imgMode === 'multi' && (
-          <div className="mt-2 text-xs text-text-tertiary">
-            支持同时上传3张参考图，生成融合多图元素的编辑结果
-          </div>
-        )}
-        {img2imgMode === 'krea2-muse' && (
-          <div className="mt-2 text-xs text-text-tertiary">
-            导演台 Krea2-muse 角色参考写真：支持 1-3 张参考图，提交走 /api/daotai/image（自杀式免扣分）。
-          </div>
-        )}
-      </div>
 
       {/* Girlfriend Selector — 仅单图模式 */}
       {img2imgMode === 'single' && (
@@ -1547,67 +1707,6 @@ export function ImageToImagePage({
 
         {/* 多图编辑设置面板 */}
         <div className="rounded-xl bg-bg-surface border border-border p-4 space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-text-primary mb-1.5">宽高比</label>
-            <select
-              value={multiRefAspectRatio}
-              onChange={e => setMultiRefAspectRatio(e.target.value)}
-              disabled={taskManager.isFull || multiRefSubmitting}
-              className="w-full px-3 py-2 rounded-lg bg-bg-elevated text-text-primary text-sm border border-border focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-            >
-              {['1:1', '3:4', '4:3', '2:3', '3:2', '9:16', '16:9'].map(r => (
-                <option key={r} value={r}>{r}</option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-text-primary mb-1.5">分辨率</label>
-              <select
-                value={multiRefResolution}
-                onChange={e => setMultiRefResolution(Number(e.target.value))}
-                disabled={taskManager.isFull || multiRefSubmitting}
-                className="w-full px-3 py-2 rounded-lg bg-bg-elevated text-text-primary text-sm border border-border focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-              >
-                {[1024, 1536, 2048, 3072, 4096].map(r => (
-                  <option key={r} value={r}>{r}px</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-text-primary mb-1.5">抽卡数</label>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => setMultiRefCount(Math.max(1, multiRefCount - 1))}
-                  disabled={taskManager.isFull || multiRefSubmitting || multiRefCount <= 1}
-                  className="w-8 h-8 rounded-lg bg-bg-elevated border border-border text-text-primary hover:bg-bg-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                >
-                  −
-                </button>
-                <input
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={multiRefCount}
-                  onChange={e => {
-                    const v = Number(e.target.value);
-                    if (!isNaN(v)) setMultiRefCount(Math.max(1, Math.min(8, v)));
-                  }}
-                  disabled={taskManager.isFull || multiRefSubmitting}
-                  className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-bg-elevated text-text-primary text-sm text-center border border-border focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-                />
-                <button
-                  onClick={() => setMultiRefCount(Math.min(8, multiRefCount + 1))}
-                  disabled={taskManager.isFull || multiRefSubmitting || multiRefCount >= 8}
-                  className="w-8 h-8 rounded-lg bg-bg-elevated border border-border text-text-primary hover:bg-bg-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-          </div>
-
           <div>
             <label className="block text-sm font-medium text-text-primary mb-1.5">
               描述提示词 <span className="text-red-500">*</span>
@@ -1852,13 +1951,6 @@ export function ImageToImagePage({
             </div>
           )}
 
-          {/* 多图编辑生成按钮 */}
-          <GenerateButton
-            onClick={() => handleMultiRefGenerate()}
-            isLoading={multiRefSubmitting}
-            disabled={!multiRefImages.some(img => img.path) || !multiRefPrompt.trim() || taskManager.isFull}
-            label={multiRefSubmitting ? '提交中...' : taskManager.isFull ? '队列已满' : '开始生成'}
-          />
         </div>
 
         {/* ═══ 多图模式标签库（与单图模式独立）══════════════════════════════════════ */}
@@ -2032,35 +2124,6 @@ export function ImageToImagePage({
 
         {/* Krea2-muse 设置面板：比例 / 张数 / 描述提示词 */}
         <div className="rounded-xl bg-bg-surface border border-border p-4 space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-text-primary mb-1.5">宽高比</label>
-              <select
-                value={krea2MuseRatio}
-                onChange={e => setKrea2MuseRatio(e.target.value)}
-                disabled={taskManager.isFull || krea2MuseSubmitting}
-                className="w-full px-3 py-2 rounded-lg bg-bg-elevated text-text-primary text-sm border border-border focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-              >
-                {['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].map(r => (
-                  <option key={r} value={r}>{r}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-text-primary mb-1.5">张数（后端固定返回 2 张）</label>
-              <select
-                value={krea2MuseBatch}
-                onChange={e => setKrea2MuseBatch(Number(e.target.value))}
-                disabled={taskManager.isFull || krea2MuseSubmitting}
-                className="w-full px-3 py-2 rounded-lg bg-bg-elevated text-text-primary text-sm border border-border focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-              >
-                {[1, 2, 3, 4].map(n => (
-                  <option key={n} value={n}>{n} 张</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
           <div>
             <label className="block text-sm font-medium text-text-primary mb-1.5">
               描述提示词 <span className="text-red-500">*</span>
@@ -2125,13 +2188,6 @@ export function ImageToImagePage({
             )}
           </div>
 
-          {/* 提交按钮 */}
-          <GenerateButton
-            onClick={() => handleKrea2MuseGenerate()}
-            isLoading={krea2MuseSubmitting}
-            disabled={!multiRefImages.some(img => img.path) || !multiRefPrompt.trim() || taskManager.isFull}
-            label={krea2MuseSubmitting ? '提交中...' : taskManager.isFull ? '队列已满' : '开始生成（导演台 Krea2-muse · 免扣费）'}
-          />
         </div>
 
         {/* Krea2-muse 模式标签库 */}
@@ -2328,79 +2384,6 @@ export function ImageToImagePage({
         />
       </div>
 
-      {/* Batch size */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <ParameterSlider
-          label="生成数量"
-          value={params.batchSize}
-          min={1}
-          max={8}
-          onChange={(v) => updateParam('batchSize', v)}
-        />
-      </div>
-
-      {/* Aspect ratio toggle */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-medium text-text-primary">图片比例</span>
-          <div className="flex gap-1">
-            <button
-              onClick={() => setAspectRatio('portrait')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                aspectRatio === 'portrait'
-                  ? 'bg-primary text-white'
-                  : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-              }`}
-              disabled={taskManager.isFull}
-            >
-              竖屏 (9:16)
-            </button>
-            <button
-              onClick={() => setAspectRatio('landscape')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                aspectRatio === 'landscape'
-                  ? 'bg-primary text-white'
-                  : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'
-              }`}
-              disabled={taskManager.isFull}
-            >
-              横屏 (16:9)
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Generate button - desktop */}
-      <div className="hidden lg:block pt-2 pb-4">
-        <GenerateButton
-          onClick={handleGenerate}
-          isLoading={false}
-          disabled={!params.uploadedImagePath || taskManager.isFull || girlfriendUploading}
-          label={
-            taskManager.isFull
-              ? '队列已满'
-              : girlfriendUploading
-              ? '上传女友图片中...'
-              : `开始生成${totalSelected > 0 ? ` (${totalSelected}标签)` : ''}`
-          }
-        />
-      </div>
-
-      {/* Generate button - mobile */}
-      <div className="lg:hidden pt-1 pb-2">
-        <GenerateButton
-          onClick={handleGenerate}
-          isLoading={false}
-          disabled={!params.uploadedImagePath || taskManager.isFull || girlfriendUploading}
-          label={
-            taskManager.isFull
-              ? '队列已满'
-              : girlfriendUploading
-              ? '上传女友图片中...'
-              : `开始生成${totalSelected > 0 ? ` (${totalSelected}标签)` : ''}`
-          }
-        />
-      </div>
         </>
       )}
     </div>

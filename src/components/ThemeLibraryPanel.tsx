@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   THEME_LIBRARY,
   THEME_CATEGORIES,
@@ -10,9 +11,16 @@ import {
   type ThemeCategory,
   type Intensity,
 } from '../data/themeLibrary';
-import { Shuffle, ChevronDown, Check, X, Zap, Clock, Search, Layers, Loader2 } from 'lucide-react';
+import { Shuffle, ChevronDown, ChevronLeft, ChevronRight, Check, X, Zap, Clock, Search, Layers, Loader2, Play, Trash2, Video } from 'lucide-react';
 import { FORCED_RELATION_FILTERS, getForcedThemeTags, forcedThemeTagClass, matchForcedRelationFilter, type ForcedRelationFilter } from '../utils/forcedThemeLabels';
 import { forcedShotCountForWorkflow, isForcedTheme } from '../utils/themeForcedEnglish';
+import {
+  getThemeVideos,
+  removeThemeVideo,
+  setActiveTheme,
+  THEME_VIDEOS_CHANGED_EVENT,
+  type ThemeVideoRecord,
+} from '../services/themeVideoStore';
 
 interface ThemeLibraryPanelProps {
   /** 单个主题应用：填入提示词文本框（原有功能） */
@@ -57,6 +65,20 @@ function 提取H3分镜(theme: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180, wor
   return out;
 }
 
+/** 缩略图下方日期：MM-DD HH:mm（按本地时间） */
+function formatVideoDate(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 播放弹层完整时间：YYYY-MM-DD HH:mm:ss */
+function formatVideoDateTime(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 export default function ThemeLibraryPanel({
   on应用提示词,
   on批量生成,
@@ -76,6 +98,74 @@ export default function ThemeLibraryPanel({
   const [批量生成中, set批量生成中] = useState(false);
   const [批量进度, set批量进度] = useState(0);
   const [展开预览, set展开预览] = useState<Set<string>>(new Set());
+  const [themeVideos, setThemeVideos] = useState<ThemeVideoRecord[]>(() => getThemeVideos());
+  const [videoModal, setVideoModal] = useState<{ theme: ThemeEntry; index: number } | null>(null);
+
+  // 主题库生成视频：监听 store 变更实时刷新
+  useEffect(() => {
+    const refresh = () => setThemeVideos(getThemeVideos());
+    window.addEventListener(THEME_VIDEOS_CHANGED_EVENT, refresh);
+    window.addEventListener('storage', refresh);
+    refresh();
+    return () => {
+      window.removeEventListener(THEME_VIDEOS_CHANGED_EVENT, refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
+  // 按主题分组，并按生成日期倒序（最新在前）
+  const videosByTheme = useMemo(() => {
+    const map = new Map<string, ThemeVideoRecord[]>();
+    for (const v of themeVideos) {
+      const list = map.get(v.themeId);
+      if (list) list.push(v);
+      else map.set(v.themeId, [v]);
+    }
+    map.forEach((list) => list.sort((a, b) => b.createdAt - a.createdAt));
+    return map;
+  }, [themeVideos]);
+
+  const 删除主题视频 = useCallback((v: ThemeVideoRecord, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!window.confirm('确定删除这个视频吗？')) return;
+    removeThemeVideo(v.id);
+    const next = getThemeVideos();
+    setThemeVideos(next);
+    setVideoModal((prev) => {
+      if (!prev) return prev;
+      const remain = next.filter((item) => item.themeId === prev.theme.id);
+      if (remain.length === 0) return null;
+      return { ...prev, index: Math.min(prev.index, remain.length - 1) };
+    });
+  }, []);
+
+  // 播放弹层键盘操作：Esc 关闭，左右切换同一主题下的多个视频
+  useEffect(() => {
+    if (!videoModal) return;
+    const list = videosByTheme.get(videoModal.theme.id) ?? [];
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVideoModal(null);
+      } else if (list.length > 1 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        setVideoModal((prev) => {
+          if (!prev) return prev;
+          const cur = Math.min(prev.index, list.length - 1);
+          const delta = e.key === 'ArrowLeft' ? -1 : 1;
+          return { ...prev, index: (cur + delta + list.length) % list.length };
+        });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [videoModal, videosByTheme]);
+
+  // 主题库有 500+ 条：每屏最多渲染 15 个（5 列 × 3 行），滚动到底部再增量渲染下一批，
+  // 避免一次性挂载几百张卡片造成页面卡顿。
+  const PAGE_SIZE = 15;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
 
   // 搜索结果时使用搜索词；否则按“分类 + 强度 + 强制凌辱关系/人数”筛选。
   const 筛选后的主题 = useMemo(() => {
@@ -98,6 +188,26 @@ export default function ThemeLibraryPanel({
     }
     return pool;
   }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode]);
+
+  // 筛选条件/时长变化时回到第一屏
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode, 时长]);
+
+  // 触底增量渲染
+  useEffect(() => {
+    const root = scrollRef.current;
+    const sentinel = sentinelRef.current;
+    if (!root || !sentinel || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        setVisibleCount((prev) => (prev >= 筛选后的主题.length ? prev : Math.min(筛选后的主题.length, prev + PAGE_SIZE)));
+      }
+    }, { root, rootMargin: '80px' });
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [筛选后的主题.length]);
 
   const 分类统计 = useMemo(() => {
     const counts: Record<string, number> = { 全部: THEME_LIBRARY.length };
@@ -127,6 +237,7 @@ export default function ThemeLibraryPanel({
 
   const 应用单个主题 = useCallback((theme: ThemeEntry) => {
     const 提示词 = 主题转视频提示词(theme, 时长, workflowId);
+    setActiveTheme({ themeId: theme.id, themeTitle: theme.title, prompt: 提示词 });
     on应用提示词(提示词, 时长);
   }, [时长, on应用提示词, workflowId]);
 
@@ -134,6 +245,7 @@ export default function ThemeLibraryPanel({
     if (已选主题列表.length === 0) return;
     // 默认填入第一个主题的提示词
     const firstPrompt = 主题转视频提示词(已选主题列表[0], 时长, workflowId);
+    setActiveTheme({ themeId: 已选主题列表[0].id, themeTitle: 已选主题列表[0].title, prompt: firstPrompt });
     on应用提示词(firstPrompt, 时长);
     // 同时通知父组件所有主题数据（用于渲染标签切换 UI）
     on单独填入?.(已选主题列表, 时长);
@@ -380,15 +492,19 @@ export default function ThemeLibraryPanel({
         </div>
       )}
 
-      {/* ── 主题卡片网格（放大版） ── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[580px] overflow-y-auto pr-1">
+      {/* ── 主题卡片网格（紧凑版：5 列 × 最多 3 行 = 15 个/屏，触底增量加载） ── */}
+      <div
+        ref={scrollRef}
+        className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 overflow-y-auto pr-1"
+        style={{ maxHeight: 'calc(3 * 228px + 2 * 0.5rem)' }}
+      >
         {筛选后的主题.length === 0 ? (
           <div className="col-span-full text-center py-10 text-text-tertiary text-sm">
             <Layers size={28} className="mx-auto mb-2 opacity-40" />
             <p>该分类下暂无主题</p>
           </div>
         ) : (
-          筛选后的主题.map((theme) => {
+          筛选后的主题.slice(0, visibleCount).map((theme) => {
             const 已选 = 已选主题列表.some((t) => t.id === theme.id);
             const 镜头数 = isForcedTheme(theme, theme.beat60s.map((b) => b.prompt))
               ? forcedShotCountForWorkflow(时长, workflowId)
@@ -396,13 +512,13 @@ export default function ThemeLibraryPanel({
             const beats = 展开预览.has(theme.id) ? 提取H3分镜(theme, 时长, workflowId) : [];
             const intensityColor = INTENSITY_LABELS[theme.intensity];
             const catDef = THEME_CATEGORIES.find((c) => c.key === theme.category);
-            // 该主题的日式关键词：优先用主题自己的，否则用分类默认
+            const forcedTags = theme.category === '强制凌辱' ? getForcedThemeTags(theme.id, theme.category) : [];
             const japaneseTags = theme.japaneseKeywords ?? catDef?.japanese ?? [];
-            const displayTags = japaneseTags.slice(0, 4); // 最多显示 4 个
+            const themeVideoList = videosByTheme.get(theme.id) ?? [];
             return (
               <div
                 key={theme.id}
-                className={`rounded-2xl border-2 transition-all cursor-pointer hover:shadow-md ${
+                className={`relative h-[228px] rounded-xl border-2 transition-all cursor-pointer hover:shadow-md flex flex-col overflow-hidden ${
                   已选
                     ? 'border-violet-400 bg-violet-50 ring-2 ring-violet-300'
                     : theme.multiRef
@@ -411,120 +527,148 @@ export default function ThemeLibraryPanel({
                 }`}
                 onClick={() => 切换主题选中(theme)}
               >
-                {/* 卡片主体（放大内边距） */}
-                <div className="p-4">
-                  {/* 顶部：选中 + 标题 + 强度 */}
-                  <div className="flex items-start justify-between gap-2 mb-2">
-                    <div className="flex items-center gap-2 flex-1 min-w-0">
-                      {/* 选中指示器 */}
-                      <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center flex-shrink-0 ${
-                        已选 ? 'border-violet-500 bg-violet-500' : 'border-gray-300 bg-white'
-                      }`}>
-                        {已选 && <Check size={10} className="text-white" />}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap"><h3 className="text-sm font-bold text-text-primary leading-snug">{theme.title}</h3></div>
-                        {theme.multiRef && (
-                          <span className="inline-block mt-0.5 text-[9px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">多参考图</span>
-                        )}
-                        {theme.category === '强制凌辱' && (
-                          <div className="flex items-center gap-1 flex-wrap mt-1">
-                            {getForcedThemeTags(theme.id, theme.category).map((tag) => (
-                              <span
-                                key={tag}
-                                className={`text-[10px] px-1.5 py-0.5 rounded-full border font-bold ${forcedThemeTagClass(tag)}`}
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold flex-shrink-0 ${intensityColor.color}`}>
-                      {intensityColor.label}
-                    </span>
+                {/* 顶部：选中 + 标题 + 强度 */}
+                <div className="px-2 pt-2 flex items-start gap-1.5">
+                  <div className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 ${
+                    已选 ? 'border-violet-500 bg-violet-500' : 'border-gray-300 bg-white'
+                  }`}>
+                    {已选 && <Check size={9} className="text-white" />}
                   </div>
-
-                  {/* 描述文字（放大） */}
-                  <p className="text-xs text-text-secondary leading-relaxed ml-7 mb-2 line-clamp-2">{theme.description}</p>
-
-                  {/* 日式关键词标签（新增） */}
-                  {displayTags.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mb-2 ml-7">
-                      {displayTags.map((tag, i) => (
-                        <span
-                          key={i}
-                          className="text-[10px] px-1.5 py-0.5 rounded-full bg-pink-50 border border-pink-200 text-pink-600 font-medium"
-                          style={{ fontFamily: '"Noto Sans JP", "Hiragino Sans", sans-serif' }}
-                        >
-                          #{tag}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* 分类标签 */}
-                  <div className="flex items-center gap-2 ml-7">
-                    <span className={`text-[10px] px-2 py-0.5 rounded-full text-white font-bold bg-gradient-to-r ${catDef?.color ?? 'from-gray-400 to-gray-500'}`}>
-                      {theme.category}
-                    </span>
-                    <span className="text-[10px] text-text-tertiary">{镜头数} 镜头 · {时长}秒</span>
-                  </div>
+                  <h3 className="text-[12px] font-bold text-text-primary leading-snug flex-1 min-w-0 line-clamp-2" title={theme.title}>
+                    {theme.title}
+                  </h3>
+                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ${intensityColor.color}`}>
+                    {intensityColor.label}
+                  </span>
                 </div>
 
-                {/* 分镜预览折叠 */}
-                <div className="px-4 pb-2">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      set展开预览((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(theme.id)) next.delete(theme.id);
-                        else next.add(theme.id);
-                        return next;
-                      });
-                    }}
-                    className="w-full flex items-center justify-between text-[11px] text-text-tertiary hover:text-primary py-1.5 border-t border-border/50"
-                  >
-                    <span className="flex items-center gap-1">
-                      <Layers size={11} />
-                      查看 {镜头数} 镜头分镜
-                    </span>
-                    <ChevronDown
-                      size={12}
-                      className={`transition-transform ${展开预览.has(theme.id) ? 'rotate-180' : ''}`}
-                    />
-                  </button>
+                {/* 分类 + 镜头数 */}
+                <div className="px-2 mt-1 flex items-center gap-1 flex-wrap">
+                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full text-white font-bold bg-gradient-to-r ${catDef?.color ?? 'from-gray-400 to-gray-500'}`}>
+                    {theme.category}
+                  </span>
+                  <span className="text-[9px] text-text-tertiary">{镜头数} 镜头 · {时长}秒</span>
+                  {theme.multiRef && (
+                    <span className="text-[9px] px-1 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">多参考图</span>
+                  )}
+                </div>
 
-                  {/* 展开预览 rows=10 */}
-                  {展开预览.has(theme.id) && (
-                    <div
-                      className="mt-2 rounded-xl bg-slate-50 border border-slate-200 overflow-y-auto"
-                      style={{ maxHeight: 'calc(1.5em * 10 + 1rem)' }}
-                      onClick={(e) => e.stopPropagation()}
+                {/* 描述 */}
+                <p className="px-2 mt-1 text-[10px] leading-[1.4] text-text-secondary line-clamp-2" title={theme.description}>
+                  {theme.description}
+                </p>
+
+                {/* 标签 */}
+                <div className="px-2 mt-1 flex flex-wrap gap-0.5 overflow-hidden max-h-[18px]">
+                  {forcedTags.slice(0, 2).map((tag) => (
+                    <span key={tag} className={`text-[9px] px-1 py-0.5 rounded-full border font-bold ${forcedThemeTagClass(tag)}`}>
+                      {tag}
+                    </span>
+                  ))}
+                  {japaneseTags.slice(0, 3).map((tag, i) => (
+                    <span
+                      key={i}
+                      className="text-[9px] px-1 py-0.5 rounded-full bg-pink-50 border border-pink-200 text-pink-600 font-medium"
+                      style={{ fontFamily: '"Noto Sans JP", "Hiragino Sans", sans-serif' }}
                     >
-                      <div className="p-3 space-y-2">
-                        {beats.map((b) => (
-                          <div
-                            key={b.shotNumber}
-                            className="text-[11px] leading-relaxed text-slate-700"
-                          >
-                            <span className="font-bold text-primary">[{b.scene}]</span>{' '}
-                            <span className="text-slate-400 text-[10px]">镜头 {b.shotNumber}</span>
-                            <div className="mt-0.5 text-slate-600">{b.prompt}</div>
-                          </div>
-                        ))}
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+
+                {/* 主题库生成的视频：小图标预览（点击播放/可删除）+ 日期，按日期倒序 */}
+                {themeVideoList.length > 0 && (
+                  <div className="px-2 mt-1 flex items-start gap-1.5 overflow-x-auto pb-0.5" onClick={(e) => e.stopPropagation()} data-theme-video-thumbs={theme.id}>
+                    {themeVideoList.slice(0, 4).map((v, vi) => (
+                      <div key={v.id} className="relative group shrink-0 w-[70px]">
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); setVideoModal({ theme, index: vi }); }}
+                          title="点击播放视频"
+                          className="relative block w-full h-9 rounded-md overflow-hidden bg-black border border-slate-700/40"
+                        >
+                          <video src={v.url} muted playsInline preload="metadata" className="w-full h-full object-cover pointer-events-none" />
+                          <span className="absolute inset-0 bg-black/30 flex items-center justify-center">
+                            <Play size={11} className="text-white drop-shadow" fill="currentColor" />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => 删除主题视频(v, e)}
+                          title="删除视频"
+                          className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow opacity-90 hover:opacity-100"
+                        >
+                          <Trash2 size={8} />
+                        </button>
+                        <div className="mt-0.5 text-[8px] leading-none text-text-tertiary text-center whitespace-nowrap truncate" title={formatVideoDateTime(v.createdAt)}>
+                          {formatVideoDate(v.createdAt)}
+                        </div>
                       </div>
+                    ))}
+                    {themeVideoList.length > 4 && (
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); setVideoModal({ theme, index: 0 }); }}
+                        className="shrink-0 h-9 px-1 text-[9px] font-semibold text-rose-500 bg-rose-50 border border-rose-200 rounded-md hover:bg-rose-100"
+                      >
+                        +{themeVideoList.length - 4}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* 展开分镜预览（覆盖在卡片内容区，内部滚动） */}
+                <div className="flex-1 min-h-0 flex flex-col justify-end" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center border-t border-border/50">
+                    <button
+                      onClick={() => {
+                        set展开预览((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(theme.id)) next.delete(theme.id);
+                          else next.add(theme.id);
+                          return next;
+                        });
+                      }}
+                      className="flex-1 min-w-0 flex items-center justify-between px-2 py-1 text-[10px] text-text-tertiary hover:text-primary"
+                    >
+                      <span className="flex items-center gap-1">
+                        <Layers size={10} />
+                        分镜 {镜头数}
+                      </span>
+                      <ChevronDown
+                        size={11}
+                        className={`transition-transform ${展开预览.has(theme.id) ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                    {themeVideoList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); setVideoModal({ theme, index: 0 }); }}
+                        className="mr-1.5 shrink-0 flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-600 text-[9px] font-semibold hover:bg-rose-100 transition-all"
+                      >
+                        <Video size={9} />
+                        查看视频
+                      </button>
+                    )}
+                  </div>
+                  {展开预览.has(theme.id) && (
+                    <div className="absolute inset-x-0 bottom-6 top-[52px] z-10 bg-slate-50 border-t border-slate-200 overflow-y-auto p-2 space-y-1.5">
+                      {beats.map((b) => (
+                        <div key={b.shotNumber} className="text-[10px] leading-relaxed text-slate-700">
+                          <span className="font-bold text-primary">[{b.scene}]</span>{' '}
+                          <span className="text-slate-400 text-[9px]">镜头 {b.shotNumber}</span>
+                          <div className="mt-0.5 text-slate-600">{b.prompt}</div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
 
                 {/* 操作按钮 */}
-                <div className="px-4 pb-4 flex gap-2">
+                <div className="px-2 pb-2 flex gap-1.5">
                   <button
                     onClick={(e) => { e.stopPropagation(); 应用单个主题(theme); }}
-                    className="flex-1 py-2 rounded-xl bg-gradient-to-r from-primary to-primary/80 text-white text-xs font-bold hover:opacity-90 transition-all"
+                    className="flex-1 py-1 rounded-lg bg-gradient-to-r from-primary to-primary/80 text-white text-[11px] font-bold hover:opacity-90 transition-all"
                   >
                     应用
                   </button>
@@ -535,7 +679,7 @@ export default function ThemeLibraryPanel({
                         on批量生成([theme], 时长);
                       }}
                       disabled={批量生成中}
-                      className="flex-1 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-purple-600 text-white text-xs font-bold hover:opacity-90 transition-all disabled:opacity-60"
+                      className="flex-1 py-1 rounded-lg bg-gradient-to-r from-violet-600 to-purple-600 text-white text-[11px] font-bold hover:opacity-90 transition-all disabled:opacity-60"
                     >
                       生成
                     </button>
@@ -545,7 +689,97 @@ export default function ThemeLibraryPanel({
             );
           })
         )}
+        {/* 触底哨兵 */}
+        <div ref={sentinelRef} className="h-1 col-span-full" aria-hidden />
       </div>
+
+      {/* ── 主题视频播放弹层（与姿势预设一致；支持多视频切换/删除） ── */}
+      {videoModal && (() => {
+        const list = videosByTheme.get(videoModal.theme.id) ?? [];
+        if (list.length === 0) return null;
+        const idx = Math.min(videoModal.index, list.length - 1);
+        const v = list[idx];
+        return createPortal(
+          <div
+            className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+            onClick={() => setVideoModal(null)}
+          >
+            <div
+              className="relative w-full max-w-3xl rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-700">
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-white truncate">{videoModal.theme.title} · 生成视频</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    {formatVideoDateTime(v.createdAt)}
+                    {list.length > 1 ? ` · ${idx + 1}/${list.length}` : ''}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => 删除主题视频(v, e)}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-semibold transition-colors"
+                  >
+                    <Trash2 size={12} /> 删除视频
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVideoModal(null)}
+                    className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center transition-colors"
+                    title="关闭"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+              <div className="relative bg-black flex items-center justify-center" style={{ minHeight: '52vh' }}>
+                <video key={v.id} src={v.url} controls autoPlay playsInline className="max-h-[66vh] w-full object-contain" />
+                {list.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setVideoModal({ theme: videoModal.theme, index: (idx - 1 + list.length) % list.length })}
+                      className="absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center"
+                    >
+                      <ChevronLeft size={20} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVideoModal({ theme: videoModal.theme, index: (idx + 1) % list.length })}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center"
+                    >
+                      <ChevronRight size={20} />
+                    </button>
+                  </>
+                )}
+              </div>
+              {list.length > 1 && (
+                <div className="flex gap-2 p-3 overflow-x-auto bg-slate-900">
+                  {list.map((item, i) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setVideoModal({ theme: videoModal.theme, index: i })}
+                      className={`relative shrink-0 w-[88px] rounded-lg overflow-hidden border-2 transition-all ${i === idx ? 'border-rose-400' : 'border-transparent opacity-70 hover:opacity-100'}`}
+                    >
+                      <video src={item.url} muted playsInline preload="metadata" className="w-full h-12 object-cover pointer-events-none bg-black" />
+                      <span className="absolute inset-0 flex items-center justify-center bg-black/30">
+                        <Play size={13} className="text-white" fill="currentColor" />
+                      </span>
+                      <span className="block text-[8px] text-slate-300 bg-slate-800 py-0.5 text-center">
+                        {formatVideoDate(item.createdAt)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
     </div>
   );
 }

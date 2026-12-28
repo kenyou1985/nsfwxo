@@ -4,7 +4,7 @@ import { useDebounce } from '../hooks/useDebounce';
 import { getRecords, deleteRecord, deleteRecords, clearAllHistory, type HistoryRecord } from '../services/historyService';
 import { loadCachedOrExtractedImages, getCachedImages, cacheImages } from '../services/imageCacheService';
 import { extractImagesFromZipAsDataUrls, extractImagesFromLocalZip, deleteLocalZip, fetchImageAsDataUrl } from '../services/runninghub';
-import { getFavorites, addFavorite, removeFavorite, clearFavorites, type FavoriteItem } from '../services/storage';
+import { getFavorites, getFavoritesAsync, addFavorite, removeFavorite, clearFavorites, type FavoriteItem } from '../services/storage';
 import { getStorageStats, getLocalStorageStats, getUnifiedCacheStats } from '../services/storageQuota';
 import { LightboxViewer } from '../components/LightboxViewer';
 import { AspectAwareImage } from '../components/AspectAwareImage';
@@ -21,6 +21,63 @@ function formatDate(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 缩略图占位：卡片进入视口前只显示这个，不触发任何图片解码/缓存读取。 */
+const MEDIA_PLACEHOLDER = (
+  <div className="flex gap-2 overflow-x-auto pb-1">
+    <div className="flex-shrink-0 w-16 h-16 rounded-lg bg-bg-elevated flex items-center justify-center">
+      <ImageIcon size={16} className="text-text-tertiary/40" />
+    </div>
+  </div>
+);
+
+/**
+ * 视口懒加载闸门（IntersectionObserver）：
+ * 只有滚动到卡片附近（rootMargin 300px 内）才渲染 children 并回调 onVisible 去读取缓存图片；
+ * 滚出可视范围后立刻卸载 children 并回调 onHidden，释放 data URL 字符串 + 图片解码内存。
+ * 历史页最多 200 条记录、每条可能有十几张大图，全量加载会让 Chrome 直接触发
+ * “因为使用了大量内存，此网页已重新载入”。
+ */
+function LazyGate({
+  onVisible,
+  onHidden,
+  placeholder,
+  children,
+}: {
+  onVisible?: () => void;
+  onHidden?: () => void;
+  placeholder?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [visible, setVisible] = useState(false);
+  const cbRef = useRef({ onVisible, onHidden });
+  cbRef.current = { onVisible, onHidden };
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        const hit = entries.some((e) => e.isIntersecting);
+        setVisible((prev) => (prev === hit ? prev : hit));
+      },
+      { root: null, rootMargin: '300px 0px', threshold: 0 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (visible) cbRef.current.onVisible?.();
+    else cbRef.current.onHidden?.();
+  }, [visible]);
+
+  return <div ref={ref}>{visible ? children : placeholder ?? null}</div>;
 }
 
 /** Resolve which UI module produced this record, and how to render its badge.
@@ -135,6 +192,12 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
   const loadedImagesRef = useRef<Record<string, string[]>>({});
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
   const loadingKeysRef = useRef<Set<string>>(new Set());
+  /** 当前需要图片解码内存的记录：视口附近的卡片（以及灯箱正在查看的那条） */
+  const visibleIdsRef = useRef<Set<string>>(new Set());
+  /** 灯箱钉住的记录（即使卡片滚出视口也要保留它的图片数据） */
+  const pinnedIdsRef = useRef<Set<string>>(new Set());
+  /** GPT Image 2 卡片的加载去重 */
+  const gpt2LoadingRef = useRef<Set<string>>(new Set());
 
   const [lightboxRecordIndex, setLightboxRecordIndex] = useState<number | null>(null);
   const [lightboxImageIndex, setLightboxImageIndex] = useState<number>(0);
@@ -154,6 +217,13 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
   const [selectedGpt2Img2vidIdx, setSelectedGpt2Img2vidIdx] = useState<Record<string, number>>({});
   // GPT Image 2 编辑图片选中的图片索引（keyed by record.id）
   const [selectedGpt2EditIdx, setSelectedGpt2EditIdx] = useState<Record<string, number>>({});
+  /** 灯箱当前查看记录 id（切条时释放上一条） */
+  const lightboxRecordIdRef = useRef<string | null>(null);
+  const lightboxGpt2IdRef = useRef<string | null>(null);
+  const recordsRef = useRef<HistoryRecord[]>([]);
+  const gpt2RecordsRef = useRef<GptImage2Record[]>([]);
+  recordsRef.current = records;
+  gpt2RecordsRef.current = gpt2Records;
 
   const [storageStats, setStorageStats] = useState<{
     localStorageMB: number; cacheMB: number; itemCount: number;
@@ -231,14 +301,21 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
       } else {
         dataUrls = await loadCachedOrExtractedImages(record.zipUrl, () => extractImagesFromZipAsDataUrls(record.zipUrl ?? ''));
       }
-      loadedImagesRef.current[record.id] = dataUrls;
-      setLoadedImages((prev) => ({ ...prev, [record.id]: dataUrls }));
+      // 加载完成时卡片可能已滚出视口：此时不写入 state，避免几百张图全堆在内存里
+      if (visibleIdsRef.current.has(record.id) || pinnedIdsRef.current.has(record.id)) {
+        loadedImagesRef.current[record.id] = dataUrls;
+        setLoadedImages((prev) => ({ ...prev, [record.id]: dataUrls }));
+      } else {
+        delete loadedImagesRef.current[record.id];
+      }
     } catch (err) {
       // Don't re-attempt this record on later renders. The zip URL may be
       // permanently gone (e.g. RunningHub evicted the file), and we'd
       // otherwise re-fetch and re-log the 404 on every render.
-      loadedImagesRef.current[record.id] = [];
-      setLoadedImages((prev) => ({ ...prev, [record.id]: [] }));
+      delete loadedImagesRef.current[record.id];
+      if (visibleIdsRef.current.has(record.id) || pinnedIdsRef.current.has(record.id)) {
+        setLoadedImages((prev) => ({ ...prev, [record.id]: [] }));
+      }
     } finally {
       loadingKeysRef.current.delete(record.id);
       setLoadingKeys((prev) => {
@@ -248,6 +325,53 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
       });
     }
   }, []); // Intentionally empty deps — refs track current state without re-creating this callback
+
+  /** 卡片滚出视口：丢弃该记录的 data URL 字符串，释放 base64 + 图片解码内存 */
+  const releaseRecordImages = useCallback((id: string) => {
+    visibleIdsRef.current.delete(id);
+    // 灯箱还钉着这条记录时不释放，否则大图会变空白
+    if (pinnedIdsRef.current.has(id)) return;
+    delete loadedImagesRef.current[id];
+    setLoadedImages((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  /** 卡片进入视口附近：才去读缓存/解压该记录的图片 */
+  const activateRecord = useCallback((record: HistoryRecord) => {
+    visibleIdsRef.current.add(record.id);
+    loadImagesForRecord(record);
+  }, [loadImagesForRecord]);
+
+  /** GPT Image 2：同样只在卡片进入视口附近时才读缓存图 */
+  const loadGpt2RecordImages = useCallback(async (record: GptImage2Record) => {
+    if (gpt2LoadingRef.current.has(record.id)) return;
+    gpt2LoadingRef.current.add(record.id);
+    try {
+      const imgs = await getCachedImageDataUrls(record.id, record.n);
+      if (visibleIdsRef.current.has(record.id) || pinnedIdsRef.current.has(record.id)) {
+        setGpt2CachedImages((prev) => ({ ...prev, [record.id]: imgs }));
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      gpt2LoadingRef.current.delete(record.id);
+    }
+  }, []);
+
+  const releaseGpt2RecordImages = useCallback((id: string) => {
+    visibleIdsRef.current.delete(id);
+    if (pinnedIdsRef.current.has(id)) return;
+    setGpt2CachedImages((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   const loadVideoHistory = useCallback(() => {
     try {
@@ -259,46 +383,22 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
   }, []);
 
   useEffect(() => {
-    (async () => {
-      const recs = getRecords();
-      setRecords(recs);
-      recs.forEach((record) => {
-        loadImagesForRecord(record);
-      });
-      loadVideoHistory();
-      setFavorites(getFavorites());
-
-      // GPT Image 2 历史记录（GPTImage2Page 生成后通过 refreshKey 触发刷新）
-      const gpt2 = getGpt2Records();
-      setGpt2Records(gpt2);
-      const cached: Record<string, string[]> = {};
-      for (const r of gpt2) {
-        cached[r.id] = await getCachedImageDataUrls(r.id, r.n);
-      }
-      setGpt2CachedImages(cached);
-    })();
+    // ⚠️ 这里只加载轻量元数据（文字记录），绝不在挂载时批量读图片缓存：
+    // 历史最多 200 条、每条可能有十几张 base64 大图，全量解码会触发浏览器
+    // “因为使用了大量内存，此网页已重新载入”。图片改为卡片滚到视口附近时
+    // 由 LazyGate 按需触发（activateRecord / loadGpt2RecordImages）。
+    setRecords(getRecords());
+    loadVideoHistory();
+    getFavoritesAsync().then(setFavorites).catch(() => {});
+    setGpt2Records(getGpt2Records());
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey]);
 
-  // Load images for any new records added after mount
-  useEffect(() => {
-    records.forEach((record) => {
-      loadImagesForRecord(record);
-    });
-  }, [records, loadImagesForRecord]);
-
-  const refreshRecords = useCallback(async () => {
-    const recs = getRecords();
-    setRecords(recs);
+  // 只刷新轻量元数据，不碰图片缓存；仍在视口里的卡片由 LazyGate 保持加载状态
+  const refreshRecords = useCallback(() => {
+    setRecords(getRecords());
     loadVideoHistory();
-
-    const gpt2 = getGpt2Records();
-    setGpt2Records(gpt2);
-    const cached: Record<string, string[]> = {};
-    for (const r of gpt2) {
-      cached[r.id] = await getCachedImageDataUrls(r.id, r.n);
-    }
-    setGpt2CachedImages(cached);
+    setGpt2Records(getGpt2Records());
   }, []);
 
   const handleDelete = useCallback((id: string) => {
@@ -307,6 +407,16 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
     if (rec?.zipUrl?.startsWith('packed:')) {
       void deleteLocalZip(rec.zipUrl);
     }
+    if (pinnedIdsRef.current.has(id)) {
+      pinnedIdsRef.current.delete(id);
+    }
+    delete loadedImagesRef.current[id];
+    setLoadedImages((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     refreshRecords();
   }, [refreshRecords, records]);
 
@@ -475,16 +585,82 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
     }
   }, [records]);
 
+  /** 灯箱查看某条记录时钉住它的图片数据，避免卡片滚出视口被释放 */
+  const pinRecord = (rec: HistoryRecord | undefined) => {
+    if (!rec) return;
+    pinnedIdsRef.current.add(rec.id);
+    visibleIdsRef.current.add(rec.id);
+    if (rec.workflowType !== 'daotai-img' && rec.workflowType !== 'daotai-video' && rec.zipUrl) {
+      loadImagesForRecord(rec);
+    }
+  };
+
+  const unpinRecord = (id: string | null | undefined) => {
+    if (!id) return;
+    pinnedIdsRef.current.delete(id);
+    if (!visibleIdsRef.current.has(id)) {
+      releaseRecordImages(id);
+      releaseGpt2RecordImages(id);
+    }
+  };
+
   const openLightbox = (recordIndex: number, imageIndex: number) => {
+    pinRecord(filteredRecords[recordIndex] || records[recordIndex]);
+    if (filteredRecords[recordIndex] && records[recordIndex]?.id !== filteredRecords[recordIndex]?.id) {
+      const idxInAll = records.findIndex((r) => r.id === filteredRecords[recordIndex].id);
+      setLightboxRecordIndex(idxInAll >= 0 ? idxInAll : recordIndex);
+      setLightboxImageIndex(imageIndex);
+      return;
+    }
     setLightboxRecordIndex(recordIndex);
     setLightboxImageIndex(imageIndex);
   };
 
   const closeLightbox = () => {
+    // 关闭灯箱：释放最后钉住的那条记录（如果它不在视口里）
+    const pinned = Array.from(pinnedIdsRef.current);
+    pinnedIdsRef.current.clear();
+    for (const id of pinned) {
+      if (!visibleIdsRef.current.has(id)) {
+        releaseRecordImages(id);
+        releaseGpt2RecordImages(id);
+      }
+    }
     setLightboxRecordIndex(null);
     setLightboxImageIndex(0);
     setLightboxFavoriteIndex(null);
+    setGpt2LightboxIdx(null);
+    lightboxRecordIdRef.current = null;
+    lightboxGpt2IdRef.current = null;
   };
+
+  // 灯箱切条（上一张/下一张、键盘/按钮）时：钉住新记录、释放旧记录
+  useEffect(() => {
+    if (lightboxRecordIndex === null || activeTab !== 'image') return;
+    const rec = records[lightboxRecordIndex];
+    const prevId = lightboxRecordIdRef.current;
+    if (rec && prevId !== rec.id) {
+      pinRecord(rec);
+      lightboxRecordIdRef.current = rec.id;
+      if (prevId) unpinRecord(prevId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lightboxRecordIndex, activeTab]);
+
+  // GPT Image 2 灯箱切条时同理
+  useEffect(() => {
+    if (gpt2LightboxIdx === null || activeTab !== 'gpt-image-2') return;
+    const rec = gpt2Records[gpt2LightboxIdx];
+    const prevId = lightboxGpt2IdRef.current;
+    if (rec && prevId !== rec.id) {
+      pinnedIdsRef.current.add(rec.id);
+      visibleIdsRef.current.add(rec.id);
+      void loadGpt2RecordImages(rec);
+      lightboxGpt2IdRef.current = rec.id;
+      if (prevId) unpinRecord(prevId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gpt2LightboxIdx, activeTab]);
 
   const getRecordImages = (record: HistoryRecord): string[] => {
     const loaded = loadedImages[record.id];
@@ -539,7 +715,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
     );
     if (existing) {
       removeFavorite(existing.id);
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
       onSuccess?.('已取消收藏');
     } else {
       const added = addFavorite({
@@ -554,7 +730,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
         onError?.('收藏失败，请重试');
         return;
       }
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
       onSuccess?.('已收藏');
     }
   };
@@ -581,7 +757,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
       : favorites.find((f) => f.imageRef === imageUrl || f.imageUrl === imageUrl);
     if (existing) {
       removeFavorite(existing.id);
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
       onSuccess?.('已取消收藏');
     } else {
       const added = addFavorite({ imageUrl, prompt, source: 'history', r18: false });
@@ -589,7 +765,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
         onError?.('收藏失败，请重试');
         return;
       }
-      setFavorites(getFavorites());
+      getFavoritesAsync().then(setFavorites).catch(() => {});
       onSuccess?.('已收藏');
     }
   };
@@ -605,7 +781,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
   // can clear bad/expired entries without going through the bulk clear.
   const handleDeleteFavorite = (id: string) => {
     removeFavorite(id);
-    setFavorites(getFavorites());
+    getFavoritesAsync().then(setFavorites).catch(() => {});
     // Close the lightbox if the deleted favorite was open.
     if (lightboxFavoriteIndex !== null && favorites[lightboxFavoriteIndex]?.id === id) {
       closeLightbox();
@@ -925,7 +1101,19 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                   </div>
                 </div>
 
-                {isLoading ? (
+                {record.images.length === 0 && !record.zipUrl && record.workflowType !== 'daotai-img' && record.workflowType !== 'daotai-video' && images.length === 0 && !isLoading ? null : (
+                <LazyGate
+                  onVisible={() => activateRecord(record)}
+                  onHidden={() => releaseRecordImages(record.id)}
+                  placeholder={
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      <div className="flex-shrink-0 w-16 h-16 rounded-lg bg-bg-elevated flex items-center justify-center">
+                        <ImageIcon size={16} className="text-text-tertiary/40" />
+                      </div>
+                    </div>
+                  }
+                >
+                {isLoading && images.length === 0 ? (
                   <div className="flex gap-2 overflow-x-auto pb-1">
                     <div className="flex-shrink-0 w-16 h-16 rounded-lg bg-bg-elevated flex items-center justify-center">
                       <Loader2 size={16} className="text-text-secondary animate-spin" />
@@ -1004,6 +1192,8 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                     })}
                   </div>
                 ) : null}
+                </LazyGate>
+                )}
 
                 <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/50">
                   <span className="text-xs text-text-secondary">
@@ -1148,11 +1338,20 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
 
                 {/* Media preview — video player or image */}
                 {record.images && record.images.length > 0 && (
+                  <LazyGate
+                    placeholder={
+                      <div className="mb-3 w-full h-40 rounded-lg bg-bg-elevated flex items-center justify-center">
+                        <ImageIcon size={18} className="text-text-tertiary/40" />
+                      </div>
+                    }
+                  >
                   <div className="mb-3">
                     {firstIsVideo ? (
                       <video
                         src={record.images[0]}
                         controls
+                        preload="none"
+                        poster=""
                         className="w-full max-h-80 rounded-lg bg-black"
                       />
                     ) : (
@@ -1181,6 +1380,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                       </div>
                     )}
                   </div>
+                  </LazyGate>
                 )}
 
                 <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/50">
@@ -1258,11 +1458,20 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                       </div>
                       {/* 视频预览 */}
                       {(item.imageUrl || item.imageRef) && (
+                        <LazyGate
+                          placeholder={
+                            <div className="w-full h-28 rounded-lg bg-bg-elevated flex items-center justify-center">
+                              <Video size={18} className="text-text-tertiary/40" />
+                            </div>
+                          }
+                        >
                         <video
                           src={item.imageUrl || item.imageRef || ''}
                           controls
+                          preload="none"
                           className="w-full max-h-48 rounded-lg bg-black"
                         />
+                        </LazyGate>
                       )}
                     </div>
                   ))}
@@ -1307,13 +1516,21 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                     onClick={() => item.imageUrl && setLightboxFavoriteIndex(item.id === favorites[0]?.id ? 0 : favorites.findIndex((f) => f.id === item.id))}
                   >
                     {item.imageUrl ? (
-                      <AspectAwareImage
-                        src={item.imageUrl}
-                        alt="收藏"
-                        maxHeight={120}
-                        objectFit="cover"
-                        className="group-hover:scale-105 transition-transform"
-                      />
+                      <LazyGate
+                        placeholder={
+                          <div className="w-[80px] h-[120px] bg-bg-elevated flex items-center justify-center">
+                            <ImageIcon size={20} className="text-text-tertiary/40" />
+                          </div>
+                        }
+                      >
+                        <AspectAwareImage
+                          src={item.imageUrl}
+                          alt="收藏"
+                          maxHeight={120}
+                          objectFit="cover"
+                          className="group-hover:scale-105 transition-transform"
+                        />
+                      </LazyGate>
                     ) : (
                       <div className="w-full h-full flex flex-col items-center justify-center text-text-tertiary bg-bg-elevated" style={{ width: 80, height: 120 }}>
                         <ImageIcon size={20} className="opacity-40" />
@@ -1394,6 +1611,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                 if (lightboxImageIndex > 0) {
                   setLightboxImageIndex(lightboxImageIndex - 1);
                 } else if (lightboxRecordIndex > 0) {
+                  pinRecord(records[lightboxRecordIndex - 1]);
                   setLightboxRecordIndex(lightboxRecordIndex - 1);
                   const prevImages = getRecordImages(records[lightboxRecordIndex - 1]);
                   setLightboxImageIndex(prevImages.length - 1);
@@ -1412,6 +1630,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                 if (lightboxImageIndex < currentImagesList.length - 1) {
                   setLightboxImageIndex(lightboxImageIndex + 1);
                 } else if (lightboxRecordIndex < records.length - 1) {
+                  pinRecord(records[lightboxRecordIndex + 1]);
                   setLightboxRecordIndex(lightboxRecordIndex + 1);
                   setLightboxImageIndex(0);
                 }
@@ -1564,7 +1783,18 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                       </div>
                     </div>
 
-                    {images.length > 0 && (
+                    <LazyGate
+                      onVisible={() => loadGpt2RecordImages(record)}
+                      onHidden={() => releaseGpt2RecordImages(record.id)}
+                      placeholder={
+                        <div className="flex gap-2 overflow-x-auto pb-1">
+                          <div className="flex-shrink-0 w-16 h-16 rounded-lg bg-bg-elevated flex items-center justify-center">
+                            <ImageIcon size={16} className="text-text-tertiary/40" />
+                          </div>
+                        </div>
+                      }
+                    >
+                    {images.length > 0 ? (
                       <div className="flex gap-2 overflow-x-auto pb-1">
                         {images.map((url, imgIndex) => {
                           const selectedVidIdx = selectedGpt2Img2vidIdx[record.id] ?? 0;
@@ -1586,6 +1816,9 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                               }
                               setGpt2LightboxIdx(gpt2Records.findIndex((r) => r.id === record.id));
                               setGpt2LightboxImgIdx(imgIndex);
+                              pinnedIdsRef.current.add(record.id);
+                              visibleIdsRef.current.add(record.id);
+                              if (!gpt2CachedImages[record.id]) void loadGpt2RecordImages(record);
                             }}
                           >
                             <AspectAwareImage
@@ -1630,7 +1863,14 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
                         );
                         })}
                       </div>
+                    ) : (
+                      <div className="flex gap-2 overflow-x-auto pb-1">
+                        <div className="flex-shrink-0 w-16 h-16 rounded-lg bg-bg-elevated flex items-center justify-center">
+                          <Loader2 size={16} className="text-text-secondary animate-spin" />
+                        </div>
+                      </div>
                     )}
+                    </LazyGate>
 
                     <div className="mt-2 flex items-center justify-between gap-2">
                       <span className="text-xs text-text-secondary">
@@ -1703,7 +1943,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
           onToggleFavorite={(url) => {
             const rec = gpt2Records[gpt2LightboxIdx];
             toggleGpt2Favorite(url, rec?.prompt);
-            setFavorites(getFavorites());
+            getFavoritesAsync().then(setFavorites).catch(() => {});
           }}
           onDownload={(url) => {
             const link = document.createElement('a');

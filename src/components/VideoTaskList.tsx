@@ -6,6 +6,9 @@ import { getBackendUrl, getEffectiveRhApiTier } from '../services/storage';
 import { getExternalVideoTasks, type ExternalVideoTask } from '../services/videoTaskBridge';
 import { cacheVideo, prefetchVideos } from '../services/videoCache';
 import { CachedVideo } from './CachedVideo';
+import { TaskLogPanel } from './TaskLogPanel';
+import { addPoseVideo, getActivePoseForPrompt } from '../services/poseVideoStore';
+import { addThemeVideo, getActiveThemeForPrompt } from '../services/themeVideoStore';
 
 interface VideoTask {
   id: string;
@@ -22,6 +25,21 @@ interface VideoTask {
   workflowId?: string;
   /** official = 官方 RunningHub 任务；daotai = 本地导演台（/api/daotai）任务 */
   engine?: 'official' | 'daotai';
+  /** 与 RunningHub 后台一致的全部平台任务 ID（多段/多路任务会有多个） */
+  platformTaskIds?: string[];
+  /** 平台侧最近一次已知状态（供日志面板/恢复使用） */
+  platformStatus?: string;
+  /** 本次任务对应的视频姿势预设（提交时捕获，完成后回写姿势库视频预览） */
+  poseId?: string;
+  poseName?: string;
+  poseDuration?: '15s' | '60s';
+  /** 本次任务对应的主题预设库条目（提交时捕获，完成后回写主题库视频预览） */
+  themeId?: string;
+  themeTitle?: string;
+  /** 导演台多段任务的每一段视频（按段序号排序；最终合成成片仍放在 images[0]） */
+  segmentVideos?: string[];
+  /** 是否已从后台同步过分段视频（旧任务补全后避免每次刷新重复请求） */
+  segmentsSynced?: boolean;
 }
 
 // ─── localStorage 配额保护 ─────────────────────────────────────────────────────
@@ -165,6 +183,97 @@ function getStatusColor(status: VideoTask['status']): string {
   }
 }
 
+const CN_SEG_ORDINALS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五', '十六'];
+
+/**
+ * 修正后端旧格式的分段地址：/media/<run>/seg.mp4 少了 /api/daotai 前缀，
+ * 浏览器请求会 404（表现为分段黑屏/无法预览，只有最终成片能播）。
+ */
+function normalizeMediaUrl(raw: string): string {
+  const u = String(raw || '').trim();
+  if (!u) return '';
+  if (u.startsWith('/media/')) {
+    return `${getBackendUrl().replace(/\/$/, '')}/api/daotai${u}`;
+  }
+  if (u.startsWith('/api/daotai/')) {
+    return `${getBackendUrl().replace(/\/$/, '')}${u}`;
+  }
+  try {
+    const parsed = new URL(u);
+    if (parsed.pathname.startsWith('/media/')) {
+      parsed.pathname = `/api/daotai${parsed.pathname}`;
+      return parsed.toString();
+    }
+  } catch { /* 非 URL 字符串原样返回 */ }
+  return u;
+}
+
+/** 解析导演台 /api/daotai/query 返回：最终成片 + 按段序号排序的各段视频。 */
+function parseDaotaiVideoPayload(data: Record<string, unknown> | null | undefined): { finalUrl: string; segmentVideos: string[] } {
+  const d = (data || {}) as Record<string, unknown>;
+  const out = (d.output && typeof d.output === 'object' ? d.output : {}) as Record<string, unknown>;
+  const rawSegments: unknown[] = Array.isArray(d.segments) ? d.segments : Array.isArray(out.segments) ? out.segments : [];
+  const parsed = rawSegments
+    .map((s, i) => {
+      if (typeof s === 'string') return { url: s, index: i + 1, file: '' };
+      const o = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+      const rawIdx = o.index;
+      const index = typeof rawIdx === 'number'
+        ? rawIdx
+        : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx) ? Number(rawIdx) : i + 1;
+      return {
+        url: normalizeMediaUrl(String(o.url || o.video_url || o.final_url || '')),
+        index,
+        file: String(o.file || ''),
+      };
+    })
+    .filter((s) => !!s.url)
+    .sort((a, b) => a.index - b.index || a.file.localeCompare(b.file, undefined, { numeric: true }));
+
+  const rawVideos = Array.isArray(d.videos) ? d.videos : Array.isArray(out.videos) ? out.videos : [];
+  const videoUrls = Array.from(new Set(
+    rawVideos
+      .filter((u): u is string => typeof u === 'string' && isVideoUrl(u))
+      .map(normalizeMediaUrl),
+  ));
+  let segmentVideos = Array.from(new Set(parsed.map((s) => s.url)));
+  if (segmentVideos.length === 0) segmentVideos = videoUrls;
+  const explicitFinal = normalizeMediaUrl(String(d.video_url || d.final_url || d.url || out.video_url || out.final_url || ''));
+  // 仅当后端明确给出独立成片地址时才从分段里剔除成片；否则 videoUrls 本身就全是分段。
+  let finalUrl = explicitFinal;
+  if (!finalUrl && segmentVideos.length === 0 && videoUrls.length === 1) finalUrl = videoUrls[0];
+  if (segmentVideos.length > 1 && finalUrl) {
+    const withoutFinal = segmentVideos.filter((u) => u !== finalUrl);
+    if (withoutFinal.length > 0) segmentVideos = withoutFinal;
+  }
+  return { finalUrl, segmentVideos };
+}
+
+/** 任务预览项：多段任务 = 第一段…第N段 + 合成成片；普通任务 = 原有结果项。 */
+function buildTaskMediaItems(task: VideoTask): { url: string; label: string }[] {
+  const finalMedia = task.images.find((u) => isVideoUrl(u)) || task.images[0] || '';
+  const segmentVideos = (task.segmentVideos || []).filter(Boolean);
+  const items: { url: string; label: string }[] = [];
+  if (segmentVideos.length > 0) {
+    segmentVideos.forEach((u, i) => items.push({ url: u, label: `第${CN_SEG_ORDINALS[i] || i + 1}段` }));
+    if (finalMedia) items.push({ url: finalMedia, label: '合成成片' });
+  } else {
+    task.images.filter(Boolean).forEach((u, i) => {
+      items.push({ url: u, label: task.images.length > 1 ? `结果 ${i + 1}` : isVideoUrl(u) ? '成片' : '图片' });
+    });
+  }
+  return items;
+}
+
+/** 加载旧 localStorage 任务时顺带把历史遗留的 /media/ 分段地址补全为 /api/daotai/media/。 */
+function normalizeTaskMedia(task: VideoTask): VideoTask {
+  const nextSegs = (task.segmentVideos || []).map(normalizeMediaUrl);
+  const nextImages = (task.images || []).map((u) => (isVideoUrl(u) ? normalizeMediaUrl(u) : u));
+  const sameSegs = !task.segmentVideos || (nextSegs.length === task.segmentVideos.length && nextSegs.every((u, i) => u === task.segmentVideos![i]));
+  const sameImages = nextImages.length === (task.images || []).length && nextImages.every((u, i) => u === task.images[i]);
+  return sameSegs && sameImages ? task : { ...task, segmentVideos: nextSegs, images: nextImages };
+}
+
 interface VideoTaskCardProps {
   task: VideoTask;
   onCancel: () => void;
@@ -176,6 +285,10 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
   const isActive = task.status === 'QUEUEING' || task.status === 'RUNNING';
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+
+  // 右侧小窗展示媒体：有多段视频时显示「第一段…第N段 + 合成成片」，否则退回普通结果图/视频
+  const segmentVideos = (task.segmentVideos || []).filter(Boolean);
+  const mediaItems = buildTaskMediaItems(task);
 
   const openPreview = (index: number) => {
     setPreviewIndex(index);
@@ -190,13 +303,14 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
   useEffect(() => {
     if (!isLightboxOpen) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight') setPreviewIndex((i) => (i !== null ? (i + 1) % task.images.length : 0));
-      else if (e.key === 'ArrowLeft') setPreviewIndex((i) => (i !== null ? (i - 1 + task.images.length) % task.images.length : 0));
+      if (!mediaItems.length) return;
+      if (e.key === 'ArrowRight') setPreviewIndex((i) => (i !== null ? (i + 1) % mediaItems.length : 0));
+      else if (e.key === 'ArrowLeft') setPreviewIndex((i) => (i !== null ? (i - 1 + mediaItems.length) % mediaItems.length : 0));
       else if (e.key === 'Escape') closePreview();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [isLightboxOpen, task.images.length]);
+  }, [isLightboxOpen, mediaItems.length]);
 
   return (
     <>
@@ -238,112 +352,118 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
           </div>
         </div>
 
-        {/* Source image and prompt */}
-        <div className="flex items-center gap-3 mb-2">
-          {task.imagePreview && (
-            <div className="relative flex-shrink-0 w-12 h-12 rounded-lg overflow-hidden bg-bg-elevated">
-              <img loading="lazy" decoding="async" src={task.imagePreview} alt="Source" className="w-full h-full object-cover" />
-            </div>
-          )}
-          {task.prompt && (
-            <p className="text-xs text-text-secondary line-clamp-2 flex-1">{task.prompt}</p>
-          )}
-        </div>
+        <TaskLogPanel taskId={task.taskId || null} active={isActive} />
 
-        {/* Generated image/video preview */}
-        {task.status === 'FINISHED' && task.images.length > 0 && (
-          <div className="mb-2">
-            <div
-              className="w-full rounded-lg overflow-hidden bg-bg-elevated cursor-pointer group"
-              onClick={() => openPreview(0)}
-            >
-              {isVideoUrl(task.images[0]) ? (
-                <video
-                  src={task.images[0]}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  className="w-full object-contain max-h-[300px] mx-auto"
-                  style={{ maxHeight: '300px' }}
-                />
-              ) : (
-                <img
-                  src={task.images[0]}
-                  alt="Generated"
-                  className="w-full object-contain max-h-[300px] mx-auto group-hover:opacity-90 transition-opacity"
-                  style={{ maxHeight: '300px' }}
-                />
+        <div className="flex items-start gap-3">
+          {/* 左侧：来源图、提示词与操作按钮 */}
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-3 mb-2">
+              {task.imagePreview && (
+                <div className="relative flex-shrink-0 w-12 h-12 rounded-lg overflow-hidden bg-bg-elevated">
+                  <img loading="lazy" decoding="async" src={task.imagePreview} alt="Source" className="w-full h-full object-cover" />
+                </div>
+              )}
+              {task.prompt && (
+                <p className="text-xs text-text-secondary line-clamp-2 flex-1">{task.prompt}</p>
               )}
             </div>
-            {task.images.length > 1 && (
-              <div className="flex gap-1.5 mt-1.5 overflow-x-auto">
-                {task.images.slice(1, 5).map((img, i) => (
-                  <div
-                    key={i}
-                    className="relative flex-shrink-0 w-12 h-12 rounded-lg overflow-hidden bg-bg-elevated hover:ring-2 hover:ring-primary/50 transition-all cursor-pointer"
-                    onClick={() => openPreview(i + 1)}
+
+            {task.status === 'FINISHED' && (
+              <div className="flex gap-2">
+                {task.images[0] && (
+                  <a
+                    href={task.images[0]}
+                    download
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-bg-elevated hover:bg-black/5 text-text-primary text-xs font-medium transition-colors"
                   >
-                    {isVideoUrl(img) ? (
-                      <div className="w-full h-full bg-black flex items-center justify-center">
-                        <video src={img} className="w-full h-full object-cover" muted preload="none" />
-                        <span className="absolute inset-0 flex items-center justify-center text-white text-[8px] font-bold pointer-events-none">▶</span>
-                      </div>
-                    ) : (
-                      <img loading="lazy" decoding="async" src={img} alt={`Result ${i + 2}`} className="w-full h-full object-cover" />
-                    )}
-                  </div>
-                ))}
+                    <Download size={13} />
+                    {isVideoUrl(task.images[0]) ? '下载视频' : '下载图片'}
+                  </a>
+                )}
+                <button
+                  onClick={() => onSelectForRegenerate(task)}
+                  className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-primary/20 hover:bg-primary/30 text-primary text-xs font-medium transition-colors"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M1 4v6h6M23 20v-6h-6" />
+                    <path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15" />
+                  </svg>
+                  重新生成
+                </button>
               </div>
             )}
-          </div>
-        )}
 
-        {/* Action buttons */}
-        {task.status === 'FINISHED' && (
-          <div className="flex gap-2">
-            {task.images[0] && (
-              <a
-                href={task.images[0]}
-                download
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-bg-elevated hover:bg-black/5 text-text-primary text-xs font-medium transition-colors"
-              >
-                <Download size={13} />
-                {isVideoUrl(task.images[0]) ? '下载视频' : '下载图片'}
-              </a>
+            {/* Failed state */}
+            {task.status === 'FAILED' && task.error && (
+              <p className="text-xs text-red-400 mt-1">{task.error}</p>
             )}
-            <button
-              onClick={() => onSelectForRegenerate(task)}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-primary/20 hover:bg-primary/30 text-primary text-xs font-medium transition-colors"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M1 4v6h6M23 20v-6h-6" />
-                <path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15" />
-              </svg>
-              重新生成
-            </button>
+
+            {task.status === 'QUEUEING' && (
+              <p className="text-xs text-text-tertiary mt-1">等待 RunningHub 处理...</p>
+            )}
           </div>
-        )}
 
-        {/* Failed state */}
-        {task.status === 'FAILED' && task.error && (
-          <p className="text-xs text-red-400 mt-1">{task.error}</p>
-        )}
-
-        {task.status === 'QUEUEING' && (
-          <p className="text-xs text-text-tertiary mt-1">等待 RunningHub 处理...</p>
-        )}
+          {/* 右侧小窗：多段任务显示「第一段…第N段 + 合成成片」，点击放大播放 */}
+          {task.status === 'FINISHED' && mediaItems.length > 0 && (
+            <div className="shrink-0 w-[236px] rounded-lg border border-border/60 bg-black/20 p-1.5" data-testid="video-task-preview-window">
+              <div className="flex items-center justify-between text-[10px] text-text-tertiary mb-1 px-0.5">
+                <span>视频预览</span>
+                <span>{segmentVideos.length > 0 ? `${segmentVideos.length}段+成片` : `${mediaItems.length}`}</span>
+              </div>
+              <div className={mediaItems.length > 1 ? 'grid grid-cols-5 gap-1' : 'flex justify-center'}>
+                {mediaItems.map((item, idx) => {
+                  const isVid = isVideoUrl(item.url);
+                  const isFinal = segmentVideos.length > 0 && idx === mediaItems.length - 1;
+                  return (
+                    <button
+                      key={`${idx}-${item.url.slice(0, 40)}`}
+                      type="button"
+                      onClick={() => openPreview(idx)}
+                      title={`${item.label}（点击播放）`}
+                      className={`group text-left ${mediaItems.length > 1 ? 'w-full' : 'w-[84px]'}`}
+                    >
+                      <div className={`relative w-full aspect-[3/4] rounded-md overflow-hidden bg-black border ${isFinal ? 'border-pink-400' : 'border-white/10'} group-hover:border-pink-400 transition-colors`}>
+                        {isVid ? (
+                          <video
+                            src={item.url}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-full object-cover pointer-events-none"
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (v.currentTime === 0 && v.duration > 0) {
+                                try { v.currentTime = Math.min(0.01, v.duration); } catch { /* ignore */ }
+                              }
+                            }}
+                          />
+                        ) : (
+                          <img loading="lazy" decoding="async" src={item.url} alt={item.label} className="w-full h-full object-cover" />
+                        )}
+                        <span className="absolute inset-0 flex items-center justify-center text-white/90 text-xs drop-shadow pointer-events-none">▶</span>
+                      </div>
+                      <span className={`block mt-0.5 text-center leading-tight whitespace-nowrap ${isFinal ? 'text-pink-400 font-semibold' : 'text-text-secondary font-medium'} ${mediaItems.length > 1 ? 'text-[10px]' : 'text-[11px]'}`}>
+                        {item.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Lightbox for images/videos */}
-      {isLightboxOpen && previewIndex !== null && (
+      {isLightboxOpen && previewIndex !== null && mediaItems[previewIndex] && (
         <div className="fixed inset-0 z-50 bg-black/95" onClick={closePreview}>
           <div className="absolute top-0 left-0 right-0 flex items-center justify-between p-4 z-10" onClick={(e) => e.stopPropagation()}>
-            <span className="text-sm text-text-secondary">{previewIndex + 1} / {task.images.length}</span>
+            <span className="text-sm text-text-secondary">{mediaItems[previewIndex].label} · {previewIndex + 1} / {mediaItems.length}</span>
             <div className="flex items-center gap-2">
               <button
-                onClick={(e) => { e.stopPropagation(); window.open(task.images[previewIndex], '_blank'); }}
+                onClick={(e) => { e.stopPropagation(); window.open(mediaItems[previewIndex].url, '_blank'); }}
                 className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center text-white hover:bg-white/20 transition-colors"
               >
                 <Download size={18} />
@@ -356,9 +476,9 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
               </button>
             </div>
           </div>
-          {isVideoUrl(task.images[previewIndex]) ? (
+          {isVideoUrl(mediaItems[previewIndex].url) ? (
             <video
-              src={task.images[previewIndex]}
+              src={mediaItems[previewIndex].url}
               controls
               autoPlay
               playsInline
@@ -367,22 +487,22 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
             />
           ) : (
             <img
-              src={task.images[previewIndex]}
+              src={mediaItems[previewIndex].url}
               alt="Full size"
               className="absolute inset-0 w-full h-full object-contain"
               onClick={(e) => e.stopPropagation()}
             />
           )}
-          {task.images.length > 1 && (
+          {mediaItems.length > 1 && (
             <>
               <button
-                onClick={(e) => { e.stopPropagation(); setPreviewIndex((i) => (i !== null ? (i - 1 + task.images.length) % task.images.length : 0)); }}
+                onClick={(e) => { e.stopPropagation(); setPreviewIndex((i) => (i !== null ? (i - 1 + mediaItems.length) % mediaItems.length : 0)); }}
                 className="absolute left-2 top-1/2 -translate-y-1/2 w-14 h-14 rounded-full bg-black/40 flex items-center justify-center text-white hover:bg-black/60 transition-colors text-2xl z-10"
               >
                 ‹
               </button>
               <button
-                onClick={(e) => { e.stopPropagation(); setPreviewIndex((i) => (i !== null ? (i + 1) % task.images.length : 0)); }}
+                onClick={(e) => { e.stopPropagation(); setPreviewIndex((i) => (i !== null ? (i + 1) % mediaItems.length : 0)); }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 w-14 h-14 rounded-full bg-black/40 flex items-center justify-center text-white hover:bg-black/60 transition-colors text-2xl z-10"
               >
                 ›
@@ -425,7 +545,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       );
       const merged = [...external.filter(e => !filtered.some(t => t.id === e.id)), ...filtered];
       console.log(`[VideoTaskList] Restored ${merged.length} tasks (${external.length} external) from localStorage`);
-      return merged;
+      return merged.map(normalizeTaskMedia);
     } catch {
       // ignore
     }
@@ -447,9 +567,6 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   }, [tasks.length]);
 
   const [previewOpen, setPreviewOpen] = useState(false);
-  useEffect(() => {
-    if (tasks.some(t => t.status === 'FINISHED' && t.images.some(isVideoUrl))) setPreviewOpen(true);
-  }, [tasks.length]);
 
   const pollingRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const onErrorRef = useRef(onError);
@@ -511,6 +628,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         images: task.images.filter((u) => !!u && !u.startsWith('data:')),
         coins: task.coins,
         taskId: task.taskId,
+        platformTaskIds: task.platformTaskIds || [],
         nodeInfoList: task.nodeInfoList,
         createdAt: Date.now(),
         workflowId: task.workflowId,
@@ -561,16 +679,24 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       // If a FINISHED task was restored from localStorage but has no images, try to
       // extract them from the task result (blob URLs expire after page refresh).
       // daotai 任务每 30 秒重试一次：后台可能还在写盘，直到拿到视频为止。
-      if (t.status === 'FINISHED' && t.images.length === 0 && t.taskId) {
-        console.log('[VideoTaskList] Restoring images for completed task:', t.id);
-        if (t.engine === 'daotai') {
-          const timer = setInterval(() => {
-            if (imagesExtractedRef.current[t.id]) { clearInterval(timer); return; }
+      if (t.status === 'FINISHED' && t.taskId) {
+        const missingMedia = t.images.length === 0;
+        const missingSegments = t.engine === 'daotai' && !t.segmentsSynced;
+        if (missingMedia || missingSegments) {
+          console.log('[VideoTaskList] Restoring media for completed task:', t.id);
+          if (missingMedia) imagesExtractedRef.current[t.id] = false;
+          if (t.engine === 'daotai') {
+            if (missingMedia) {
+              const timer = setInterval(() => {
+                if (imagesExtractedRef.current[t.id]) { clearInterval(timer); return; }
+                extractImagesForTask(t).catch(() => {});
+              }, 30000);
+              setTimeout(() => clearInterval(timer), 180000);
+            }
             extractImagesForTask(t).catch(() => {});
-          }, 30000);
-          extractImagesForTask(t).catch(() => {});
-        } else {
-          extractImagesForTask(t).catch(() => {});
+          } else if (missingMedia) {
+            extractImagesForTask(t).catch(() => {});
+          }
         }
       }
     });
@@ -590,12 +716,35 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           body: JSON.stringify({ taskId: task.taskId }),
         });
         const data = await resp.json().catch(() => ({}));
-        const url = data.video_url || data.final_url || data.url
-          || data.output?.video_url || data.output?.final_url
-          || (data.videos && data.videos[0])
-          || (data.segments || []).map((s: { url?: string }) => s.url).filter(Boolean)[0];
-        if (url) {
-          setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, status: 'FINISHED', images: [url] } : t));
+        const { finalUrl, segmentVideos } = parseDaotaiVideoPayload(data);
+        const url = finalUrl || segmentVideos[0] || '';
+        if (url || segmentVideos.length > 0) {
+          setTasks((prev) => prev.map((t) => t.id === task.id ? {
+            ...t,
+            status: 'FINISHED',
+            images: finalUrl ? [finalUrl] : segmentVideos,
+            segmentVideos,
+            segmentsSynced: true,
+          } : t));
+          if (url && task.poseId) {
+            addPoseVideo({
+              poseId: task.poseId,
+              poseName: task.poseName,
+              duration: task.poseDuration,
+              url,
+              taskId: task.taskId || undefined,
+              sourceKey: `daotai-${task.taskId || task.id}`,
+            });
+          }
+          if (url && task.themeId) {
+            addThemeVideo({
+              themeId: task.themeId,
+              themeTitle: task.themeTitle,
+              url,
+              taskId: task.taskId || undefined,
+              sourceKey: `daotai-${task.taskId || task.id}`,
+            });
+          }
           console.log(`[VideoTaskList] Restored daotai video for task ${task.id}`);
         } else {
           // 还没落盘/仍在生成：允许下一次继续尝试，并恢复轮询。
@@ -642,6 +791,18 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
 
       if (images.length > 0) {
         setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, images } : t));
+        if (task.themeId) {
+          const videoUrl = images.find((u) => isVideoUrl(u));
+          if (videoUrl) {
+            addThemeVideo({
+              themeId: task.themeId,
+              themeTitle: task.themeTitle,
+              url: videoUrl,
+              taskId: task.taskId || undefined,
+              sourceKey: `official-${task.taskId || task.id}`,
+            });
+          }
+        }
         console.log(`[VideoTaskList] Restored ${images.length} images for task ${task.id}`);
       }
     } catch (err) {
@@ -672,25 +833,52 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         }
         const data = await resp.json();
         // 对齐 RunningHub 后台任务 ID：后端返回平台真实 ID 时替换内部 job.id。
+        // 多段/多路任务会有多个平台任务 ID，全部累计保存（去重、保持顺序）。
         const platId = data.taskId || data.task_id;
-        if (platId && platId !== task.taskId) {
-          setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, taskId: platId } : t)));
-          task = { ...task, taskId: platId };
+        const incomingPids: string[] = Array.isArray(data.platform_task_ids)
+          ? data.platform_task_ids.map((x: unknown) => String(x)).filter(Boolean)
+          : [];
+        const mergedPids = Array.from(new Set([...(task.platformTaskIds || []), ...incomingPids, ...(platId ? [String(platId)] : [])]));
+        if ((platId && platId !== task.taskId) || mergedPids.length !== (task.platformTaskIds || []).length) {
+          setTasks((prev) => prev.map((t) => (t.id === task.id
+            ? { ...t, taskId: platId || t.taskId, platformTaskIds: mergedPids }
+            : t)));
+          task = { ...task, taskId: platId || task.taskId, platformTaskIds: mergedPids };
         }
         if (data.status === 'SUCCESS') {
-          const videoUrl = data.video_url || data.final_url || data.url
-            || data.output?.video_url || data.output?.final_url
-            || (data.videos && data.videos[0])
-            || (data.segments || []).map((s: { url?: string }) => s.url).filter(Boolean)[0] || '';
+          const { finalUrl, segmentVideos } = parseDaotaiVideoPayload(data);
+          const videoUrl = finalUrl || segmentVideos[0] || '';
           const updatedTask: VideoTask = {
             ...task,
             status: 'FINISHED',
             engine: 'daotai',
-            images: videoUrl ? [videoUrl] : [],
+            platformTaskIds: mergedPids,
+            images: finalUrl ? [finalUrl] : segmentVideos,
+            segmentVideos,
+            segmentsSynced: true,
           };
           setTasks((prev) => prev.map((t) => (t.id === task.id ? updatedTask : t)));
           // 写入历史记录，便于 HistoryPage 回溯
           saveToHistoryRef.current(updatedTask);
+          if (videoUrl && task.poseId) {
+            addPoseVideo({
+              poseId: task.poseId,
+              poseName: task.poseName,
+              duration: task.poseDuration,
+              url: videoUrl,
+              taskId: task.taskId || undefined,
+              sourceKey: `daotai-${task.taskId || task.id}`,
+            });
+          }
+          if (videoUrl && task.themeId) {
+            addThemeVideo({
+              themeId: task.themeId,
+              themeTitle: task.themeTitle,
+              url: videoUrl,
+              taskId: task.taskId || undefined,
+              sourceKey: `daotai-${task.taskId || task.id}`,
+            });
+          }
           if (videoUrl) {
             onSuccessRef.current?.('视频生成完成');
             void cacheVideo(videoUrl);
@@ -703,7 +891,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         } else if (data.status === 'FAILED') {
           const msg = data.message || '生成失败';
           setTasks((prev) =>
-            prev.map((t) => (t.id === task.id ? { ...t, status: 'FAILED', error: msg } : t)),
+            prev.map((t) => (t.id === task.id ? { ...t, status: 'FAILED', error: msg, platformTaskIds: mergedPids } : t)),
           );
           window.dispatchEvent(new CustomEvent('nsfwxo:daotai-failed', {
             detail: { prompt: task.prompt, error: msg },
@@ -812,6 +1000,26 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           if (images.length > 0) {
             void Promise.all(images.filter(isVideoUrl).map(cacheVideo));
             onSuccessRef.current?.(`生成完成！${coins ? `消耗 ${coins} 币` : ''}`);
+            const _videoUrl = images.find((u) => isVideoUrl(u));
+            if (_videoUrl && task.poseId) {
+              addPoseVideo({
+                poseId: task.poseId,
+                poseName: task.poseName,
+                duration: task.poseDuration,
+                url: _videoUrl,
+                taskId: task.taskId || undefined,
+                sourceKey: `official-${task.taskId || task.id}`,
+              });
+            }
+            if (_videoUrl && task.themeId) {
+              addThemeVideo({
+                themeId: task.themeId,
+                themeTitle: task.themeTitle,
+                url: _videoUrl,
+                taskId: task.taskId || undefined,
+                sourceKey: `official-${task.taskId || task.id}`,
+              });
+            }
           }
           // Fire onTaskComplete callback with full results (for enhanced prompt, etc.)
           onTaskComplete?.({ task: updatedTask, results: outputs.results ?? [] });
@@ -878,6 +1086,18 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       workflowId,
       engine: 'official',
     };
+    // 姿势预设生成的提示词：提交时绑定姿势，完成后把视频挂回姿势库预览
+    const _pose = getActivePoseForPrompt(prompt);
+    if (_pose) {
+      newTask.poseId = _pose.poseId;
+      newTask.poseName = _pose.poseNameZh;
+      newTask.poseDuration = _pose.duration;
+    }
+    const _theme = getActiveThemeForPrompt(prompt);
+    if (_theme) {
+      newTask.themeId = _theme.themeId;
+      newTask.themeTitle = _theme.themeTitle;
+    }
 
     setTasks((prev) => [newTask, ...prev].slice(0, maxTasks));
     console.log(`[VideoTaskList] handleSubmit: task ${id} added, QUEUEING. Calling runTask with workflow ${workflowId}...`);
@@ -935,6 +1155,18 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       workflowId: String(body.workflow_id || ''),
       engine: 'daotai',
     };
+    // 姿势预设生成的提示词：提交时绑定姿势，完成后把视频挂回姿势库预览
+    const _daotaiPose = getActivePoseForPrompt(prompt);
+    if (_daotaiPose) {
+      newTask.poseId = _daotaiPose.poseId;
+      newTask.poseName = _daotaiPose.poseNameZh;
+      newTask.poseDuration = _daotaiPose.duration;
+    }
+    const _daotaiTheme = getActiveThemeForPrompt(prompt);
+    if (_daotaiTheme) {
+      newTask.themeId = _daotaiTheme.themeId;
+      newTask.themeTitle = _daotaiTheme.themeTitle;
+    }
 
     setTasks((prev) => [newTask, ...prev].slice(0, maxTasks));
     console.log(`[VideoTaskList] handleDaotaiSubmit: task ${id} added, QUEUEING. body keys:`, Object.keys(body));
@@ -1075,6 +1307,14 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   }, [handleSubmitWrapper]);
 
   const hasCompleted = tasks.some((t) => t.status === 'FINISHED' || t.status === 'FAILED');
+  // 顶部视频预览：按任务展开为「第一段…第N段 + 合成成片」，每个可播放/可返回查看
+  const previewItems = tasks.flatMap((t) => (
+    t.status === 'FINISHED'
+      ? buildTaskMediaItems(t)
+        .filter((item) => isVideoUrl(item.url))
+        .map((item, idx) => ({ ...item, key: `${t.id}-${idx}-${item.url}` }))
+      : []
+  ));
 
   return (
     <div className="space-y-3">
@@ -1098,25 +1338,22 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           onClick={() => setPreviewOpen(v => !v)}
           className="w-full flex items-center justify-between text-[11px] font-semibold text-pink-700"
         >
-          <span>视频预览{tasks.length === 0 ? '（暂无任务）' : `（${tasks.filter(t => t.images.some(isVideoUrl)).length}）`}</span>
+          <span>视频预览{previewItems.length === 0 ? '（暂无任务）' : `（${previewItems.length}）`}</span>
           {previewOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
         </button>
         {previewOpen && (
           <div className="grid grid-cols-3 md:grid-cols-6 gap-2 mt-2">
-            {tasks.length === 0 && (
+            {previewItems.length === 0 && (
               <div className="col-span-3 md:col-span-6 py-3 text-center text-[10px] text-pink-400">暂无视频任务</div>
             )}
-            {tasks.map((t) => {
-              const url = t.images.find(isVideoUrl) || '';
+            {previewItems.map((item) => {
+              const isFinal = item.label === '合成成片' || item.label === '成片';
               return (
-                <div key={t.id} className="rounded-lg overflow-hidden border border-pink-100 bg-black/90 aspect-[9/16] flex items-center justify-center">
-                  {url ? (
-                    <CachedVideo src={url} className="w-full h-full object-contain bg-black" />
-                  ) : (
-                    <div className="text-center text-[9px] text-white/60 px-2">
-                      {t.status === 'FINISHED' ? '无视频输出' : t.status === 'FAILED' ? `失败：${t.error || ''}` : '生成中'}
-                    </div>
-                  )}
+                <div key={item.key} className={`relative rounded-lg overflow-hidden border bg-black/90 aspect-[9/16] flex items-center justify-center ${isFinal ? 'border-pink-400' : 'border-pink-100'}`}>
+                  <CachedVideo src={item.url} className="w-full h-full object-contain bg-black" />
+                  <span className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-[10px] font-medium leading-none ${isFinal ? 'bg-pink-500 text-white' : 'bg-black/70 text-white/90'}`}>
+                    {item.label}
+                  </span>
                 </div>
               );
             })}

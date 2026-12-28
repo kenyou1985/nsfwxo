@@ -1160,6 +1160,24 @@ export async function uploadImage(
   throw lastError || new Error('图片上传失败');
 }
 
+/**
+ * 延迟上传辅助：把本地 data URL（压缩后的参考图 / 数字人头像）转成 File 再上传 RunningHub。
+ * 仅在用户真正点击「生成视频」提交任务时调用，选择图片/数字人时不再上传。
+ */
+export async function uploadImageDataUrl(
+  apiKey: string,
+  dataUrl: string,
+  baseName = 'ref',
+  retries = 1,
+): Promise<{ imagePath: string; downloadUrl: string }> {
+  const blob = await (await fetch(dataUrl)).blob();
+  const mime = blob.type || 'image/jpeg';
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  const safeBase = (baseName || 'ref').replace(/[^\w.-]+/g, '_').slice(0, 40) || 'ref';
+  const file = new File([blob], `${safeBase}.${ext}`, { type: mime });
+  return uploadImage(apiKey, file, retries);
+}
+
 export function downloadZip(zipUrl: string, taskId: string) {
   const link = document.createElement('a');
   link.href = zipUrl;

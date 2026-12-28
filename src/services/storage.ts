@@ -4,6 +4,7 @@ import {
   getAllCachedPanelImages,
   deleteCachedStoryboardPanelImages,
   resolveImageRef,
+  resolveImageRefAsync,
   clearUnifiedImageCache,
   getUnifiedStore,
   computeImageHash,
@@ -640,6 +641,21 @@ export function resolvePanelImages(panelImages: Record<number, string[]>): Recor
   return resolved;
 }
 
+/** 异步版本：按需从 IndexedDB 解析 hash 引用，避免冷启动把全部图片载入内存。 */
+export async function resolvePanelImagesAsync(panelImages: Record<number, string[]>): Promise<Record<number, string[]>> {
+  if (!panelImages) return {};
+  const resolved: Record<number, string[]> = {};
+  for (const [idx, refs] of Object.entries(panelImages)) {
+    const images: string[] = [];
+    for (const ref of refs) {
+      const url = await resolveImageRefAsync(ref);
+      if (url) images.push(url);
+    }
+    if (images.length > 0) resolved[Number(idx)] = images;
+  }
+  return resolved;
+}
+
 export function clearStoryboardHistory(): void {
   try { localStorage.removeItem(STORYBOARD_HISTORY_KEY); } catch {}
   // Clear all cached panel images using the unified cache
@@ -702,6 +718,25 @@ export function getFavorites(): FavoriteItem[] {
     const fromCache = resolveImageRef(item.imageRef);
     return { ...item, imageUrl: fromCache ?? '' };
   });
+}
+
+/** 异步读取收藏：未命中内存 LRU 的 hash 引用按需从 IndexedDB 解析。 */
+export async function getFavoritesAsync(): Promise<FavoriteItem[]> {
+  const items = loadHistory<FavoriteItem>(FAVORITES_KEY);
+  const out: FavoriteItem[] = [];
+  for (const item of items) {
+    if (!item.imageRef) {
+      out.push({ ...item, imageUrl: item.imageUrl ?? '' });
+      continue;
+    }
+    if (item.imageRef.startsWith('data:') || item.imageRef.startsWith('blob:') || item.imageRef.startsWith('http')) {
+      out.push({ ...item, imageUrl: item.imageRef });
+      continue;
+    }
+    const fromCache = await resolveImageRefAsync(item.imageRef);
+    out.push({ ...item, imageUrl: fromCache ?? '' });
+  }
+  return out;
 }
 
 export function addFavorite(item: Omit<FavoriteItem, 'id' | 'timestamp'>): boolean {

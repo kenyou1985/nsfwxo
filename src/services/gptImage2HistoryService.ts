@@ -6,7 +6,7 @@
  */
 
 import { getFavorites, addFavorite, removeFavorite } from './storage';
-import { storeImage, resolveImageRef, _ensureSync } from './imageCacheService';
+import { storeImage, resolveImageRefAsync } from './imageCacheService';
 
 console.log('[GptImage2History] module loaded');
 
@@ -85,7 +85,6 @@ export function saveRecord(record: Omit<GptImage2Record, 'id' | 'imageRefs' | 'c
  * 兼容新格式（imageRefs 哈希引用）和旧格式（img_cache_ 直接存储）。
  */
 export async function getCachedImageDataUrls(cacheKey: string, count: number): Promise<string[]> {
-  await _ensureSync();
   console.log('[GptImage2History] getCachedImageDataUrls:', { cacheKey, count });
   const results: string[] = [];
 
@@ -103,7 +102,7 @@ export async function getCachedImageDataUrls(cacheKey: string, count: number): P
         // 降级模式：ref 本身是 data URL
         results.push(ref.replace('FALLBACK:', ''));
       } else {
-        const dataUrl = resolveImageRef(ref);
+        const dataUrl = await resolveImageRefAsync(ref);
         if (dataUrl) {
           results.push(dataUrl);
         } else {

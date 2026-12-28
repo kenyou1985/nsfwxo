@@ -23,10 +23,11 @@ const ThemeLibraryPanel = React.lazy(() => import('../components/ThemeLibraryPan
 import type { ThemeEntry } from '../data/themeLibrary';
 import type { RunningHubModelEntry } from '../services/runninghubModelsService';
 const DaotaiH3Panel = React.lazy(() => import('../components/DaotaiH3Panel').then((m) => ({ default: m.DaotaiH3Panel })));
-import { DAOTAI_WORKFLOWS, getDefaultDaotaiWorkflow, setDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
+import { getDefaultDaotaiWorkflow, setDefaultDaotaiWorkflow } from '../utils/daotaiWorkflow';
 const MiniMaxLongVideoV2Page = React.lazy(() => import('./MiniMaxLongVideoV2Page').then(m => ({ default: m.MiniMaxLongVideoV2Page })));
 import { generateH3Prompt } from '../services/h3PromptService';
-import { resolveImageRef } from '../services/imageCacheService';
+import { resolveImageRefAsync } from '../services/imageCacheService';
+import { setActiveTheme } from '../services/themeVideoStore';
 import { ImageDnaPanel } from '../components/ImageDnaPanel';
 import { enforceEroticDiversity, replaceLastShotEjaculation } from '../utils/h3EroticPostProcess';
 
@@ -1327,6 +1328,7 @@ function MiniMaxH3Panel({
     for (let i = 0; i < themes.length; i++) {
       const theme = themes[i];
       const prompt = (await import('../data/themeLibrary')).主题转视频提示词(theme, duration);
+      setActiveTheme({ themeId: theme.id, themeTitle: theme.title, prompt });
       const nodeList = buildMiniMaxNodeListWithPrompt(prompt);
       const preview = mmImages[0]?.preview || '';
       taskListRef.current?.submitTask(prompt, mmImages[0]?.path, preview, nodeList, WORKFLOW.MINIMAX_H3);
@@ -1868,6 +1870,7 @@ function MiniMaxH3T2VPanel({
     for (let i = 0; i < themes.length; i++) {
       const theme = themes[i];
       const prompt = (await import('../data/themeLibrary')).主题转视频提示词(theme, duration);
+      setActiveTheme({ themeId: theme.id, themeTitle: theme.title, prompt });
       const nodeList = buildNodeListWithPrompt(prompt);
       taskListRef.current?.submitTask(prompt, '', '', nodeList, WORKFLOW.MINIMAX_H3_T2V);
       setThemeBatchProgress({ current: i + 1, total: themes.length });
@@ -2131,8 +2134,14 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
   // Model selector（默认导演台 H3 (det16)）
   const [videoModel, setVideoModel] = useState<VideoModel>('daotai-h3');
   // 导演台工作流切换 + 默认锚定（持久化到 localStorage）
-  const [daotaiWorkflow, setDaotaiWorkflow] = useState<string>(() => getDefaultDaotaiWorkflow());
-  const [defaultDaotaiWorkflow, setDefaultDaotaiWorkflowState] = useState<string>(() => getDefaultDaotaiWorkflow());
+  const [daotaiWorkflow, setDaotaiWorkflow] = useState<string>(() => {
+    const wf = getDefaultDaotaiWorkflow();
+    return (wf === '2137036636148441089' || wf === '2137047039325614081') ? wf : '2137036636148441089';
+  });
+  const [defaultDaotaiWorkflow, setDefaultDaotaiWorkflowState] = useState<string>(() => {
+    const wf = getDefaultDaotaiWorkflow();
+    return (wf === '2137036636148441089' || wf === '2137047039325614081') ? wf : '2137036636148441089';
+  });
 
   // 长视频 v1.1 初始参考图（从历史记录跳转时设置，由 NinfiniteLongVideoPage 一次性消费）
   const [nlInitialImage, setNlInitialImage] = useState<{ path: string; preview: string } | null>(null);
@@ -2437,7 +2446,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
           //      这种情况下完整 payload 存在 IndexedDB（imagePreview 在 IndexedDB 里），
           //      sessionStorage 里只放 imagePath / h3Prompt / targetModel / ref。
           if (parsed.ref) {
-            const jsonStr = resolveImageRef(parsed.ref);
+            const jsonStr = await resolveImageRefAsync(parsed.ref);
             if (jsonStr) {
               const fromIdb = JSON.parse(jsonStr);
               h3ImgPath = fromIdb.imagePath || parsed.imagePath || '';
@@ -2493,7 +2502,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
           let batchH3Prompt = '';
           let batchTargetModel = '';
           if (sessionEntry.ref) {
-            const jsonStr = resolveImageRef(sessionEntry.ref);
+            const jsonStr = await resolveImageRefAsync(sessionEntry.ref);
             if (!jsonStr) {
               throw new Error('IndexedDB 中找不到批量跳转数据，可能缓存已被清理。请返回上一页面重新生成。');
             }
@@ -2515,11 +2524,11 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
             // 从 unified cache (IndexedDB) 把 data URL 取回，否则 <img> 拿到的是
             // cacheKey 字符串（破裂图标）。
             // path 仍是 server URL（用于 RunningHub API），不需 resolve。
-            const resolvedImages = batchImages.map((img: { idx: number; path: string; preview: string }) => ({
-              idx: img.idx,
-              path: img.path,
-              preview: resolveImageRef(img.preview) || img.preview,
-            }));
+            const resolvedImages = [];
+            for (const img of batchImages as Array<{ idx: number; path: string; preview: string }>) {
+              const resolvedPreview = (await resolveImageRefAsync(img.preview)) || img.preview;
+              resolvedImages.push({ idx: img.idx, path: img.path, preview: resolvedPreview });
+            }
             setNlInitialImages(resolvedImages);
             // 同时设置 slot 0 的图片（向后兼容）
             setNlInitialImage({ path: resolvedImages[0].path, preview: resolvedImages[0].preview });
@@ -2964,65 +2973,19 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
         maxTasks={10}
       />
 
-      {/* 视频模型选择器 */}
-      <div className="rounded-xl bg-bg-surface border border-border p-4">
-        <div className="flex items-center gap-3">
-          <span className="text-sm font-medium text-text-primary flex items-center gap-2">
-            <Layers size={16} className="text-primary" />
-            视频模型
-          </span>
-          <div className="flex bg-bg-elevated rounded-xl p-1">
-            <button
-              onClick={() => setVideoModel('daotai-h3')}
-              className={`px-4 py-2 rounded-lg text-xs font-medium transition-all ${
-                videoModel === 'daotai-h3'
-                  ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-sm'
-                  : 'text-text-secondary hover:text-text-primary'
-              }`}
-            >
-              导演台 H3 (det16)
-            </button>
-            <button
-              onClick={() => setVideoModel('minimaxlongv2')}
-              className={`px-4 py-2 rounded-lg text-xs font-medium transition-all ${
-                videoModel === 'minimaxlongv2'
-                  ? 'bg-gradient-to-r from-cyan-500 to-blue-500 text-white shadow-sm'
-                  : 'text-text-secondary hover:text-text-primary'
-              }`}
-            >
-              MiniMax 长视频 V2
-            </button>
-          </div>
-        </div>
-        {videoModel === 'daotai-h3' && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            {DAOTAI_WORKFLOWS.map(w => (
-              <button
-                key={w.id}
-                onClick={() => setDaotaiWorkflow(w.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs border transition-all ${
-                  daotaiWorkflow === w.id
-                    ? 'border-fuchsia-500 bg-fuchsia-500/10 text-fuchsia-600'
-                    : 'border-border text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                {w.label}
-                {defaultDaotaiWorkflow === w.id && <span className="ml-1 text-[10px]">默认</span>}
-              </button>
-            ))}
-            <button
-              onClick={() => { setDefaultDaotaiWorkflowState(daotaiWorkflow); setDefaultDaotaiWorkflow(daotaiWorkflow as any); onSuccess?.('已设为默认导演台工作流'); }}
-              className="px-3 py-1.5 rounded-lg text-xs border border-amber-400 text-amber-600 hover:bg-amber-500/10"
-            >★ 设为默认</button>
-            <span className="text-[11px] text-text-secondary">所有导演台生视频任务将使用默认工作流</span>
-          </div>
-        )}
-      </div>
-
       {/* 导演台 H3 (det16) — 本地 /api/daotai，任务挂载顶部任务列表 */}
       {videoModel === 'daotai-h3' && (
         <React.Suspense fallback={<div className="p-6 text-xs text-text-tertiary">导演台加载中…</div>}><DaotaiH3Panel
           workflowId={daotaiWorkflow}
+          onWorkflowChange={(id) => setDaotaiWorkflow(id)}
+          defaultWorkflowId={defaultDaotaiWorkflow}
+          onSetDefaultWorkflow={(id) => {
+            const next = (id === '2137036636148441089' || id === '2137047039325614081') ? id : '2137036636148441089';
+            setDaotaiWorkflow(next);
+            setDefaultDaotaiWorkflowState(next);
+            setDefaultDaotaiWorkflow(next as any);
+            onSuccess?.('已设为默认生视频模型');
+          }}
           apiKey={apiKey}
           onError={onError}
           onSuccess={onSuccess}

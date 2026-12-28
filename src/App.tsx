@@ -59,10 +59,24 @@ function App() {
   // and move legacy localStorage img_cache_* base64 entries into IndexedDB.
   useEffect(() => {
     const result = migrateLegacyStorageData();
-    void migrateLegacyImageCache();
     if (result.favoritesCleaned > 0 || result.storyboardsCleaned > 0) {
       console.log('[App] Legacy storage migration complete:', result);
     }
+    // 延迟到首屏空闲再迁移旧版图片缓存，避免启动阶段占用主线程与内存
+    const w = window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number };
+    let timer: number | undefined;
+    let idleId: number | undefined;
+    const run = () => { void migrateLegacyImageCache(); };
+    if (typeof w.requestIdleCallback === 'function') {
+      idleId = w.requestIdleCallback(run, { timeout: 4000 });
+    } else {
+      timer = window.setTimeout(run, 2500);
+    }
+    return () => {
+      const wc = window as unknown as { cancelIdleCallback?: (id: number) => void };
+      if (idleId !== undefined && typeof wc.cancelIdleCallback === 'function') wc.cancelIdleCallback(idleId);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, []);
 
   // Read history_img2edit from sessionStorage when navigating to img2img tab

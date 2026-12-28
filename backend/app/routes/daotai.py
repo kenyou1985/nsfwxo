@@ -295,7 +295,7 @@ async def submit_video(request: Request):
         'workflow_id': _wfid, 'api_key': key,
         'mode': 'global', 'global_prompt': prompt,
         'shots_per_seg': shots_per_seg,
-        'duration': int(body.get('duration') or 15),
+        'duration': int(body.get('duration') or (_wfmeta.get('seg_duration') or 15)),
         'resolution': _res,
         'instance': body.get('instance') or 'plus',
         'aspect_ratio': _ar,
@@ -487,13 +487,52 @@ def _query_scan_run_dir(request: Request, tid: str, run_dir: str, api_key: str =
         _bad_chain = any(_m in _joblog for _m in (
             '单链成片未达标', '多路成片未达标', '不记为成功'))
         # Pika 链式缺段：按用户要求最佳努力把已返回段拼成最终成片返回 SUCCESS（带 partial 标记）。
+        # 2026-12-26：运行中某段卡 804/WS 502 时 job.log 里未必出现“缺段”字样，
+        # 用 platform_task_ids.txt 的总段数 vs 已落盘 pika_seg_*.mp4 判定缺段。
         _pika_partial = any(m in _joblog for m in ('Pika 链式失败', 'Pika 链式缺段', '段未完成'))
+        _tid_total = 0
+        _have_idx = set()
+        try:
+            _tid_total = len([x for x in open(os.path.join(run_dir, 'platform_task_ids.txt'), 'r', encoding='utf-8').read().split() if x.strip()])
+            _have_idx = {int(m.group(1)) for _fn2 in os.listdir(run_dir)
+                         for m in [re.search(r'pika_seg_(\d+)\.mp4$', _fn2)]
+                         if m and os.path.getsize(os.path.join(run_dir, _fn2)) > 100000}
+        except Exception:
+            pass
+        _pika_incomplete = bool(_tid_total >= 2 and _have_idx and len(_have_idx) < _tid_total)
+        _pika_all_ready = bool(_tid_total >= 2 and _have_idx and len(_have_idx) >= _tid_total)
+        if _pika_incomplete and not _pika_partial:
+            # 容器重启/内存 Job 丢失时也走同一套等待策略：从任务开始时间算，
+            # PIKA_SEG_WAIT_TIMEOUT（默认 600s）内持续返回 PROCESSING，等其余段落盘；
+            # 只有真到超时上限才用已有段最佳努力合成部分成片。
+            _start_ts = None
+            for _sfn in ('prompt.txt', 'platform_task_ids.txt'):
+                try:
+                    _mt = os.path.getmtime(os.path.join(run_dir, _sfn))
+                    if _start_ts is None or _mt < _start_ts:
+                        _start_ts = _mt
+                except OSError:
+                    pass
+            if _start_ts is None:
+                try:
+                    _start_ts = os.path.getmtime(run_dir)
+                except OSError:
+                    _start_ts = time.time()
+            try:
+                _wait_limit = max(60.0, float(os.environ.get('PIKA_SEG_WAIT_TIMEOUT', '600') or 600))
+            except Exception:
+                _wait_limit = 600.0
+            if time.time() - _start_ts < _wait_limit:
+                return {'status': 'PROCESSING', 'taskId': tid,
+                        'message': '已保存 %d/%d 段，继续等待其余分段完成后合成最终成片'
+                                   % (len(_have_idx), _tid_total)}
+            _pika_partial = True
         _partial_meta = None
-        if _pika_partial:
+        if _pika_partial or _pika_all_ready:
             _out, _missing = _pika_partial_merge(run_dir, None)
             if _out:
                 _partial_meta = {'missing': _missing}
-            else:
+            elif _pika_partial:
                 _reason = ''
                 for _ln in reversed(_joblog.splitlines()):
                     if ('段未完成' in _ln) or ('缺段' in _ln) or ('无产物' in _ln) or ('段' in _ln and '失败' in _ln):
@@ -610,6 +649,46 @@ async def query_task(request: Request):
             if not ent:
                 ent = {'kind': 'video', 'job_id': _alias_jid}
     if not ent:
+        # 进程重启后内存表丢失（旧版本未持久化视频任务）：先按目录名，再按 run_dir/job_id.txt 反查，
+        # 磁盘还在就从产物推导状态，避免前端永远停在"生成中"。
+        _rd_disk = os.path.join(rh.VIDEOS_DIR, tid)
+        if os.path.isdir(_rd_disk):
+            return _query_scan_run_dir(request, tid, _rd_disk, '')
+        try:
+            _cands = sorted(
+                (os.path.join(rh.VIDEOS_DIR, x) for x in os.listdir(rh.VIDEOS_DIR)),
+                key=os.path.getmtime, reverse=True)[:60]
+        except Exception:
+            _cands = []
+        for _rd in _cands:
+            try:
+                _jp = os.path.join(_rd, 'job_id.txt')
+                if os.path.isfile(_jp) and open(_jp, encoding='utf-8').read().strip() == tid:
+                    return _query_scan_run_dir(request, tid, _rd, '')
+            except Exception:
+                continue
+        # 图片任务：内存表丢失但日志还在 → 按日志里的产物目录恢复本地图片；
+        # 没有落盘图片则明确返回 FAILED（而不是 unknown taskId），避免前端永远转圈。
+        try:
+            _ilp = os.path.join(rh.IMG_LOGS_DIR, tid + '.log')
+            if os.path.isfile(_ilp):
+                _ilog = open(_ilp, encoding='utf-8', errors='ignore').read()
+                _md = re.search(r'图片产物目录:\s*web/image/([^/\s]+)/?', _ilog)
+                _imgs = []
+                if _md:
+                    _idir = os.path.join(rh.IMAGES_DIR, _md.group(1))
+                    if os.path.isdir(_idir):
+                        _imgs = sorted('/' + os.path.relpath(os.path.join(_idir, f), rh.WEB_ROOT).replace(os.sep, '/')
+                                       for f in os.listdir(_idir)
+                                       if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and '_thumb.' not in f)
+                if _imgs:
+                    _urls = [_absolute_url(request, _img_media_url(u)) for u in _imgs]
+                    return {'status': 'SUCCESS', 'images': _urls, 'thumbs': _urls,
+                            'output': {'images': _urls, 'thumbs': _urls}}
+                return {'status': 'FAILED',
+                        'message': '图片任务未取回产物（任务已结束或服务重启前 WS 抓图失败），请重新生成'}
+        except Exception:
+            pass
         return {'status': 'FAILED', 'message': 'unknown taskId: ' + tid}
     if ent['kind'] == 'image':
         try:
@@ -695,13 +774,23 @@ async def query_task(request: Request):
         _segments = []
         _videos = []
         for _k, _v in (snap.get('segments') or {}).items():
-            _su = _v.get('url') if isinstance(_v, dict) else None
-            if _su:
-                _su = _absolute_url(request, _su)
-                _videos.append(_su)
-                _segments.append({'index': int(_k) if str(_k).isdigit() else _k,
-                                  'url': _su, 'file': _v.get('file'),
-                                  'status': _v.get('status')})
+            if not isinstance(_v, dict):
+                continue
+            # snapshot 里保存的可能是 /media/<run>/seg.mp4（漏了 /api/daotai 前缀），
+            # 浏览器直接打开会 404，导致分段缩略图黑屏、只有最终成片能播。
+            # 统一按 run_dir + 文件名重建 /api/daotai/media/... 地址。
+            _raw = str(_v.get('url') or '')
+            _sf = str(_v.get('file') or '').replace('\\', '/').split('?')[0]
+            if not _sf and _raw:
+                _sf = urllib.parse.unquote(urllib.parse.urlparse(_raw).path.rsplit('/', 1)[-1])
+            _sf = os.path.basename(_sf) if _sf else ''
+            if not _sf:
+                continue
+            _su = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_sf)}')
+            _videos.append(_su)
+            _segments.append({'index': int(_k) if str(_k).isdigit() else _k,
+                              'url': _su, 'file': _sf,
+                              'status': _v.get('status')})
         # 路由级视频也作为段产物返回（部分工作流只落 route_*.mp4）
         try:
             import glob as _glob
@@ -711,9 +800,22 @@ async def query_task(request: Request):
             # Pika 链式（8 段×15s）的每段结果也返回给前端做分段预览/历史。
             for _rp in sorted(_glob.glob(os.path.join(job.run_dir, 'pika_seg_*.mp4'))):
                 if os.path.getsize(_rp) > 1024:
-                    _videos.append(_absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(os.path.basename(_rp))}'))
+                    _sf = os.path.basename(_rp)
+                    _su = _absolute_url(request, f'/api/daotai/media/{_dir}/{urllib.parse.quote(_sf)}')
+                    _videos.append(_su)
+                    if not any(isinstance(s, dict) and s.get('file') == _sf for s in _segments):
+                        _m = re.search(r'(\d+)', _sf)
+                        _segments.append({'index': int(_m.group(1)) if _m else len(_segments) + 1,
+                                          'url': _su, 'file': _sf, 'status': 'success'})
         except Exception:
             pass
+        def _seg_sort_key(s):
+            idx = s.get('index') if isinstance(s, dict) else 0
+            try:
+                return (0, int(idx))
+            except Exception:
+                return (1, str(idx))
+        _segments.sort(key=_seg_sort_key)
         # 去重，保持顺序
         _videos = list(dict.fromkeys(_videos))
         _out = {'status': 'SUCCESS', 'video_url': u, 'final_url': u,
@@ -722,8 +824,30 @@ async def query_task(request: Request):
                 'output': {'video_url': u, 'final_url': u, 'videos': _videos, 'segments': _segments},
                 'url': u}
         _marker = _read_pika_partial_marker(job.run_dir) if job.run_dir else None
-        if snap.get('partial') or _marker:
-            _missing = snap.get('missing_segments') or (_marker.get('missing') if _marker else []) or []
+        _missing = list(snap.get('missing_segments') or [])
+        _is_partial = bool(snap.get('partial'))
+        if not _is_partial and _marker:
+            # 旧版本留下的缺段标记可能已经过期（缺的段后来补落盘了）：只认仍真实缺失的段。
+            _still_missing = []
+            for _x in (_marker.get('missing') or []):
+                try:
+                    _xi = int(_x)
+                    _xp = os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % _xi)
+                    if not (os.path.exists(_xp) and os.path.getsize(_xp) > 100000):
+                        _still_missing.append(_xi)
+                except Exception:
+                    _still_missing.append(_x)
+            if _still_missing:
+                _is_partial = True
+                _missing = _still_missing
+            else:
+                try:
+                    os.remove(os.path.join(job.run_dir, 'pika_partial_ok.txt'))
+                except OSError:
+                    pass
+        if _is_partial:
+            if not _missing and _marker:
+                _missing = list(_marker.get('missing') or [])
             _out['partial'] = True
             _out['missing_segments'] = list(_missing)
             _out['message'] = ('部分分段未返回到本地（缺段 %s），已用已完成分段最佳努力合成最终成片'
@@ -761,6 +885,26 @@ async def query_task(request: Request):
             pass
         return {'status': 'FAILED', 'message': '视频合成失败：最终视频未生成（段视频已落盘，可走 bind-local-video 兜底）'}
     if stt in ('failed', 'stopped'):
+        # 2026-12-27：缺段成片可能已由回收线程写到 run_dir/最终视频.mp4，但内存 job 仍是 failed/
+        # final_url 为空。只要磁盘上已有成片就直接按成功（有缺段则 partial）返回，不能让旧报错盖住成片。
+        _disk_final = os.path.join(job.run_dir, '最终视频.mp4') if job.run_dir else ''
+        try:
+            _disk_final_ok = bool(_disk_final and os.path.isfile(_disk_final)
+                                  and os.path.getsize(_disk_final) > 1024 * 1024)
+        except OSError:
+            _disk_final_ok = False
+        if _disk_final_ok:
+            if not job.final_url:
+                job.final_path = _disk_final
+                job.final_url = '/media/%s/最终视频.mp4' % os.path.basename(job.run_dir)
+            _disk_missing = [int(x) if str(x).isdigit() else x for x in (_seg_incomplete or [])]
+            job.partial = bool(_disk_missing)
+            job.missing_segments = list(_disk_missing)
+            try:
+                job.set_status('finished')
+            except Exception:
+                pass
+            return _pika_partial_success(_disk_final, _disk_missing)
         # 成片已存在却误报失败 → 直接恢复成功
         _fu = snap.get('final_url')
         if _fu:
@@ -828,6 +972,10 @@ async def query_task(request: Request):
             _resp['segments'] = _segs
             _resp['message'] = '%s | 兜底：已返回 %d 段分段视频（多段合成失败时仍可单独播放/下载）' % (_msg, len(_segs))
         return _resp
+    # 2026-12-26：运行中绝不因为“先落库了几段”就提前合成并返回成片。
+    # 统一由 _run_pika_chain 的 _finish_one 等待全部分段（或单段轮询到超时）后，
+    # 才一次性合成最终成片并把 job 标为 finished。查询端只需要持续返回 PROCESSING，
+    # 前端会继续轮询，直到拿到完整成片（或少量真实缺段时的最佳努力成片）。
     return _with_ids({'status': 'PROCESSING', 'taskId': tid})
 
 
@@ -889,6 +1037,201 @@ async def video_logs(request: Request):
         'status': job.status,
         'logs': list(job.logs or [])[-200:],
         'runDir': os.path.basename(job.run_dir) if job.run_dir else '',
+    }
+
+
+def _tail_lines(path, n=200):
+    """读取文本文件尾部最多 n 行（任务日志文件可能较大）。"""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+        return [x.rstrip('\n') for x in lines[-n:]]
+    except Exception:
+        return []
+
+
+def _read_platform_ids_from_run_dir(run_dir):
+    p = os.path.join(run_dir or '', 'platform_task_ids.txt')
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            return [x.strip() for x in f if x.strip()]
+    except Exception:
+        return []
+
+
+def _derive_video_status_from_disk(run_dir, logs):
+    """进程重启后 JOBS 丢失时，从磁盘产物推导状态，供日志面板实时显示。"""
+    try:
+        for name in ('最终视频.mp4', 'final.mp4', 'output.mp4'):
+            fp = os.path.join(run_dir, name)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 1000:
+                return 'finished'
+    except Exception:
+        pass
+    text = '\n'.join(logs[-120:])
+    if ('Pika 链式失败' in text or '任务失败' in text or '失败(免扣费)' in text
+            or '最终合成失败' in text or '视频任务失败' in text):
+        return 'failed'
+    if '已取消' in text and ('stop_flag' in text or '取消任务' in text):
+        return 'cancelled'
+    return 'running'
+
+
+@router.post('/task-log')
+async def task_log(request: Request):
+    """统一任务日志轮询接口（图片 + 视频）。
+
+    body: {taskId}（可用内部 job.id 或 RunningHub 平台任务 ID，别名自动解析）
+    返回: {ok, taskId(平台ID), internalJobId, platform_task_ids, status, logs, runDir, updatedAt, progress}
+    日志与 taskId 均与 RunningHub 后台一致；前端断网/后端重启后可继续轮询恢复。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return {'ok': False, 'status': 'unknown', 'logs': [], 'error': 'bad json'}
+    tid = str(body.get('taskId') or body.get('task_id') or '')
+    if not tid:
+        return {'ok': False, 'status': 'unknown', 'logs': [], 'error': 'taskId required'}
+
+    ent = rh.RH_OPENAPI.get(tid)
+    jid = ''
+    _img_logs_probe = rh.read_img_logs(tid) if hasattr(rh, 'read_img_logs') else list(rh.IMG_LOGS.get(tid, []) or [])
+    if (isinstance(ent, dict) and ent.get('kind') == 'image') or _img_logs_probe:
+        logs = _img_logs_probe
+        joined = '\n'.join(logs[-120:])
+        status = 'running'
+        if '[watch] 结束' in joined:
+            status = 'failed' if 'status=failed' in joined.split('[watch] 结束')[-1][:100] else 'finished'
+        elif logs and any(('失败' in x and '自动重试' not in x) for x in logs[-8:]):
+            status = 'failed'
+        _idir = rh.IMG_DIRS.get(tid, '')
+        return {
+            'ok': True, 'taskId': tid, 'internalJobId': tid,
+            'platform_task_ids': [tid], 'status': status,
+            'logs': logs[-200:], 'runDir': os.path.basename(_idir) if _idir else '',
+            'updatedAt': time.time(), 'kind': 'image',
+        }
+    if isinstance(ent, dict) and ent.get('kind') == 'video':
+        jid = str(ent.get('job_id') or '')
+    if not jid and tid in rh.RH_OPENALIAS:
+        jid = str(rh.RH_OPENALIAS.get(tid) or '')
+        if not ent:
+            ent = rh.RH_OPENAPI.get(jid)
+    if not jid and tid in rh.JOBS:
+        jid = tid
+
+    run_dir = (ent or {}).get('run_dir') if isinstance(ent, dict) else ''
+    if run_dir and not os.path.isdir(run_dir):
+        run_dir = ''
+    if not run_dir:
+        cand = [os.path.join(rh.VIDEOS_DIR, jid)] if jid else []
+        cand.append(os.path.join(rh.VIDEOS_DIR, tid))
+        for _rd in cand:
+            if _rd and os.path.isdir(_rd):
+                run_dir = _rd
+                break
+    if not run_dir or not jid:
+        # 扫描最近任务目录按 job_id.txt / platform_task_ids.txt 反查（平台重启后仍可查）
+        try:
+            _dirs = sorted(
+                (os.path.join(rh.VIDEOS_DIR, x) for x in os.listdir(rh.VIDEOS_DIR)),
+                key=os.path.getmtime, reverse=True)[:160]
+        except Exception:
+            _dirs = []
+        for _rd in _dirs:
+            if not os.path.isdir(_rd):
+                continue
+            try:
+                _jp = os.path.join(_rd, 'job_id.txt')
+                _jid_disk = open(_jp, encoding='utf-8').read().strip() if os.path.isfile(_jp) else ''
+            except Exception:
+                _jid_disk = ''
+            if not jid and tid in (_jid_disk, os.path.basename(_rd)):
+                jid = _jid_disk or os.path.basename(_rd)
+                run_dir = _rd
+                break
+            if tid in _read_platform_ids_from_run_dir(_rd):
+                run_dir = _rd
+                jid = jid or _jid_disk or os.path.basename(_rd)
+                break
+            if jid and tid in (_jid_disk, os.path.basename(_rd)):
+                run_dir = _rd
+                break
+
+    job = rh.JOBS.get(jid) if jid else None
+    if not job and run_dir:
+        job = rh.JOBS.get(os.path.basename(run_dir))
+        if job and not jid:
+            jid = getattr(job, 'id', os.path.basename(run_dir))
+
+    if not job and not run_dir:
+        return {'ok': False, 'taskId': tid, 'status': 'unknown', 'logs': [],
+                'error': '未找到该任务的日志记录（任务可能由旧版本提交，未落盘）'}
+
+    pids = []
+    if job is not None:
+        try:
+            pids = [str(x) for x in (getattr(job, 'platform_task_ids', None) or [])]
+        except Exception:
+            pids = []
+    if not pids and run_dir:
+        pids = _read_platform_ids_from_run_dir(run_dir)
+    logs = []
+    if job is not None:
+        logs = [str(x) for x in (getattr(job, 'logs', None) or [])]
+    disk_logs = _tail_lines(os.path.join(run_dir, 'job.log')) if run_dir else []
+    if disk_logs:
+        if not logs:
+            logs = disk_logs
+        else:
+            # job.log 包含完整持久化日志；两者以较长/较新为准，避免重复
+            if len(disk_logs[-200:]) > len(logs[-200:]):
+                logs = disk_logs
+    logs = logs[-200:]
+
+    status = str(getattr(job, 'status', '') or '') if job is not None else ''
+    if not status:
+        status = _derive_video_status_from_disk(run_dir, logs) if run_dir else 'unknown'
+
+    progress = None
+    try:
+        segs = getattr(job, 'segments', None) or {} if job is not None else {}
+        done_idx = set()
+        total = len(segs) if segs else 0
+        if job is not None and segs:
+            for k, v in segs.items():
+                if isinstance(v, dict) and v.get('status') in ('done', 'success'):
+                    try:
+                        done_idx.add(int(k))
+                    except Exception:
+                        pass
+        # 重启恢复的任务 JOBS.segments 可能为空：用已落盘分段文件 + 平台任务 ID 数推断。
+        if run_dir:
+            import glob as _g
+            for _pat, _pref in (('pika_seg_*.mp4', 'pika_seg_'), ('seg_*.mp4', 'seg_')):
+                for _fp in _g.glob(os.path.join(run_dir, _pat)):
+                    _m = re.search(r'(\d+)\.mp4$', os.path.basename(_fp))
+                    if _m and os.path.getsize(_fp) > 100000:
+                        done_idx.add(int(_m.group(1)))
+        total = max(total, len(pids), max(done_idx) if done_idx else 0)
+        if total > 0:
+            progress = {'done': min(len(done_idx), total), 'total': total}
+    except Exception:
+        progress = None
+
+    platform_id = pids[0] if pids else tid
+    return {
+        'ok': True,
+        'taskId': platform_id,
+        'queriedTaskId': tid,
+        'internalJobId': jid or (os.path.basename(run_dir) if run_dir else ''),
+        'platform_task_ids': pids,
+        'status': status,
+        'logs': logs,
+        'runDir': os.path.basename(run_dir) if run_dir else '',
+        'updatedAt': time.time(),
+        'kind': 'video',
+        'progress': progress,
     }
 
 
@@ -1277,6 +1620,14 @@ async def submit_image(request: Request):
         return JSONResponse(status_code=500, content={'error': _err, 'kind': 'backend_error', 'trace': _tb.format_exc()[-500:]})
     rh.RH_OPENAPI[str(tid)] = {'kind': 'image', 'api_key': key, 'task_id': str(tid)}
     rh.RH_OPENAPI_LIVE[str(tid)] = True
+    try:
+        rh.save_img_logs(str(tid), logs if isinstance(logs, (list, tuple)) else ([str(logs)] if logs else []))
+    except Exception:
+        pass
+    try:
+        rh._save_state()
+    except Exception:
+        pass
     threading.Thread(target=rh.img_watch_guarded, args=(str(tid), key, str(body.get('api_tier') or '').lower() == 'consumer'), daemon=True).start()
     return {
         'taskId': str(tid), 'task_id': str(tid),

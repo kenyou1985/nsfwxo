@@ -11,9 +11,13 @@ export interface GirlfriendPreset {
   isCustom: boolean;
   /** 数字人性别，用于按男/女分类 */
   gender: 'female' | 'male';
+  /** 地区分类（日本 / 欧美），用于演员预设筛选 */
+  region?: 'jp' | 'west';
 }
 
-export const DEFAULT_GIRLFRIEND_PRESETS: GirlfriendPreset[] = [
+import { AV_STAR_PRESETS } from './avStarPresets';
+
+const BASE_GIRLFRIEND_PRESETS: GirlfriendPreset[] = [
   {
     id: 'yuki',
     name: 'Yuki',
@@ -436,6 +440,12 @@ export const DEFAULT_GIRLFRIEND_PRESETS: GirlfriendPreset[] = [
     isCustom: false,
     gender: 'female',
   },
+];
+
+// 140 位热门 AV 演员预设（100 日本女优 + 20 欧美女优 + 10 日本男优 + 10 欧美男优）
+export const DEFAULT_GIRLFRIEND_PRESETS: GirlfriendPreset[] = [
+  ...BASE_GIRLFRIEND_PRESETS,
+  ...AV_STAR_PRESETS,
 ];
 
 // ─── Default anchor selection ────────────────────────────────────────────────

@@ -95,6 +95,8 @@ function isDoublePenetrationText(text: string): boolean {
 export function applyPovVisualUpgrade(input: string, options: PovUpgradeOptions = {}): string {
   const src = String(input ?? '');
   if (!src.trim()) return src;
+  // 双插强制主题的逐镜机位、POV归属、角色分配和插入形态已精确写死；通用 POV 补全层不得再改写。
+  if (src.includes('[H3_DUAL_GANG_STAGE_V2]')) return src;
   const lines = src.split('\n');
   const shotLines: number[] = [];
   lines.forEach((line, idx) => {
