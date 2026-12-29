@@ -36,8 +36,8 @@ const SECTION_ORDER = [
   'speaker_mapping',
 ];
 
-const SEX_RE = /\b(?:thrust\w*|penetrat\w*|oral|blowjob|deepthroat|fuck\w*|pound\w*|insert\w*|creampie|cock|pussy|missionary|cowgirl|doggy)\b/i;
-const STRONG_SEX_RE = /\b(?:thrust\w*|penetrat\w*|blowjob|deepthroat|fuck\w*|pound\w*|creampie|cock|pussy|missionary|cowgirl|doggy)\b/i;
+const SEX_RE = /\b(?:thrust\w*|penetrat\w*|oral|blowjob|deepthroat|fellatio|fuck\w*|pound\w*|insert\w*|creampie|cock|pussy|missionary|cowgirl|doggy|pile[- ]?driver|reverse cowgirl|sixty[- ]nine|69|penis|vagina|vulva|clitoris|semen|ejaculat\w*|shaft|sucks?|licks?)\b/i;
+const STRONG_SEX_RE = /\b(?:thrust\w*|penetrat\w*|oral|blowjob|deepthroat|fellatio|fuck\w*|pound\w*|insert\w*|creampie|cock|penis|vagina|vulva|clitoris|semen|ejaculat\w*|shaft|pussy|missionary|cowgirl|doggy|pile[- ]?driver|reverse cowgirl|sixty[- ]nine|69|sucks?|licks?)\b/i;
 const STRIP_RE = /\b(?:strips? the last garment|completely nude|fully nude|no clothing remains)\b/i;
 const DRESS_RE = /\b(?:still clothed|shirt (?:still )?on|skirt (?:still )?on|still dressed|clothed at the waist)\b/i;
 const ORPHAN_TAIL_RE = /\b(?:begs?|warns?|pleads?|says?|answers?|commands?|orders?|snaps?|snarls?|hisses?|whispers?|murmurs?|mutters?|voice|tone|bargain\w*|strips her dignity)\b/i;

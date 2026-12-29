@@ -2311,6 +2311,34 @@ WS_SEG = {}
 WS_LOCK = threading.Lock()
 WS_DOWNLOADING = set()   # 主/备 WS 同时收到同一出片事件时，只允许一个线程写 seg_N.mp4
 USER_ID = None
+# 2026-12-29 WS 稳定性：平台偶发 403 握手拒绝 → 指数退避、握手排队、采用 outputs 804 刷新后的 URL、收尾停线程
+# 2026-12-29 WS 稳定性 v2：平台对同账号并发 WS 有上限（实测单批 8 条同时在线正常，
+# 两批重叠时旧批 8 条 + 新批 2 条 = 10 条后，第 11 条握手起 nginx 直接 403，且该任务之后
+# 换任何新 netWssUrl 都一直 403）。所以关键不是失败后猛重试，而是别把并发连接数撞过上限：
+#   ① 全局「存活连接」信号量排队（默认 6 条，可 env PIKA_WS_MAX_LIVE 调）；
+#   ② 全局握手节流（两次握手之间至少 PIKA_WS_HANDSHAKE_GAP 秒，默认 0.6s）；
+#   ③ 退避只认连续失败次数（403 起 2s、其他 1s，翻倍封顶 60s，带 0~35% 抖动），
+#      outputs 804 刷新 netWssUrl 不再清零退避、也不打断退避睡眠；只有真正连上才清零；
+#   ④ 日志限频：失败前 3 次逐条、之后每 10 次一条；地址刷新每任务 60s 最多一条。
+WS_URLS = {}        # task_id -> 最新 netWssUrl（outputs 804 刷新，静默更新，不打断退避）
+WS_WAKE = {}        # task_id -> threading.Event（仅 stop_ws 唤醒）
+WS_STOP = set()     # task_id 集合：取片收尾后通知 WS 线程退出，避免继续重连刷日志
+WS_REFRESH_LOGS = {}  # task_id -> [刷新次数, 上次打印时间]
+PIKA_WS_BACKUP = os.environ.get('PIKA_WS_BACKUP', '0') == '1'   # 默认关掉主+备双连接（16→8 条 WS）
+def _ws_env_int(name, default):
+    try:
+        return max(1, int(os.environ.get(name, str(default)) or str(default)))
+    except Exception:
+        return default
+PIKA_WS_MAX_LIVE = _ws_env_int('PIKA_WS_MAX_LIVE', 6)      # 同时存活的 WS 连接上限（超出的段排队等名额）
+try:
+    PIKA_WS_HANDSHAKE_GAP = max(0.0, float(os.environ.get('PIKA_WS_HANDSHAKE_GAP', '0.6') or '0.6'))
+except Exception:
+    PIKA_WS_HANDSHAKE_GAP = 0.6
+WS_LIVE_GATE = threading.BoundedSemaphore(PIKA_WS_MAX_LIVE)   # 存活连接名额（建连到断开期间一直占用）
+WS_PACE_LOCK = threading.Lock()
+WS_LAST_HANDSHAKE = [0.0]                                     # 上一次握手发起时间（全局节流用）
+
 
 def decode_user_id(net_wss_url):
     global USER_ID
@@ -2626,12 +2654,59 @@ def _ws_handle_msg(job, task_id, seg, uid, text, quiet=False):
         return True
     return False
 
-def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
-    """监听平台 WS 出片事件。
+def _ws_sleep(task_id, seconds):
+    """WS 线程的可打断等待：URL 刷新/停止信号会立刻唤醒，避免空等整段退避。"""
+    ev = WS_WAKE.get(task_id)
+    if ev is None:
+        time.sleep(max(0.0, seconds))
+        return
+    ev.wait(max(0.0, seconds))
+    ev.clear()
 
-    Pika 抓片即取消模式由 start_ws 额外启动一条 backup 连接：平台偶尔会在出片前
-    踢掉单条 WS，重连窗口里漏掉的 #920 executed 事件不会补发（旧逻辑要等到 #954
-    尾段超分完成才落盘，此时取消已经晚到被扣费）。双连接同时在线，任一条活着都能截获。
+
+def _ws_wait_live_slot(deadline):
+    """排队等一个「存活 WS 连接」名额；每 0.5s 返回一次让调用方复查 WS_STOP。"""
+    while time.time() < deadline:
+        if WS_LIVE_GATE.acquire(timeout=0.5):
+            return True
+    return False
+
+
+def _ws_pace_handshake():
+    """全局握手节流：两次握手发起之间至少间隔 PIKA_WS_HANDSHAKE_GAP 秒。"""
+    if PIKA_WS_HANDSHAKE_GAP <= 0:
+        return
+    with WS_PACE_LOCK:
+        wait = PIKA_WS_HANDSHAKE_GAP - (time.time() - WS_LAST_HANDSHAKE[0])
+        if wait > 0:
+            time.sleep(wait)
+        WS_LAST_HANDSHAKE[0] = time.time()
+
+
+def _ws_log_refresh(task_id, seg):
+    """outputs 804 刷新 netWssUrl 的日志限频：同一任务 60s 内最多一条（平台每次 poll 基本都会换 URL）。"""
+    now = time.time()
+    ent = WS_REFRESH_LOGS.get(task_id)
+    if ent is None:
+        WS_REFRESH_LOGS[task_id] = [1, now]
+        _emit('  ♻️ 段%s 收到新的 WS 地址（静默采用，不打断退避）' % seg)
+        return
+    ent[0] += 1
+    if now - ent[1] >= 60.0:
+        ent[1] = now
+        _emit('  ♻️ 段%s WS 地址已刷新 %d 次，重连会自动使用最新地址' % (seg, ent[0]))
+
+
+def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
+    """监听平台 WS 出片事件（2026-12-29 v2：排队 + 节流 + 真退避）。
+
+    实测：同账号单批 8 条 WS 同时在线正常；两批任务重叠（旧批 8 条 + 新批前 2 条 = 10 条）时，
+    新批第 3 条起握手被 nginx 直接 403，且该任务之后换任何新 netWssUrl 也一直 403。
+    - 全局存活连接名额（PIKA_WS_MAX_LIVE，默认 6）：超额时线程排队等待，拿到名额才握手；
+    - 全局握手节流（PIKA_WS_HANDSHAKE_GAP，默认 0.6s）：避免多段同时冒起；
+    - 退避只看连续失败次数：outputs 804 刷新 netWssUrl 不再清零退避、也不打断退避睡眠；
+      403 起 2s、其他 1s，翻倍封顶 60s，带 0~35% 抖动；只有真正连上才清零；
+    - 日志限频：失败前 3 次逐条、之后每 10 次一条；地址刷新每任务 60s 最多一条。
     """
     _tls.job = job
     _tag = '[WS备]' if role == 'backup' else '[WS]'
@@ -2640,28 +2715,50 @@ def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
         _emit('  无 userId，无法拼 CDN URL，仅打印诊断')
     deadline = time.time() + 900
     attempt = 0
-    _last_msg_ts = time.time()   # 最近一次收到任意 WS 帧的时间（静默重连判据）
+    fail_streak = 0
+    _last_msg_ts = time.time()
+    _silence_limit = 60.0 + _rnd.uniform(0, 30)
     while time.time() < deadline:
-        attempt += 1
-        if attempt > 1:
-            time.sleep(0.25)   # 断线重连别热循环；缩短重连空窗，避免错过 executed
+        if task_id in WS_STOP:
+            break
+        if attempt > 0 and fail_streak == 0:
+            # 上一条连接正常断开（静默超时/空帧）：稍等再重连
+            _ws_sleep(task_id, 0.3 + _rnd.uniform(0, 0.7))
+            if task_id in WS_STOP:
+                break
+        if not _ws_wait_live_slot(deadline):
+            break
+        _fail_msg = None
         try:
-            ws = websocket.create_connection(net_wss_url, timeout=15,
+            if task_id in WS_STOP:
+                break
+            attempt += 1
+            _ws_pace_handshake()
+            if task_id in WS_STOP:
+                break
+            _cur_url = WS_URLS.get(task_id) or net_wss_url
+            ws = websocket.create_connection(_cur_url, timeout=15,
                                              origin='https://www.runninghub.ai')
+            fail_streak = 0
             _emit('  %s %s 已连接(第%d次)，监听节点输出...' % (_tag, task_id[-6:], attempt))
             try:
                 ws.send(json.dumps({'type': 'status'}))
             except Exception:
                 pass
+            _last_msg_ts = time.time()
             while time.time() < deadline:
+                if task_id in WS_STOP:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return
                 try:
                     msg = ws.recv()
                 except websocket.WebSocketTimeoutException:
-                    # 静默超过 45s 就主动重连：长片（15s/30s）采样阶段平台会把这条 WS 变成
-                    # “半开”——recv 一直超时、ping 也不回，909/920 的 executed→gifs 永远收不到。
-                    # 重连后服务端会重新挂上该 prompt 的事件流，出片事件就能补到。
-                    if time.time() - _last_msg_ts > 45:
-                        _emit('  %s %s 静默 45s，主动重连以继续接收出片事件...' % (_tag, task_id[-6:]))
+                    if time.time() - _last_msg_ts > _silence_limit:
+                        _emit('  %s %s 静默 %ds，主动重连以继续接收出片事件...'
+                              % (_tag, task_id[-6:], int(_silence_limit)))
                         break
                     try:
                         ws.send(json.dumps({'type': 'ping'}))
@@ -2673,10 +2770,7 @@ def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
                         _emit('  %s %s 接收中断(%s)，将重连...' % (_tag, task_id[-6:], e))
                     break
                 if not msg:
-                    # 2026-12-26 夜实测：30s 长任务里平台会在几十秒静默后直接关连接，
-                    # recv 返回空串而不是抛异常。旧逻辑 `continue` 会让线程空转到超时，
-                    # 于是 909/920 的 executed→gifs 事件永远收不到（长片“无产物”根因）。
-                    # 空帧即视为断线：跳出内层循环重连（deadline 内可重连多次）。
+                    # 空帧即视为断线：跳出内层循环重连（deadline 内可重连多次）
                     _emit('  %s %s 连接被服务端关闭（空帧），重连...' % (_tag, task_id[-6:]))
                     break
                 text = msg if isinstance(msg, str) else msg.decode(errors='replace')
@@ -2690,31 +2784,67 @@ def ws_listen(job, task_id, net_wss_url, seg, role='primary'):
                         IMG_DONE[task_id] = True
                     return
         except Exception as e:
-            if role != 'backup':
-                _emit('  %s %s 连接失败(%s)，1s 后重试...' % (_tag, task_id[-6:], e))
-            time.sleep(1)
+            _fail_msg = e
+        finally:
+            WS_LIVE_GATE.release()
+        if _fail_msg is not None:
+            fail_streak += 1
+            _err_s = str(_fail_msg)
+            _is403 = ('403' in _err_s and ('Handshake' in _err_s or 'Forbidden' in _err_s))
+            _base = 2.0 if _is403 else 1.0
+            _delay = min(60.0, _base * (2 ** min(fail_streak - 1, 6)))
+            _delay += _rnd.uniform(0, _delay * 0.35)
+            if role != 'backup' and (fail_streak <= 3 or fail_streak % 10 == 0):
+                _emit('  %s %s 连接失败(%s)，%.1fs 后重试（连续 %d 次）'
+                      % (_tag, task_id[-6:], _err_s[:160], _delay, fail_streak))
+            _ws_sleep(task_id, _delay)
     with WS_LOCK:
         IMG_DONE[task_id] = True
-        # 允许上层（重启回收/兜底线程）在超时后重新挂载监听，而不是永久被去重挡住。
         WS_LISTENERS.pop(task_id, None)
-    _emit('  %s %s 监听超时结束' % (_tag, task_id[-6:]))
+    WS_REFRESH_LOGS.pop(task_id, None)
+    if task_id in WS_STOP:
+        _emit('  %s %s 已停止监听（取片收尾）' % (_tag, task_id[-6:]))
+    else:
+        _emit('  %s %s 监听超时结束' % (_tag, task_id[-6:]))
+
 
 def start_ws(job, task_id, net_wss_url, seg):
+    """启动 WS 监听；该 task 已在监听时只刷新 netWssUrl 并唤醒线程，不重复建连接。
+
+    Pika 链默认只建 1 条 WS/段（8 段 = 8 条）。旧逻辑固定 主+备 双连接把连接数翻倍，
+    403 时重试也翻倍；设环境变量 PIKA_WS_BACKUP=1 可恢复双连接。
+    """
     with WS_LOCK:
+        WS_URLS[task_id] = net_wss_url
+        WS_STOP.discard(task_id)
+        _ev = WS_WAKE.get(task_id)
+        if _ev is None:
+            _ev = threading.Event()
+            WS_WAKE[task_id] = _ev
         if task_id in WS_LISTENERS:
-            return
+            return   # 已在监听：只静默更新 WS_URLS，不打断退避睡眠（刷新不清零退避）
         WS_LISTENERS[task_id] = True
-    t = threading.Thread(target=ws_listen, args=(job, task_id, net_wss_url, seg), daemon=True)
+    t = threading.Thread(target=ws_listen, args=(job, task_id, net_wss_url, seg), daemon=True,
+                         name='ws-%s' % task_id[-6:])
     t.start()
-    _wfc_ws = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
-    if _wfc_ws.get('pika_chain') and _wfc_ws.get('cancel_after_download'):
-        try:
-            tb = threading.Thread(target=ws_listen,
-                                  args=(job, task_id, net_wss_url, seg, 'backup'),
-                                  daemon=True, name='ws-backup-%s' % task_id[-6:])
-            tb.start()
-        except Exception as _be:
-            _emit('  %s 备用 WS 启动失败(忽略): %s' % (task_id[-6:], _be))
+    if PIKA_WS_BACKUP:
+        _wfc_ws = VIDEO_WFS.get(str((job.cfg or {}).get('workflow_id') or '')) or {}
+        if _wfc_ws.get('pika_chain') and _wfc_ws.get('cancel_after_download'):
+            try:
+                tb = threading.Thread(target=ws_listen,
+                                      args=(job, task_id, net_wss_url, seg, 'backup'),
+                                      daemon=True, name='ws-backup-%s' % task_id[-6:])
+                tb.start()
+            except Exception as _be:
+                _emit('  %s 备用 WS 启动失败(忽略): %s' % (task_id[-6:], _be))
+
+
+def stop_ws(task_id):
+    """段已取片/收尾后通知对应 WS 线程退出，避免失败任务继续重连刷日志。"""
+    WS_STOP.add(task_id)
+    _ev = WS_WAKE.get(task_id)
+    if _ev is not None:
+        _ev.set()
 
 
 def _watch_pika_ws(job, task_id, seg, timeout=180):
@@ -2726,6 +2856,7 @@ def _watch_pika_ws(job, task_id, seg, timeout=180):
     """
     _tls.job = job
     _t0 = time.time()
+    _pik_d = 1.2
     while time.time() - _t0 < timeout:
         with WS_LOCK:
             if task_id in WS_LISTENERS or task_id in WS_FOUND:
@@ -2743,7 +2874,8 @@ def _watch_pika_ws(job, task_id, seg, timeout=180):
                     conn.close()
                 except Exception:
                     pass
-            time.sleep(1.5)
+            time.sleep(_pik_d)
+            _pik_d = min(3.0, _pik_d * 1.25)
             continue
         _code = j.get('code')
         if _code == 804:
@@ -2757,7 +2889,8 @@ def _watch_pika_ws(job, task_id, seg, timeout=180):
         elif _code in (805,) or (_code == 0 and isinstance(j.get('data'), list) and j.get('data')):
             # 任务已终结：视频只能靠已连接的 WS/落盘文件/抢文件，不再需要补地址
             return
-        time.sleep(1.0)
+        time.sleep(_pik_d)
+        _pik_d = min(3.0, _pik_d * 1.25)
 
 
 # ---------- 查询 / 轮询（开放 API） ----------
@@ -2788,7 +2921,7 @@ def query_outputs_api(job, task_id):
         if j.get('code') == 804:
             d = j.get('data') or {}
             nw = d.get('netWssUrl')
-            if nw and task_id not in WS_LISTENERS:
+            if nw and (task_id not in WS_LISTENERS or nw != WS_URLS.get(task_id)):
                 start_ws(job, task_id, nw, WS_SEG.get(task_id))
         return (None, None)
     r = _qretry(_do, 'outputs')
@@ -2908,6 +3041,33 @@ def poll(job, task_id, seg, deadline=None):
     _emptydone = 0
     _gone = 0
     while True:
+        # 挂起/取消：不再等待剩余分段，立刻用已有落盘产物收尾
+        if getattr(job, 'stop_flag', False):
+            for _cand in (os.path.join(job.run_dir, 'seg_%d.mp4' % seg) if seg else '',
+                          os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % seg) if seg else ''):
+                if _cand and os.path.exists(_cand) and os.path.getsize(_cand) >= 100000 and _mp4_complete(_cand):
+                    _emit('  ⏹ 任务已取消/停止等待，段%s 使用已落盘成片: %s' % (seg, os.path.basename(_cand)))
+                    return [_cand]
+            _emit('  ⏹ 任务已取消/停止等待，段%s 不再轮询（跳过该段合成其余已完成段）' % (seg if seg is not None else '-'))
+            return []
+        # 多段任务：其余段都已完成时，最后一段停滞超过宽限时间就提前收尾，避免一个卡死段拖死成片
+        try:
+            _total_segs = len(getattr(job, 'segments', {}) or {})
+            _done_segs = sum(1 for _vv in (getattr(job, 'segments', {}) or {}).values()
+                             if isinstance(_vv, dict) and _vv.get('status') in ('done', 'success'))
+            _last_prog = float(getattr(job, '_last_seg_progress_ts', 0) or 0)
+            _grace = float(os.environ.get('PIKA_STALL_GRACE_TIMEOUT', '120') or 120)
+            if (_total_segs >= 2 and _done_segs >= max(1, _total_segs - 1)
+                    and _last_prog and (time.time() - _last_prog) > _grace):
+                for _cand in (os.path.join(job.run_dir, 'seg_%d.mp4' % seg) if seg else '',
+                              os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % seg) if seg else ''):
+                    if _cand and os.path.exists(_cand) and os.path.getsize(_cand) >= 100000 and _mp4_complete(_cand):
+                        return [_cand]
+                _emit('  ⏳ 其余 %d/%d 段已完成，段%s 停滞超过 %ds，提前跳过并准备合成已完成段'
+                      % (_done_segs, _total_segs, seg if seg is not None else '-', int(_grace)))
+                return []
+        except Exception:
+            pass
         if task_id in WS_FOUND:
             v = WS_FOUND[task_id]
             # 直链在 poll 内重试下载并原子落盘；坏本地路径/0字节立即丢弃走 outputs 兜底
@@ -3000,9 +3160,15 @@ def poll(job, task_id, seg, deadline=None):
         if j.get('code') == 804:
             d = j.get('data') or {}
             nw = d.get('netWssUrl')
-            if nw and seg and task_id not in WS_LISTENERS:
+            if nw and seg:
                 WS_SEG[task_id] = seg
-                start_ws(job, task_id, nw, seg)
+                if task_id not in WS_LISTENERS:
+                    start_ws(job, task_id, nw, seg)
+                elif nw != WS_URLS.get(task_id):
+                    # 平台每次 outputs 给的 netWssUrl 可能不同：旧连接正在 403 死循环时，
+                    # 不更新地址就永远连不上（旧代码被 WS_LISTENERS 挡住，从不采用新地址）。
+                    start_ws(job, task_id, nw, seg)
+                    _ws_log_refresh(task_id, seg)
         if j.get('code') == 805:
             d = j.get('data') or {}
             fr = d.get('failedReason') or {}
@@ -5623,6 +5789,8 @@ def _chain_compact_shot_lines(shot_lines, index, total, duration, start_seconds=
     # 绝对时间戳，H3 会看到两个互相矛盾的时间（例如 00:06 + 00:36），导致
     # 镜头顺序被提前或跳回，因此压实成单行时把正文内的旧时间戳一并清掉。
     body = re.sub(r'(?<![\w:])\d{1,2}:\d{2}\.\d{3}(?![\w])\s*', '', body)
+    # 去掉时间戳后若留下悬空的 “At ,” 前缀，先清理掉；下面会统一写入正确的相对时间戳。
+    body = re.sub(r'^At\s*[,，:：-]\s*', '', body, flags=re.I)
     body = re.sub(r'\s{2,}', ' ', body).strip()
     try:
         total = max(1, int(total or 1))
@@ -5971,10 +6139,14 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
     _prev_text = ' '.join(str(b or '') for b in _all_blocks[:_start_idx]).lower()
     # 只认真实的脱衣动作短语；不能用裸词 undress——V10 穿衣守护镜头里的
     # “nobody undresses / no undressing”也会命中，反而给整段注入脱衣授权。
+    # 兼容智能扩写 fallback/LLM 的多种真实写法：tears off coat / strips away every
+    # garment / pulls off his clothes / becomes completely nude 等。
     _has_undress = bool(re.search(
-        r'tear off all her clothes|tears? off her clothes|tearing off her clothes|'
-        r'strip off their own|strips? off their own|stripping off their own|'
-        r'strip(?:s|ping)? (?:off|down) (?:her|their)|stripped (?:off|down) (?:her|their)', _seg_text))
+        r'tear(?:s|ing)? off|strips?(?:ping)? (?:away|off|down|naked)|stripp(?:ed|ing) (?:off|down|naked)|'
+        r'pull(?:s|ing)? off (?:all of )?(?:his|her|their)|'
+        r'remov(?:e|es|ing) (?:all |every |her |his |their )?(?:clothes|clothing|garment|dress|coat|shirt|trousers|pants|underwear|bra|panties)|'
+        r'(?<!no )(?<!not )(?<!never )(?:becomes?|becoming) (?:completely |fully )?(?:nude|naked|undressed)|'
+        r'脱光|扒光|剥光|脱去|脱掉|撕掉|扯掉|褪下|全裸|赤裸', _seg_text))
     # 之前的镜头里是否已经出现过“完全裸体”或脱衣完成状态：后续段必须继承裸体，
     # 不能在 clip 开头借全局概要重新穿衣/重新脱衣。
     _already_nude = bool(re.search(
@@ -5984,6 +6156,24 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
     _cm = re.search(r'(?:\[reference generation\]\s*)?(.+?);\s*themed as\s*"([^"]+)"', _clip_head)
     _clip_lead = _cm.group(1) if _cm else '<Subject 1>, <Subject 2> and <Subject 3>'
     _clip_title = _cm.group(2) if _cm else 'forced theme'
+    # 本 clip 的摘要只取自本 clip 的真实分镜内容：让 H3 清楚这一段具体在演什么，
+    # 而不是反复朗读“26 shots / 120 seconds / 8 clips”的全片概要或通用占位句。
+    _clip_beats = []
+    for _b in (seg_blocks or []):
+        _bt = re.sub(r'\[(?:Shot|SHOT|分镜|镜头)\s*\d+\]\s*', ' ', str(_b or ''), flags=re.I)
+        _bt = re.sub(r'(?is)\(S[12]\):\s*<d>.*?</d>', ' ', _bt)
+        _bt = re.sub(r'(?is)<d>.*?</d>', ' ', _bt)
+        _bt = re.sub(r'\s+', ' ', _bt).strip()
+        _bt = re.sub(r'^(?:At\s+)?\d{1,2}:\d{2}(?:\.\d+)?\s*[,|\-]?\s*', '', _bt)
+        # 跳过第一句纯机位+地点概述，让 clip 摘要保留真正的动作/体位描述。
+        _bt_parts = re.split(r'(?<=[.!?])\s+', _bt, maxsplit=1)
+        if len(_bt_parts) == 2 and re.match(
+            r'^(?:Wide|Medium|Close|Extreme|Over-the-shoulder|Low-angle|High-angle|POV|Handheld|Tracking|Full-body)\b',
+            _bt_parts[0], flags=re.I):
+            _bt = _bt_parts[1]
+        if _bt:
+            _clip_beats.append(_bt.strip()[:200])
+    _clip_beat_summary = ' | '.join(_clip_beats)[:1000]
     try:
         dur = float(segment_duration or 15)
     except Exception:
@@ -5991,21 +6181,30 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
     _hero_first = bool(seg_blocks and '[HERO_SHOT:single_continuous_opening]' in str(seg_blocks[0] or ''))
     _dressed_holds = sum(1 for _b in (seg_blocks or []) if '[DRESSED_HOLD]' in str(_b or ''))
     out = []
+    # 关键修复：summary 是给人类看的全片/分段摘要，H3 会把它当旁白朗读。
+    # 渲染给 H3 的 prompt 必须去掉整个 summary 块（含其中 [reference generation]
+    # 与 CLIP BEATS）；分段约束改放在非叙事的 retention_analysis 中。
+    _in_summary = False
+    _clip_brief = None
+    _clip_brief_added = False
     for ln in head_lines:
         s = (ln or '').strip()
         if not s:
             continue
-        if s.startswith('summary:'):
-            # 关键修复：旧实现保留前端全片 summary（写了全片每个姿势和结尾），
-            # 每个 clip 的开头都会读到完整电影剧情，模型因此抢跳镜头、反复脱衣/重演。
-            # 生成时只给“本 clip 自己的单句概要”，不把任何其它 clip 的动作带进来。
-            s = ('summary: single-clip forced-theme scene, %s, themed as "%s"; this %d-second clip renders '
-                 'ONLY Shot %d%s in strict forward order, one continuous action per shot, each shot shown '
-                 'once. Ignore every shot and beat not listed in this clip; do not restart or recap the film '
-                 'opening, do not jump ahead to the ending, do not loop or repeat any shot, and stop after '
-                 'this clip.' % (_clip_lead, _clip_title, int(round(dur)), first_no,
-                                 (' through Shot %d' % last_no) if last_no != first_no else ''))
-        elif ('themed as "' in s) and ('distinct shots over' in s or s.startswith('[reference generation]')):
+        if re.match(r'^summary\s*:', s, re.I):
+            _in_summary = True
+            continue
+        if _in_summary and not re.match(r'^(?:retention_analysis|retention)\s*[:：]', s, re.I):
+            if not (('themed as "' in s) and ('distinct shots over' in s or s.startswith('[reference generation]'))):
+                continue
+        if re.match(r'^(?:retention_analysis|retention)\s*[:：]', s, re.I):
+            _in_summary = False
+            out.append(s)
+            if _clip_brief and not _clip_brief_added:
+                out.append(_clip_brief)
+                _clip_brief_added = True
+            continue
+        if ('themed as "' in s) and ('distinct shots over' in s or s.startswith('[reference generation]')):
             # 关键修复：原实现保留前端生成的“全片概要”，每个后续 clip 都会读到
             # “开场全裸/脱衣/所有姿势/结尾”的整部电影剧情，模型因此不断重启开场、
             # 反复穿衣脱衣并在一个片段里乱切姿势。这里改成只描述本 clip 的自包含概要。
@@ -6060,23 +6259,43 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
                     _wardrobe = ('WARDROBE LOCK FOR THIS CLIP: everyone stays fully dressed for the entire clip; no one '
                                  'undresses or strips, and no nudity appears.')
             if _one_man:
-                _clip_cast = (' EXACT CAST FOR THIS CLIP: only TWO people exist — one adult woman and one dark-skinned Black '
-                              'man with short black hair and beard. Never a third person, never an extra man, never a white man, '
-                              'never a second Black man, and never a clone, twin, duplicate or lookalike of either of them in any '
+                _clip_cast = (' EXACT CAST FOR THIS CLIP: only the two people listed in subject_definitions exist — the adult '
+                              'woman and the one adult man. Preserve their exact faces, hair, skin tone, build and identity from '
+                              'the subject definitions and reference images throughout this clip. Never a third person, never an '
+                              'extra man, and never a clone, twin, duplicate or lookalike of either of them in any '
                               'frame. In POV shots the camera IS the active man\'s eyes: his own face, hair and head never appear '
                               'in that shot; only the woman and his own hands, forearms or penis at the frame edge may be visible; '
                               'nobody else is present.')
             elif _two_men:
-                _clip_cast = (' EXACT CAST FOR THIS CLIP: only three people exist — one adult woman, one dark-skinned Black '
-                              'man with short black hair and beard, and one fair-skinned white man with short dark-blond hair. '
-                              'Never a fourth person, never a clone, twin, duplicate or lookalike of either man, never two Black '
-                              'men and never two white men in the same frame. In POV shots the camera IS the active man\'s eyes: '
-                              'his own face, hair and head never appear in that shot; only the woman and at most the other man are '
-                              'visible.')
+                _clip_cast = (' EXACT CAST FOR THIS CLIP: only the three people listed in subject_definitions exist — the adult '
+                              'woman and the two adult men. Preserve each person\'s own exact face, hair, skin tone, build and '
+                              'identity from the subject definitions and reference images; keep the two men clearly distinct from '
+                              'each other. Never a fourth person, never a clone, twin, duplicate or lookalike of anyone in the same '
+                              'frame. In POV shots the camera IS the active man\'s eyes: his own face, hair and head never appear in '
+                              'that shot; only the woman and at most the other listed man are visible.')
             else:
                 _clip_cast = (' EXACT CAST FOR THIS CLIP: only the listed people exist; never add an extra person, never a '
                               'clone, twin, duplicate or lookalike, never any person not listed in the subject definitions. In POV '
                               'shots the camera IS the active man\'s eyes: his own face, hair and head never appear in that shot.')
+            # 服装/道具颜色锁 + 解剖结构锁：防止同一道具跨镜头变色（如白色绳子变黑色）以及肢体错位。
+            _all_visual_text = ' '.join(str(_x or '') for _x in _all_blocks).lower()
+            _prop_colors = {}
+            _prop_names = [r'cotton rope', r'thick rope', r'rope', r'blindfold', r'gag', r'collar', r'cuffs', r'handcuffs', r'chains', r'shackles', r'stockings', r'heels', r'trench coat', r'coat', r'dress', r'blouse', r'shirt', r'trousers', r'pants', r'skirt', r'panties', r'bra', r'underwear']
+            for _pn in _prop_names:
+                _pm = re.search(r'\b(white|black|red|brown|dark|pale|cream|beige|blue|green|yellow|pink|purple|gray|grey|silver|gold|tan|khaki|navy|crimson|scarlet)\s+(?:[a-z]+\s+){0,2}' + _pn + r'\b', _all_visual_text)
+                if _pm and _pn not in _prop_colors:
+                    _prop_colors[_pn] = _pm.group(0).strip()
+            _prop_lock_bits = '; '.join(sorted(set(_prop_colors.values())))
+            _visual_lock = (' WARDROBE, PROP & ANATOMY LOCK: keep every garment and prop at the exact same color, material, design and placement as the first shot of the scene; '
+                            + ('always use the same wording for every appearance (' + _prop_lock_bits + '); ' if _prop_lock_bits else '')
+                            + 'never change white rope to black, never swap coat/dress colors, never substitute or invent a prop; '
+                            'clothing may change only on the scripted undress beat, and constraints stay visibly identical afterwards. '
+                            'Every person has exactly one head, one torso, two arms, two hands, two legs and two feet, all continuously attached; '
+                            'no duplicated, missing, swapped, detached or fused limbs, hands, heads or genitals. '
+                            'Any penis stays attached to its owner groin and enters exactly one stated orifice; a single-man penetration shot shows exactly that one man and one woman; '
+                            'POV shots never show the camera-holder face or head, only the other person and the camera-holder own hands/forearms at the frame edge. '
+                            'Keep hand and leg positions mutually consistent in every sentence.')
+            _clip_cast += _visual_lock
             if _hero_first and nblocks > 1:
                 _hero_len = dur * 0.62
                 _rest_len = (dur - _hero_len) / max(1, nblocks - 1)
@@ -6092,12 +6311,20 @@ def _chain_render_segment_v5(env, seg_blocks, route_start=False, segment_duratio
                            'time window in strict forward order. Never compress several listed shots into the first few '
                            'seconds and never restart, repeat or loop any shot or beat; after the last shot hold its '
                            'final tableau until the clip ends.' % (nblocks, int(round(dur))))
-            s = ('[reference generation] %s; themed as "%s". SELF-CONTAINED CLIP: render ONLY Shots %d through %d '
-                 '(%d shots over %ds) in strict forward order, one appearance each. %s%s%s Do not replay or return to any '
+            s = ('[V5 CLIP CONTRACT] %s; themed as "%s". SELF-CONTAINED CLIP: render ONLY Shots %d through %d '
+                 '(%d shots over %ds) in strict forward order, one appearance each. CLIP BEATS (visual beats for this clip only): %s. '
+                 '%s%s%s Do not replay or return to any '
                  'earlier shot or the film opening, do not jump ahead to the ending, do not loop, and stop after Shot %d.'
-                 % (_lead_subj, _theme_title, first_no, last_no, nblocks, int(round(dur)), _wardrobe,
+                 % (_lead_subj, _theme_title, first_no, last_no, nblocks, int(round(dur)), _clip_beat_summary, _wardrobe,
                     _clip_cast, _pacing, last_no))
+            _clip_brief = s
+            if _in_summary:
+                continue
         out.append(s)
+    if _clip_brief and not _clip_brief_added:
+        out.append('retention_analysis:')
+        out.append(_clip_brief)
+        _clip_brief_added = True
     for ln in lead_lines:
         s = (ln or '').strip()
         if not s:
@@ -7694,7 +7921,14 @@ def _run_pika_chain(job):
         _emit('⚠ Pika 链式需要 [Shot 1]..[Shot N] 分镜锚点，未检测到 shot，拒绝提交')
         job.set_status('failed')
         return
-    K = max(1, min(int(cfg.get('target_segs') or 2), S))
+    # 2026-12-29：工作台按秒数预切 segN 后逐段走 /openapi/v2/minimaxh3 提交，
+    # 开放API单段提交永远 K=1（一段 = 一个平台任务，绝不二次切分）。
+    # 导演台内部全片提交仍沿用 target_segs/默认分段逻辑。
+    if cfg.get('_from_openapi') and int(cfg.get('total_segs') or 1) <= 1:
+        K = 1
+        _emit('Pika 链式单段提交：S=%d 镜，K=1 平台任务（不再二次切分）' % S)
+    else:
+        K = max(1, min(int(cfg.get('target_segs') or 2), S))
     R = max(1, min(int(cfg.get('loop_routes') or 1), K))
     _is_v5 = '[H3_COMPACT_V5]' in (env.get('head') or '')
     _v5_key, _v5_sizes, _v5_dur = _v5_profile(env) if _is_v5 else (None, [], None)
@@ -7759,8 +7993,8 @@ def _run_pika_chain(job):
             return
         _emit('  ★ Pika 免扣费自杀链就绪（画布原生，新调用模式只传 workflowId+nodeInfoList）：%s' % _chain_desc)
     refs = [p for p in (cfg.get('refs') or []) if p and os.path.exists(p)]
-    _emit('Pika 链式：S=%d shot → K=%d 段（每段 %ds，分镜数 %s）→ R=%d 并发；参考图 %d 张'
-          % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs)))
+    _emit('Pika 链式：S=%d shot → K=%d 段（每段 %ss，分镜数 %s）→ R=%d 并发；参考图 %d 张；开放API=%s'
+          % (S, K, DUR, '/'.join(str(n) for n in sizes), R, len(refs), bool(cfg.get('_from_openapi'))))
     prompts = []
     for i, chunk in enumerate(chunks, 1):
         p = '\n'.join(_chain_render_segment(env, chunk, route_start=(i == 1), segment_duration=DUR))
@@ -7906,7 +8140,20 @@ def _run_pika_chain(job):
         try:
             out = poll(job, tid, i, deadline=_pika_poll_deadline)
             _timed_out = bool(not out and time.time() >= _pika_poll_deadline - 0.2)
-            if not out:
+            _stop_early = bool(not out and getattr(job, 'stop_flag', False))
+            if not out and not _stop_early:
+                try:
+                    _total_segs2 = len(getattr(job, 'segments', {}) or {})
+                    _done_segs2 = sum(1 for _vv in (getattr(job, 'segments', {}) or {}).values()
+                                      if isinstance(_vv, dict) and _vv.get('status') in ('done', 'success'))
+                    _last_prog2 = float(getattr(job, '_last_seg_progress_ts', 0) or 0)
+                    _grace2 = float(os.environ.get('PIKA_STALL_GRACE_TIMEOUT', '120') or 120)
+                    if (_total_segs2 >= 2 and _done_segs2 >= max(1, _total_segs2 - 1)
+                            and _last_prog2 and (time.time() - _last_prog2) > _grace2):
+                        _stop_early = True
+                except Exception:
+                    pass
+            if not out and not _stop_early:
                 # 自杀式节点通常以 805/SaveImage 失败收尾，视频文件可能晚几秒才
                 # 落在 run_dir 的 seg_<i>.mp4；给落盘文件一个短等待窗口再判失败。
                 # 2026-12-26：平台单段卡 804/WS 502 时 poll 会超时返回 []，
@@ -7918,7 +8165,7 @@ def _run_pika_chain(job):
                         out = [_cand]
                         _emit('  段%d 使用已落盘完整文件: %s' % (i, os.path.basename(_cand)))
                         break
-            if not out:
+            if not out and not _stop_early:
                 _late_deadline = time.time() + (10 if _timed_out else 60)
                 for _wait in range(20):
                     _cand = os.path.join(job.run_dir, 'seg_%d.mp4' % i)
@@ -7930,10 +8177,18 @@ def _run_pika_chain(job):
                         break
                     time.sleep(min(3, max(0.2, _late_deadline - time.time())))
             if not out:
-                _emit('  段%d 无产物%s' % (i, '（轮询超时）' if _timed_out else ''))
+                _emit('  段%d 无产物%s' % (i, '（任务取消/停止等待）' if getattr(job, 'stop_flag', False) else ('（停滞提前收尾）' if _stop_early else ('（轮询超时）' if _timed_out else ''))))
                 _cancel_platform_once()
                 with job.lock:
-                    job.segments[i].update({'status': 'failed', 'error': '无产物（WS 未截获且平台 outputs 无视频或等待超时）'})
+                    job.segments[i].update({
+                        'status': ('cancelled' if getattr(job, 'stop_flag', False) else 'failed'),
+                        'error': ('任务取消/停止等待' if getattr(job, 'stop_flag', False) else ('其余分段已完成，本段停滞提前收尾' if _stop_early else '无产物（WS 未截获且平台 outputs 无视频或等待超时）')),
+                    })
+                try:
+                    job._last_seg_progress_ts = time.time()
+                except Exception:
+                    pass
+                stop_ws(tid)
                 return False, None
             dest = os.path.join(job.run_dir, 'pika_seg_%02d.mp4' % i)
             src = out[0]
@@ -7991,17 +8246,24 @@ def _run_pika_chain(job):
                 else:
                     _emit('  段%d 复抢4次仍无效（%ss, %d bytes）' % (i, dur, size))
                     _cancel_platform_once()
+                    stop_ws(tid)
                     return False, None
                 if dur < max(6.0, DUR * 0.50) or size < 100000:
                     _emit('  段%d 产物无效（%ss, %d bytes）' % (i, dur, size))
                     _cancel_platform_once()
+                    stop_ws(tid)
                     return False, None
             # 一采已完整落盘 → 立刻取消任务，让平台记 00:00 计费（尾部 KVSR 超分还在跑，正好当掩护段）
             _cancel_platform_once()
             with job.lock:
                 job.segments[i].update({'status': 'done', 'file': dest, 'duration': dur,
                                         'has_audio': has_audio, 'size': size})
+            try:
+                job._last_seg_progress_ts = time.time()
+            except Exception:
+                pass
             _emit('  段%d 完成: %.1fs audio=%s %dB' % (i, dur, has_audio, size))
+            stop_ws(tid)
             return True, dest
         except Exception as e:
             _emit('  段%d 异常: %s' % (i, e))
@@ -8009,6 +8271,7 @@ def _run_pika_chain(job):
             _cancel_platform_once()
             with job.lock:
                 job.segments[i].update({'status': 'failed', 'error': str(e)})
+            stop_ws(tid)
             return False, None
 
     results = {}

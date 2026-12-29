@@ -253,12 +253,28 @@ export function getDefaultBackendUrl(): string {
 
 // ─── AI Prompt History ────────────────────────────────────────────────────────
 
+/** 智能扩写历史里每条提示词对应的视频生成状态（用于重新打开历史时恢复预览） */
+export interface ExpandHistoryVideo {
+  loading?: boolean;
+  url?: string;
+  urls?: string[];
+  total?: number;
+  done?: number;
+  error?: string;
+}
+
 export interface ExpandHistoryItem {
   id: string;
   original: string;
   type: string;
   r18: boolean;
   prompts: string[];
+  /** 与 prompts 对齐的结果卡 ID（用于重新绑定 VideoTaskList 里的任务） */
+  cardIds?: string[];
+  /** 与 prompts 对齐的视频预览状态（持久化最终成片/分段视频，历史打开即可恢复） */
+  videos?: (ExpandHistoryVideo | null)[];
+  /** 与 prompts 对齐、用户从预览中删除的视频 URL（避免轮询/重新打开后再次出现） */
+  hiddenVideos?: (string[] | null)[];
   timestamp: number;
 }
 
@@ -435,9 +451,20 @@ export function getExpandHistory(): ExpandHistoryItem[] {
   return loadHistory<ExpandHistoryItem>(EXPAND_HISTORY_KEY);
 }
 
-export function addExpandHistory(item: Omit<ExpandHistoryItem, 'id' | 'timestamp'>): void {
+export function addExpandHistory(item: Omit<ExpandHistoryItem, 'id' | 'timestamp'>): string {
   const history = getExpandHistory();
-  history.unshift({ ...item, id: genId(), timestamp: Date.now() });
+  const id = genId();
+  history.unshift({ ...item, id, timestamp: Date.now() });
+  saveHistory(EXPAND_HISTORY_KEY, history);
+  return id;
+}
+
+/** 更新某条扩写历史的字段（如 cardIds / videos）。不改变时间戳与排序。 */
+export function updateExpandHistory(id: string, patch: Partial<Pick<ExpandHistoryItem, 'cardIds' | 'videos' | 'hiddenVideos'>>): void {
+  const history = getExpandHistory();
+  const index = history.findIndex((h) => h.id === id);
+  if (index < 0) return;
+  history[index] = { ...history[index], ...patch };
   saveHistory(EXPAND_HISTORY_KEY, history);
 }
 

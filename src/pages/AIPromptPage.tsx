@@ -1,5 +1,4 @@
 import { getDefaultDaotaiWorkflow, setDefaultDaotaiWorkflow, daotaiWorkflowMeta } from '../utils/daotaiWorkflow';
-import { buildExpandThemePoseReference } from '../utils/expandThemePoseReference';
 import { countScriptShots, EXPAND_VIDEO_PLANNED_SECONDS, EXPAND_VIDEO_SHOT_COUNT, finalizeExpandThemePrompt, getExpandVideoAutoParams } from '../utils/expandThemeFinalizer';
 import {
   PIKA_MODEL_OPTIONS,
@@ -26,6 +25,7 @@ const H3_SEX_FILLERS = [
   'She rocks with him and holds his shoulders, the same position continuing.',
 ];
 import { applyFramework, detectFramework, ensureCoerciveArc, H3_FRAMEWORKS, enforceH3Speakers, cleanSpeakerProse, extractScriptLocations, collapseLocations } from '../utils/h3Frameworks';
+import { classifyH3Theme, describeH3Classification } from '../utils/h3ThemeClassifier';
 import { clampOneAction } from '../utils/oneAction';
 import { makeThumbnailForStorage, makePreviewForStorage } from '../utils/imageThumbnail';
 import { AspectAwareImage } from '../components/AspectAwareImage';
@@ -64,6 +64,7 @@ import { useVideoModelSettings } from '../components/VideoModelSettings';
 import { getBackendUrl } from '../services/storage';
 import { recoverTaskVideo } from '../services/videoRecovery';
 import { publishExternalVideoTask } from '../services/videoTaskBridge';
+import { VideoTaskList, type VideoTaskListHandle, type VideoTask } from '../components/VideoTaskList';
 import { VIDEO_POSE_PRESETS } from '../data/presetPoses';
 
 function finalizeH3Prompt(prompt: string): string {
@@ -427,7 +428,7 @@ function PromptImageModelControls({ imageModel, setImageModel, img2imgAspectRati
 }
 import {
   getYunwuKey,
-  getExpandHistory, addExpandHistory, removeExpandHistory, clearExpandHistory,
+  getExpandHistory, addExpandHistory, updateExpandHistory, removeExpandHistory, clearExpandHistory,
   getRandomHistory, addRandomHistory, removeRandomHistory, clearRandomHistory,
   getStoryboardHistory, addStoryboardHistory, removeStoryboardHistory, clearStoryboardHistory,
   updateStoryboardHistoryImages,
@@ -438,7 +439,7 @@ import {
   getStoryboardSession, saveStoryboardSession, clearStoryboardSession,
   cacheStoryboardPanelImages,
   addFavorite, removeFavorite, getFavorites, getFavoritesAsync, clearFavorites, isFavorited,
-  type ExpandHistoryItem, type RandomHistoryItem, type StoryboardHistoryItem, type FavoriteItem,
+  type ExpandHistoryItem, type ExpandHistoryVideo, type RandomHistoryItem, type StoryboardHistoryItem, type FavoriteItem,
   resolvePanelImagesAsync,
 } from '../services/storage';
 import { loadCachedOrExtractPanelImages, getCachedImages, getAllCachedPanelImagesAsync, getCachedStoryboardPanelImagesAsync, storeImage } from '../services/imageCacheService';
@@ -2693,7 +2694,7 @@ function expandImagePromptToShots(imagePrompt: string, shotCount: number, hasMan
   return out.map((x) => x.replace(/\bbed\b/gi, _loc));
 }
 
-export function buildH3FromScript(script: string, hasMan: boolean, malePicture: boolean, shotCount = 20, themeHint = '', r18 = false): string {
+export function buildH3FromScript(script: string, hasMan: boolean, malePicture: boolean, shotCount = 20, themeHint = '', r18 = false, storyboardSafe = false): string {
   // 剧本里出现 he/his/him 也证明有男性；否则会被误判 solo，导致男声缺失。
   hasMan = hasMan || /\b(he|his|him)\b|\b(man|male)\b|黑人|黑男|男人|男性|男子|男/i.test(script);
   // 所有入口统一处理 LLM 拒写：只允许 LLM 正常审核输出的剧本。
@@ -2702,22 +2703,24 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   // 不再剥离后继续输出，避免拒写/占位文本混进最终提示词。
   if (isModelRefusal(script)) return '';
   const _rawScript = sanitizeAgeTerms(script);
+  // 统一主题分类：参与者枚举（单人女/女女/单男/多男）× 关系（自愿/强迫）。
+  // 主题库精确命中时用作者花名册补强“多男”标记，但不再按 storyboardSafe 关闭主题库信息。
   const _forcedProfile = matchForcedTheme(themeHint);
   const _forcedTheme = !!_forcedProfile;
   const _forcedMultiMan = _forcedTheme && isForcedThemeMultiMan(themeHint);
-  // Multi-man group acts are intentional in coercive stories. Detect them
-  // before unifySingleMale() so "two other adult men", "another man", etc.
-  // are not silently rewritten into a single male participant.
-  const _themeScriptText = `${_rawScript}\n${themeHint}`;
-  const _multiManCue = _forcedMultiMan || /(?:\b(?:two|three|four|2|3|4)\s+other\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males)\b|\b(?:two|three|four|2|3|4)\s+(?:[a-z-]+\s+){0,2}(?:adult\s+)?(?:men|males|guests|creditors|abductors|attackers|collectors)\b|\b(?:another|other|several|multiple)\s+(?:adult\s+)?men\b|\b(?:group of|gang of)\s+(?:\d+\s+)?(?:men|adult men)\b|\bgangbang\b|\bgroup sex\b|(?:两名|两个|两名以上|数名|多名|三名|四名|几个|一群|其他|另外)[^。；，]{0,8}(?:成年)?(?:男人|男性|男子|男人们|宾客|债主|打手|劫匪|绑匪|同伙)|轮奸|轮辱|轮暴|轮流)/i.test(_themeScriptText);
-  const _coerciveCue = _forcedTheme || detectFramework(_rawScript, hasMan) === 'coercive' || /(?:drugged|chloroform|unconscious|limp|abduct|kidnap|held down|pinned|restrain|restrained|bound|kidnapped|tied up|forced|coerc|non-consensual|rape|gangbang|迷药|下药|迷醉|昏迷|无力|绑架|拘禁|禁锢|捆绑|强暴|强奸|强迫|胁迫|轮奸|轮辱)/i.test(_themeScriptText);
-  // Keep every explicitly multi-man group scene multi-man, including
-  // consensual group acts: unifySingleMale() must never collapse named extra
-  // participants into one man. The framework itself still follows coercion
-  // cues, so consensual group scenes are not relabelled as coercive.
-  const _activeMultipleMen = _multiManCue;
-  script = (_activeMultipleMen ? _rawScript : unifySingleMale(_rawScript)).replace(/\bAn man\b/g, 'A man').replace(/\ban man\b/g, 'a man');
-  // 全局硬上限：任何剧本（含轮辱/多人设定）不得超过 2 名成年男性。
+  const _themeScriptText = `${themeHint}\n${_rawScript}`;
+  const _classification = classifyH3Theme(themeHint, _rawScript, hasMan, {
+    forcedTheme: _forcedTheme,
+    forcedMultiMan: _forcedMultiMan,
+  });
+  const _activeMultipleMen = _classification.multiMale;
+  const _coerciveCue = _classification.coercive;
+  hasMan = _classification.hasMale;
+  // 单人主题：无论入口是否 storyboardSafe，都统一成单个男性，绝不允许 LLM 自行添加第二男。
+  // 多男主题：保留全部多男描写；solo/lesbian：主题已明确无男性，直接保留文本，由 framework 清理男声/男性动作。
+  script = ((_activeMultipleMen || !hasMan) ? _rawScript : unifySingleMale(_rawScript)).replace(/\bAn man\b/g, 'A man').replace(/\ban man\b/g, 'a man');
+  console.info('[h3-theme-classify]', JSON.stringify({ partner: _classification.partner, consent: _classification.consent, framework: _classification.framework, reasons: _classification.reasons, text: describeH3Classification(_classification) }));
+  // 全局硬上限：任何剧本（含轮辱/多人设定）超过 2 名活跃男性时收敛为 2 名（视频主体槽位上限）。
   if (_activeMultipleMen) {
     script = script
       .replace(/\b(?:three|four|3|4)\s+(other\s+)?(?:[a-z-]+\s+){0,2}(adult\s+)?(men|males|guests|creditors|abductors|attackers|collectors|gang members|thugs)\b/gi, 'two adult men')
@@ -2747,7 +2750,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   if (_imageSrc) hasMan = _forcedTheme ? true : (_imageTwoWomenCue ? false : !_imageSolo);
   const shots = _imageSrc
     ? expandImagePromptToShots(_imageSrc, shotCount, hasMan, _imageSolo, r18, themeHint)
-    : normalizeH3Script(script, { hasMan, coercive: false, theme: script, shotCount });
+    : normalizeH3Script(script, { hasMan, coercive: _coerciveCue && hasMan, theme: script, shotCount, storyboardSafe, allowMultipleMen: _activeMultipleMen });
   // 只要有一点点主题内容就能靠 coercive/consensual 框架补齐到 12/20/30 镜，不能因为剧本偏短就整卡失败。
   if (shots.length < 2) return '';
 
@@ -2777,8 +2780,8 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   };
   const headPlaceholder = headShots.filter(isHeadPlaceholder).length;
   if (headShots.length >= 4 && headPlaceholder >= Math.ceil(headShots.length * 0.6)) return '';
-  const detected = detectFramework(script, hasMan);
-  const _multiMan = _activeMultipleMen || /(?:bukkake|multiple men|other (?:frozen )?men|two men|group of men|other men)/i.test(script);
+  const detected = _coerciveCue && hasMan ? 'coercive' : detectFramework(script, hasMan);
+  const _multiMan = _activeMultipleMen;
   // Count the explicit adult male cast for coercive multi-man scenes. Forced
   // themes use their authored roster; otherwise parse "two other adult men"
   // (primary man + two others = three) or a simple total like "three men".
@@ -2806,7 +2809,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
           || t.match(/(两名|两个|两名以上|三名|三个|四名|四个|数名|多名)[^，。；]{0,6}(?:男人|男性|男子|宾客|债主|打手)/);
         _totalMen = totalMatch ? _wordToNumber(totalMatch[1]) : 3;
       }
-      _totalMen = Math.max(2, Math.min(2, _totalMen));
+      _totalMen = _totalMen >= 2 ? 2 : 2;
     }
   }
   const _maleRoster = _activeMultipleMen
@@ -2839,16 +2842,19 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   // 从当前主题/剧本提取一次服装锚点（不是硬编码锁），只写在 Subject/summary，防止 H3 中途换色。
   // 图片直出时不能把文本里的颜色/服装当成硬锚点：Picture 1 才是画面里实际服装的唯一依据。
   const wardrobeAnchorItems = _imageSrc ? '' : extractWardrobe(`${script}\n${themeHint}`);
-  const wardrobeAnchor = wardrobeAnchorItems ? `Wardrobe from the current theme: ${wardrobeAnchorItems}; keep these colors and pieces consistent until they are removed.` : '';
+  const wardrobeAnchor = (storyboardSafe || !wardrobeAnchorItems) ? '' : `Wardrobe from the current theme: ${wardrobeAnchorItems}; keep these colors and pieces consistent until they are removed.`;
   const shotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction; torso, shoulders, hips and limbs stay connected and naturally aligned on the same body, with clear weight-bearing support (floor, wall, chair, bed, deck or other surface present in the scene) and clear physically plausible contact points; only during penetration are the two hips aligned and joined at the clear contact point; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet. For medium and wide shots show both bodies and their supporting surfaces clearly; for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position.';
-  let framedShots = _imageLike0 ? shots : (detected === 'coercive' && hasMan ? ensureCoerciveArc(shots, sceneText, shotCount) : shots);
+  const storyboardShotRule = 'One shot = one continuous camera setup and one continuous action. Never combine two camera angles, an internal cut, or two locations inside one shot. Keep each person in one fixed facing direction; torso, shoulders, hips and limbs stay connected and naturally aligned on the same body, with clear weight-bearing support (floor, wall, chair, bed, deck or other surface present in the scene) and physically plausible contact points where the shot text calls for contact; no overlapping torsos, no twisted spines, no extra or detached limbs, no floating feet. For medium and wide shots show both bodies and their supporting surfaces clearly; for close-ups frame only the body parts named in that shot. Do not describe a body part the camera cannot see from that position.';
+  let framedShots = storyboardSafe
+    ? shots
+    : (_imageLike0 ? shots : (detected === 'coercive' && hasMan ? ensureCoerciveArc(shots, sceneText, shotCount) : shots));
   // 裸体状态持久化：从“全部脱光”那一镜开始，后续每镜都显式标注两人全裸，
   // 防止 H3 在分段边界把衣服“穿回去”。
   let nudeFrom = (_imageSrc && _imageFirstFrame && _imageFirstFrame.state === 'nude' && (!hasMan || _imageFirstFrame.bothNude)) ? 0 : -1;
   const SEX_VERB = /(?:fucks?|thrusts?|drives?|enters?|pounds?|penetrat\w*|strokes?|hips|takes her|pins her|bends her|knees?|mouth|gags?|sucks?|licks?|spanks?|slaps?|fingers?|rubs?|throat|oral|rides?|lap|creampie|finishes?|pulls? out|slams?|join)/i;
   const _nudeTail = hasMan ? 'Both are fully nude; no clothing on either body.' : _imageTwoWomenCue ? 'Both women are fully nude; no clothing remains on either body.' : 'She is fully nude; no clothing remains on her body.';
   const _nudeDetect = /(?:strips? the last garment|completely nude|no clothing remains|fully nude too|is now fully nude|she is fully nude|already fully nude)/i;
-  framedShots = framedShots.map((s, i) => {
+  if (!storyboardSafe) framedShots = framedShots.map((s, i) => {
     if (nudeFrom < 0 && _nudeDetect.test(s)) nudeFrom = i;
     if (nudeFrom >= 0 && i > nudeFrom) {
       // 后续镜已经带全裸状态说明时，不再叠加第二遍相同的裸体尾句（避免重复脱衣/重复状态）。
@@ -2937,7 +2943,9 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     const activeSex = /(?:thrust\w*|penetrat\w*|inside\s+(?:her|his)|enters?\s+her|cock\s+(?:is\s+)?inside|buried\s+(?:in|inside)\s+her|creampie|finish(?:es)?\s+inside)/i.test(_imageTextForWardrobe);
     return activeSex ? ` His ${m[0]} stay pulled down only as far as needed for the act, in the exact position visible in the opening frame; do not pull them back up.` : '';
   })();
-  const _photoManState = _imageSrc && _imageFirstFrame
+  const _photoManState = storyboardSafe
+    ? 'He wears only the clothing explicitly described for him by the current screenplay; follow each shot\'s written clothing state exactly. Keep his clothing on unless the screenplay contains an explicit undress beat for him; never default to undress or nudity.'
+    : (_imageSrc && _imageFirstFrame
     ? (_imageFirstFrame.maleFullyNude || _imageFirstFrame.bothNude
       ? 'The opening frame shows him already fully nude; keep that exact nude state from Shot 1 onward, never add clothing or reset him to dressed.'
       : _imageFirstFrame.maleExposed
@@ -2949,7 +2957,7 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
       : _imageFirstFrame.state === 'clothed'
         ? 'The opening frame shows him clothed; keep the exact clothing visible in Picture 1 until the detailed_description reaches the undress beat, then he removes his trousers and boxers and is fully nude from that shot onward.'
         : 'Preserve the male clothing state visible in Picture 1; do not invent garments.')
-    : 'wearing the clothing from Picture 2, or the clothing described by the current theme, no bicycle. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.';
+    : 'wearing the clothing from Picture 2, or the clothing described by the current theme, no bicycle. If the detailed_description reaches the undress beat, he removes his trousers and boxers and is fully nude from that shot onward.');
   const _multiSubject2Note = _activeMultipleMen
     ? ` He is Subject 2 (@Man), the primary adult man of exactly ${_totalMen} adult men in this sequence — ${_maleRoster[0] || 'the primary adult male'}; keep him clearly distinct from every other man.`
     : '';
@@ -2966,9 +2974,21 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
     ? '{"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}'
     : '{"S1":"Chinese (Mandarin)_Adult_Female_Soft"}';
 
-  const framework = (_forcedTheme || (_activeMultipleMen && _coerciveCue)) ? 'coercive' : detectFramework(script, hasMan);
+  const framework = _classification.framework;
   const frameworkMeta = H3_FRAMEWORKS[framework];
-  const frameworkHint = framework === 'coercive'
+  const _castRuleHint = _classification.partner === 'multi_male'
+    ? ' Cast framework: multi-man — at least two distinct adult men are active in every explicit shot after the prologue; never collapse into one man or leave the second man idle.'
+    : _classification.partner === 'single_male'
+      ? ' Cast framework: exactly one adult man and one adult woman; no second man, no duplicate/clone.'
+      : _classification.partner === 'lesbian'
+        ? ' Cast framework: two adult women only; no male participant, no male voice, no penetration by a man.'
+        : ' Cast framework: solo adult woman only; no male participant and no male voice.';
+  const _consentRuleHint = _classification.consent === 'coercive'
+    ? ' Relationship framework: coercive/forced — resistance, coercion and the requested dark acts are allowed only as written; ending follows the coercive arc.'
+    : ' Relationship framework: consensual/normal — mutual desire and balanced reactions; never inject violence, threats, crying, restraint or coercion.';
+  const frameworkHint = storyboardSafe
+    ? 'Storyboard framework: follow the screenplay\'s own shot list beat by beat in strict forward order; keep every shot in exactly one location with one continuous camera setup.' + _castRuleHint + _consentRuleHint
+    : framework === 'coercive'
     ? 'Coercive action framework: actions follow only the written shot list, beat by beat; the female starts resisting and gradually weakens into submission only where the shots describe it; never add an act that is not written. Dialogue stays sparse.'
     : framework === 'consensual'
       ? 'Consensual framework: mutual response, oral/penetration/climax allowed, balanced dialogue.'
@@ -2993,7 +3013,9 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
   const _imgFirstActTop = _imageSrc ? detectImageFirstFrameSexAct(_imageSrc) : 'none';
   const _imgStartsInSex = _imgFirstActTop !== 'none' || _imageFirstFrame?.state === 'nude';
   const _isGloryWallTop = !!_imageSrc && IMAGE_GLORY_WALL_RE.test(_imageSrc);
-  const _storyArc = hasMan
+  const _storyArc = storyboardSafe
+    ? 'Story arc: follow the screenplay\'s shot order and the user\'s theme exactly; the opening establishes the ordinary situation in the opening outfit, each later shot advances exactly one written story beat, and the ending is the ending written in the screenplay; no template climax, no invented nudity, no repeated establishing shot.'
+    : hasMan
     ? (_isGloryWallTop
       ? 'Story arc: locked glory-hole rear-entry only; stay at the same concrete wall and padded opening, continue the first-frame penetration without changing position or location, vary depth, rhythm and camera while keeping the same waist-locked rear-entry, and end with the explicit finish specified in the detailed_description at that same opening; no oral, no room, no bed, no other position.'
       : (_imageLike0
@@ -3002,15 +3024,19 @@ export function buildH3FromScript(script: string, hasMan: boolean, malePicture: 
           : 'Story arc: follow the detailed_description shot order; undress and brief foreplay, at most one continuous oral block if written, then each penetration position as one continuous block; never alternate back and forth between oral and penetration or repeat the same entry; finish exactly as written.')
         : 'Story arc: contained tension, undressing, escalating intimacy, one continuous oral/foreplay block if written, then multiple varied penetration positions held for several shots each, then an explicit climax that ends in either oral ejaculation into her mouth or an internal creampie; each change is motivated by a line of dialogue or a physical shift, never a random reset or repeated insertion.'))
     : '';
+  const subject1WardrobeRule = storyboardSafe
+    ? 'Picture 1 defines face, hair, hairstyle, skin tone, body proportions and breast size/shape ONLY. Clothing and nudity state follow each shot\'s written text in detailed_description; Shot 1 starts exactly on the opening state visible in Picture 1, and later shots change clothing only where their written text explicitly changes it; never default to nudity or undress.'
+    : wardrobeRule;
+  const subject1Line = `<Subject 1> is @Woman <Picture 1> — the exact adult woman shown in Picture 1. ${subject1WardrobeRule} ${wardrobeAnchor} ${storyboardSafe ? storyboardShotRule : shotRule} ${sceneAnchor} Clothing, undressing and nudity follow the detailed_description exactly; never reset clothing at a segment boundary.`;
   const prompt = `subject_definitions:
-<Subject 1> is @Woman <Picture 1> — the exact adult woman shown in Picture 1. Picture 1 defines face, hair, hairstyle, skin tone, body proportions and breast size/shape ONLY. ${wardrobeRule} ${wardrobeAnchor} ${shotRule} ${sceneAnchor} Clothing, undressing and nudity follow the detailed_description exactly; never reset clothing at a segment boundary.
+${subject1Line}
 ${subject2}${_extraManDefs ? `\n${_extraManDefs}` : ''}
 
 summary:
 [reference generation] ${summaryFirst} ${frameworkHint} ${_storyArc} The sequence ends with the final beat written in the screenplay; no action is added or substituted by a template. No scene change, no character change, ${_activeMultipleMen ? 'only the adult men named in the detailed_description are present; no other person is added.' : 'no extra person.'}
 
 retention_analysis:
-<Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. Clothing colors, fabric, cut and exposed areas follow Picture 1; only explicit undress beats in the detailed_description change that state, and nothing is recolored or reset.
+<Subject 1> <Picture 1>: fully_preserved — identity, face, hair and body come from the reference image. ${storyboardSafe ? 'Clothing and nudity state follow each shot\'s written text in the detailed_description; Shot 1 matches the opening state visible in Picture 1, and nothing changes except where the shot text explicitly changes it; never default to nudity or undress.' : 'Clothing colors, fabric, cut and exposed areas follow Picture 1; only explicit undress beats in the detailed_description change that state, and nothing is recolored or reset.'}
 <Picture 1> identity reference: fully_preserved for face, hair and body; Picture 1 is the opening frame reference for Shot 1 only, then the scene continues in the same location with the written continuity.
 ${malePicture ? '<Picture 2> identity: fully_preserved — the male lead face, hair and body come only from Picture 2.' : ''}${_extraManRetention ? `\n${_extraManRetention}` : ''}
 Scene and action: fully_preserved from Picture 1 and the written scene; only the written shot progression changes.
@@ -3018,13 +3044,21 @@ Scene and action: fully_preserved from Picture 1 and the written scene; only the
 detailed_description:
 ${body}
 
-overall_soundscape: Location ambience, fabric friction, breathing and the physical sounds implied by the written actions; dialogue only from the <d> tags; NO music, NO BGM, NO soundtrack, NO score, NO instrumental, no gibberish, no narration.
+overall_soundscape: ${storyboardSafe ? 'Quiet room tone and the natural ambient sounds implied by the written actions; breathing and fabric rustle only where the shot text calls for them; dialogue only from the <d> tags; NO music, NO BGM, NO soundtrack, NO score, NO instrumental, no gibberish, no narration, no invented voices.' : 'Location ambience, fabric friction, breathing and the physical sounds implied by the written actions; dialogue only from the <d> tags; NO music, NO BGM, NO soundtrack, NO score, NO instrumental, no gibberish, no narration.'}
 non_diegetic_music: None
 speaker_mapping: ${speakerMap}`;
 
-  const assembled = cleanSpeakerProse(sanitizeAgeTerms(enforceH3Speakers(applyFramework(normalizeDialogueSpeakers(normalizeH3PromptStructure(prompt, { shotCount: actualShots, groping: _imageLike0 ? false : undefined, coercive: _imageLike0 ? false : undefined })), framework))));
+  const structured = normalizeH3PromptStructure(prompt, {
+    shotCount: actualShots,
+    groping: _imageLike0 ? false : undefined,
+    coercive: _imageLike0 ? false : _coerciveCue,
+    storyboardSafe,
+  });
+  // 所有入口（含 storyboardSafe 智能扩写）统一套用分类得到的框架：solo 去男声、lesbian 转女声、
+  // coercive 限命令/求饶与预算、consensual 保持双向对白与自愿语气；剧情/分镜顺序仍完全来自当前剧本。
+  const assembled = cleanSpeakerProse(sanitizeAgeTerms(enforceH3Speakers(applyFramework(normalizeDialogueSpeakers(structured), framework))));
   // 第二次自检：按框架规则再清洗一次，确保可直接生视频。
-  const checked = selfCheckH3Prompt(assembled);
+  const checked = selfCheckH3Prompt(assembled, { storyboardSafe });
   if (checked.issues.length) {
     console.info('[h3-selfcheck]', checked.issues.join(', '));
   }
@@ -3042,7 +3076,9 @@ speaker_mapping: ${speakerMap}`;
   const _isGloryWallChk = !!_imageSrc && IMAGE_GLORY_WALL_RE.test(_imageSrc);
   const _fixedPosition = _isGloryWallChk ? buildWallLockedConstraint(_imageSrc) : undefined;
   const _gloryWallLoc = _isGloryWallChk ? (/\bindustrial\b|工业/i.test(_imageSrc) ? 'industrial concrete wall' : 'concrete wall') : '';
-  const _logic = enforceH3LogicSelfCheck(_canon.text, {
+  const _logic = storyboardSafe
+    ? { prompt: _canon.text, issues: [] as string[], repairs: [] as string[], remaining: [] as string[], passed: true }
+    : enforceH3LogicSelfCheck(_canon.text, {
     imagePrompt: _imageSrc,
     themeHint,
     firstFrameImage: !!_imageSrc,
@@ -3064,7 +3100,10 @@ speaker_mapping: ${speakerMap}`;
   // POV 视觉画面升级：智能扩写 / 随机抽卡 生成的 H3 提示词统一补齐严格第一人称 POV 分镜 + VOCAL LOCK。
   // 按时长（由镜头数换算）递增 POV 数量；只对含 [Shot N] 的露骨提示词生效，普通内容原样返回。
   const _povDuration = shotCount >= 18 ? 120 : shotCount >= 10 ? 60 : shotCount >= 7 ? 30 : 15;
-  return applyPovVisualUpgrade(_finalPrompt, { duration: _povDuration });
+  // 智能扩写/分镜严格按剧本逐镜还原：不能再用通用 POV 层把所有镜头改写成“裸体 POV + 淫叫”，
+  // 否则会把跑步/对峙/搬运等出场镜头强制裸体、并复制插入镜头，破坏衣着与剧情连续性。
+  if (storyboardSafe) return _finalPrompt;
+  return applyPovVisualUpgrade(_finalPrompt, { duration: _povDuration, gangbang: _activeMultipleMen });
 }
 
 export let H3_LAST_SELF_CHECK: string[] = [];
@@ -3498,6 +3537,22 @@ function VideoElapsed({ startTime, active }: { startTime?: number; active?: bool
 
 // ─── Expand Mode ─────────────────────────────────────────────────────────────
 
+type ExpandVideoUiState = { loading?: boolean; url?: string; urls?: string[]; total?: number; done?: number; error?: string; startTime?: number };
+
+/** 从视频预览状态中剔除用户已删除的 URL（成片与分段都支持单独删除）。 */
+function filterExpandVideoState(state: ExpandVideoUiState | undefined, hidden: string[] | null | undefined): ExpandVideoUiState | undefined {
+  if (!state) return state;
+  if (!hidden?.length) return state;
+  const allUrls = (state.urls || []).filter(Boolean);
+  const urls = allUrls.filter((u) => !hidden.includes(u));
+  const url = state.url && !hidden.includes(state.url) ? state.url : undefined;
+  const removedSegments = allUrls.length - urls.length;
+  const total = state.loading
+    ? Math.max(0, (Number(state.total) || 0) - removedSegments)
+    : urls.length;
+  return { ...state, url, urls, total };
+}
+
 function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskManager, apiKey, onNavigate, digitalHumanMode, setDigitalHumanMode, selectedGirlfriend, selectedAnchors, setSelectedGirlfriend, img2imgAspectRatio, setImg2imgAspectRatio, imageModel, setImageModel }: {
   onError: (msg: string) => void; onSuccess: (msg: string) => void; loading: boolean; setLoading: (v: boolean) => void; r18Mode: boolean;
   taskManager: TaskManagerReturn; apiKey: string; onNavigate?: (tab: TabType) => void;
@@ -3530,10 +3585,14 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const [resolution, setResolution] = useState(0.5);
   const [aspectRatio, setAspectRatio] = useState('9:16');
   const [poseRefLabel, setPoseRefLabel] = useState('');
-  const [mainVideo, setMainVideo] = useState<{loading:boolean;url?:string;error?:string}>({ loading: false });
-  const [cardVideoStates, setCardVideoStates] = useState<Record<string, { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number }>>({});
+  const [mainVideo, setMainVideo] = useState<{loading:boolean;url?:string;urls?:string[];total?:number;done?:number;error?:string}>({ loading: false });
+  const [cardVideoStates, setCardVideoStates] = useState<Record<string, { loading: boolean; url?: string; urls?: string[]; total?: number; done?: number; error?: string; startTime?: number }>>({});
+  /** 每个结果卡被用户从预览里删除的视频 URL；同步隐藏实时状态并持久化到历史 videos 中 */
+  const [hiddenVideoUrls, setHiddenVideoUrls] = useState<Record<string, string[]>>({});
   const [count, setCount] = useState(savedExpand?.count || 5);
-  const [results, setResults] = useState<{ id: string; original: string; prompt: string; r18: boolean }[]>(savedExpand?.results || []);
+  const [results, setResults] = useState<{ id: string; original: string; prompt: string; r18: boolean; fromHistory?: boolean }[]>(savedExpand?.results || []);
+  /** 当前提示词列表对应的扩写历史 ID；视频状态变化时回写到它的 videos 字段 */
+  const activeExpandHistoryIdRef = useRef<string | null>(null);
   const expandRunIdRef = useRef(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
@@ -3597,37 +3656,163 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     setLoopRoutes(auto.loopRoutes);
     return true;
   }, [activeWorkflowId]);
+  const expandTaskListRef = useRef<VideoTaskListHandle>(null);
+  const [videoTasks, setVideoTasks] = useState<VideoTask[]>([]);
+  const currentTopVideoPrompt = (
+    outputText
+    || results[selectedOutputIdx]?.prompt
+    || results.find((r) => r.prompt && !r.prompt.startsWith('[错误]'))?.prompt
+    || ''
+  ).trim();
+
+  // 视频任务由 VideoTaskList 统一托管（持久化、轮询、预览、下载）。
+  // 这里只订阅它的任务状态来驱动“主按钮 loading”和每张结果卡片的预览，
+  // 不再自己轮询，避免刷新/返回后出现双轮询、丢状态或重复写历史。
   useEffect(() => {
-    const done = readMainVideoDone();
-    if (outputText && done[outputText]) setMainVideo({ loading: false, url: done[outputText] });
-  }, [outputText]);
-  const mainResumeRef = useRef(false);
-  useEffect(() => {
-    if (mainResumeRef.current || !apiKey) return;
-    const p = readMainPending();
-    if (!p) return;
-    mainResumeRef.current = true;
-    setMainVideo({ loading: true });
-    void (async () => {
-      try {
-        for (let i = 0; i < 480; i++) {
-          await new Promise((r) => setTimeout(r, 5000));
-          const data = await pollDaotaiTask(apiKey, p.taskId);
-          if (data.status === 'SUCCESS') {
-            const url = data.video_url || data.output?.video_url || data.url;
-            if (url) { setMainVideo({ loading: false, url }); saveMainVideoDone(p.promptKey, url); }
-            clearMainPending();
-            return;
-          }
-          if (data.status === 'FAILED') throw new Error(data.message || '视频生成失败');
-        }
-        throw new Error('视频生成超时');
-      } catch (err) {
-        setMainVideo({ loading: false, error: err instanceof Error ? err.message : '视频生成失败' });
-        clearMainPending();
+    // 任务列表在刷新恢复/外部任务合并后不保证顺序；始终按提交时间取最新任务，
+    // 否则同一张卡重新生视频时会一直命中旧任务，预览停留在旧视频直到刷新。
+    const tasksNewestFirst = [...videoTasks].sort((a, b) => (Number(b.startTime) || 0) - (Number(a.startTime) || 0));
+    const latestFor = (prompt: string, cardId?: string, allowPromptMatch = false) => {
+      // 优先用卡片唯一 ID 绑定；多条提示词内容完全相同时，不能仅按 prompt 匹配，
+      // 否则点其中一条生视频会让所有同文本卡片一起显示“视频生成中”并全部禁用。
+      if (cardId) {
+        const byCard = tasksNewestFirst.find((t) => t.sourceCardId === cardId);
+        if (byCard) return byCard;
       }
-    })();
-  }, [apiKey]);
+      const p = (prompt || '').trim();
+      if (!p) return undefined;
+      const legacyOrPromptMatch = tasksNewestFirst.find((t) => (t.prompt || '').trim() === p);
+      if (!allowPromptMatch && legacyOrPromptMatch?.sourceCardId && cardId && legacyOrPromptMatch.sourceCardId !== cardId) {
+        return undefined;
+      }
+      return legacyOrPromptMatch;
+    };
+    const stateOf = (t: VideoTask): { loading: boolean; url?: string; urls?: string[]; total?: number; done?: number; error?: string; startTime?: number } => {
+      const segUrls = (t.segmentVideos || []).filter(Boolean);
+      const prog = t.segmentProgress || [];
+      const total = Math.max(Number(t.segmentTotal) || 0, prog.length, segUrls.length);
+      if (t.status === 'FINISHED') {
+        return { loading: false, url: t.images?.[0], urls: segUrls, total: total || segUrls.length, done: segUrls.length, startTime: t.startTime };
+      }
+      if (t.status === 'FAILED') {
+        return {
+          loading: false,
+          url: segUrls.length > 0 ? t.images?.[0] : undefined,
+          urls: segUrls,
+          total: total || segUrls.length,
+          done: segUrls.length,
+          error: t.error || '视频生成失败',
+          startTime: t.startTime,
+        };
+      }
+      // RUNNING/QUEUEING：已完成的分段先展示，其余显示生成中
+      return { loading: true, urls: segUrls, total: total || segUrls.length, done: segUrls.length, startTime: t.startTime };
+    };
+
+    const topResult = results[selectedOutputIdx];
+    const topCardId = topResult?.id;
+    const topTask = latestFor(currentTopVideoPrompt, topCardId, !!topResult?.fromHistory);
+    if (topTask) {
+      const filteredTop = filterExpandVideoState(stateOf(topTask), topCardId ? hiddenVideoUrls[topCardId] : undefined);
+      setMainVideo(filteredTop ? { ...filteredTop, loading: !!filteredTop.loading } : { loading: false });
+    } else {
+      setMainVideo((prev) => (prev.loading || prev.url || prev.error ? { loading: false } : prev));
+    }
+
+    setCardVideoStates((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const r of results) {
+        // 历史记录的卡片 ID 可能已换新（hist-*）或原 cardId 的 videoTask 还在，
+        // 没有 cardIds/cardIds 不一致时按 prompt 兜底，确保旧历史记录也能找回视频预览。
+        const t = latestFor(r.prompt, r.id, !!r.fromHistory);
+        if (!t) {
+          // 之前可能按相同 prompt 误挂了别的卡片的“生成中”状态，发现该任务其实绑在另一张卡上时立即清掉
+          const old = prev[r.id];
+          const p = (r.prompt || '').trim();
+          const boundToOtherCard = !!old && !!p && videoTasks.some(
+            (vt) => (vt.prompt || '').trim() === p && !!vt.sourceCardId && vt.sourceCardId !== r.id,
+          );
+          if (boundToOtherCard) {
+            next[r.id] = { loading: false };
+            changed = true;
+          }
+          continue;
+        }
+        const filteredSt = filterExpandVideoState(stateOf(t), hiddenVideoUrls[r.id]) || { loading: false };
+        const st = { ...filteredSt, loading: !!filteredSt.loading };
+        const old = prev[r.id];
+        if (
+          !old
+          || old.loading !== st.loading
+          || old.url !== st.url
+          || old.error !== st.error
+          || old.startTime !== st.startTime
+          || old.total !== st.total
+          || old.done !== st.done
+          || (old.urls || []).join('|') !== (st.urls || []).join('|')
+        ) {
+          next[r.id] = st;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [videoTasks, currentTopVideoPrompt, results, selectedOutputIdx, hiddenVideoUrls]);
+
+  // 把视频任务的最新状态回写到当前扩写历史：历史记录重新打开时可直接恢复
+  // 分段/最终成片预览（不依赖 VideoTaskList 的 24 小时任务缓存是否还在）。
+  useEffect(() => {
+    const hid = activeExpandHistoryIdRef.current;
+    if (!hid || results.length === 0) return;
+    const historyItem = getExpandHistory().find((h) => h.id === hid);
+    if (!historyItem) return;
+    const prompts = historyItem.prompts || [];
+    if (prompts.length === 0) return;
+    let changed = false;
+    let hiddenChanged = false;
+    const nextHiddenVideos: (string[] | null)[] = prompts.map((_, i) => historyItem.hiddenVideos?.[i] || null);
+    const nextVideos: (ExpandHistoryVideo | null)[] = prompts.map((prompt, i) => {
+      const existing = historyItem.videos?.[i] || null;
+      const rid = historyItem.cardIds?.[i];
+      const result = (rid ? results.find((r) => r.id === rid) : undefined)
+        || results.find((r) => r.id !== rid && r.prompt === prompt);
+      const hidden = result ? (hiddenVideoUrls[result.id] || historyItem.hiddenVideos?.[i] || []) : (historyItem.hiddenVideos?.[i] || []);
+      if (result && hiddenVideoUrls[result.id]?.length && (historyItem.hiddenVideos?.[i] || []).join('|') !== hidden.join('|')) {
+        nextHiddenVideos[i] = hidden;
+        hiddenChanged = true;
+      }
+      const existingAfterHidden = existing ? filterExpandVideoState(existing, hidden) as ExpandHistoryVideo : null;
+      if (!result) return existingAfterHidden;
+      const st = cardVideoStates[result.id];
+      if (!st) return existingAfterHidden;
+      // 空状态（loading:false 且无 url/error）不覆盖历史里已有的预览
+      if (!st.loading && !st.url && !(st.urls?.length) && !st.error) return existingAfterHidden;
+      const next: ExpandHistoryVideo = filterExpandVideoState({
+        loading: !!st.loading,
+        url: st.url,
+        urls: st.urls || [],
+        total: st.total,
+        done: st.done,
+        error: st.error,
+      }, hidden) as ExpandHistoryVideo;
+      const prev = existingAfterHidden || {};
+      if (
+        !!prev.loading === next.loading
+        && prev.url === next.url
+        && (prev.urls || []).join('|') === (next.urls || []).join('|')
+        && prev.total === next.total
+        && prev.done === next.done
+        && prev.error === next.error
+      ) return existingAfterHidden;
+      changed = true;
+      return next;
+    });
+    if (changed || hiddenChanged) {
+      updateExpandHistory(hid, { videos: nextVideos, hiddenVideos: nextHiddenVideos });
+      if (changed) setHistory(getExpandHistory());
+    }
+  }, [results, cardVideoStates, hiddenVideoUrls]);
   const [generatingMain, setGeneratingMain] = useState(false);
   const [girlfriendUploading, setGirlfriendUploading] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() => getFavorites());
@@ -3713,6 +3898,9 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // ── handleGenerate: streaming NDJSON — slots appear instantly, update in real time ──
   const handleGenerate = async () => {
     if (!input.trim()) { onError('请输入描述内容'); return; }
+    // 新一轮生成会替换当前 results；在历史保存前不要写入旧历史的 videos
+    activeExpandHistoryIdRef.current = null;
+    setHiddenVideoUrls({});
 
     // ── "生视频" 路径：本地生成 H3 视频提示词（不走后端） ──
     // 用户在「智能扩写」选「生视频」时，需要两步模型调用：
@@ -3730,18 +3918,10 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       setMainVideo({ loading: false });
       setCardVideoStates({});
       try {
-        // 借鉴图生视频主题预设库的姿势/镜头递进（仅在点击生成时按需加载主题库，不拖慢首屏）
+        // 故事分镜模式只服从用户主题与固定五幕框架：不再拼接图生视频主题预设库的姿势/剧情参考，
+        // 避免图书馆里的固定动作、服装或结局污染当前主题（这是"不是同一主题/固定动作"的来源之一）。
         setPoseRefLabel('');
-        let expandInput = input.trim();
-        try {
-          const poseRef = await buildExpandThemePoseReference(expandInput);
-          if (poseRef) {
-            expandInput = `${expandInput}\n\n${poseRef.block}`;
-            setPoseRefLabel(poseRef.titles.join('、'));
-          }
-        } catch (e) {
-          console.warn('[expand] theme pose reference skipped:', e);
-        }
+        const expandInput = input.trim();
         const baseId = `h3-${Date.now()}`;
         const ids = Array.from({ length: count }, (_, i) => `${baseId}-${i}`);
         // 先用 N 个空槽位让 UI 立即可见
@@ -3829,7 +4009,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                     if (err) reject(err); else resolve(value);
                   };
                   void streamExpandPrompt(
-                    `${expandInput}\n\nIMPORTANT: return a complete 120-second screenplay with EXACTLY 26 numbered SHOT headings SHOT 1..SHOT 26, each 60-100 words, varied director's shot sizes, camera movements, angles and 4 first-person POV shots. Do not stop at 12 shots and do not return a summary.`,
+                    `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26 (60-100 words each), strictly following the 5-act story framework and the topic's own order. Each shot has exactly one location, one camera setup and one continuous action. ${r18Mode ? 'This is an explicit R18 adult video: keep the theme\'s clothed opening and undress beat in Shots 1-6, then follow the theme\'s own setting, restraints and cast to choose explicit penetration positions. Do NOT default to doggy/cowgirl/missionary: if she is tied to a scaffold/frame, use standing scaffold-bound positions (standing forced oral, standing bent-over rear entry against the scaffold, suspended or lifted-leg standing rear entry at the scaffold); for rape/轮奸/gangbang themes prioritize the theme-library rape/gangbang position beats (forced oral/deepthroat, alternating men, spit-roast, double blowjob, 69, standing and suspended rear entry, cowgirl with standing oral, pile-driver when it fits). Include at least four strict first-person POV shots (alternating male and female POV where both appear) plus varied director coverage: wide establishing, medium two-shot, over-the-shoulder, tracking, reaction close-up and explicit detail inserts; a POV shot never shows the camera-holder\'s face or head. Name anatomy and acts plainly in English, keep the theme\'s consent/coercion dynamic and restraints consistent, and never use filler such as "nothing new happens" or "The shot holds on this single moment".' : 'Keep wardrobe continuity, add no invented nudity or acts, and do not require POV unless the topic explicitly asks for it.'} Do not stop at 12 shots and do not return a summary.`,
                     'script', r18Mode, 1, i, undefined, false, undefined,
                     {
                       onDelta: ({ text }) => { acc += text; },
@@ -3854,7 +4034,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             const hasMaleRole = /(\bman\b|\bmale\b|\bhe\b|\bhis\b|\bhim\b|男子|男人|男性|男友|男主|大叔|痴汉|猥琐|色狼|老汉|叔叔|黑人|黑男|男)/i.test(`${scriptText} ${input}`);
             const h3Anchors = selectedAnchors.length ? selectedAnchors : ([getDefaultAnchor('female'), getDefaultAnchor('male')].filter(Boolean) as GirlfriendPreset[]);
             const buildExpandH3 = (src: string) => {
-              const built = normalizeDialogueSpeakers(applyAnchorNames(buildH3FromScript(src, hasMaleRole, hasMaleRole, EXPAND_VIDEO_SHOT_COUNT, input, r18Mode), h3Anchors));
+              const built = normalizeDialogueSpeakers(applyAnchorNames(buildH3FromScript(src, hasMaleRole, hasMaleRole, EXPAND_VIDEO_SHOT_COUNT, input, r18Mode, true), h3Anchors));
               return built ? finalizeExpandThemePrompt(built, { topic: input.trim(), plannedSeconds: EXPAND_VIDEO_PLANNED_SECONDS }) : '';
             };
             let h3 = buildExpandH3(scriptText);
@@ -3870,7 +4050,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                   if (err) reject(err); else resolve(value);
                 };
                 void streamExpandPrompt(
-                  `${expandInput}\n\nIMPORTANT: return a complete 120-second screenplay with EXACTLY 26 numbered SHOT headings SHOT 1..SHOT 26, each with concrete visual action, camera coverage and 4 first-person POV shots; no summary.`,
+                  `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26, each with one concrete visual action, one location, one camera setup and explicit wardrobe continuity; strictly follow the topic's own order and ${r18Mode ? 'use theme-compatible explicit positions (scaffold-bound → standing positions; rape/gangbang → theme-library positions), include at least four strict first-person POV shots and varied director coverage, never default to doggy/cowgirl/missionary' : 'do not invent nudity, acts or POV'}; no summary.`,
                   'script', r18Mode, 1, i, undefined, false, undefined,
                   {
                     onDelta: ({ text }) => { acc += text; },
@@ -3939,14 +4119,17 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         }
 
         // 持久化到历史记录（只存成功的）
-        const successfulPrompts = sorted.filter((s) => !s.error).map((s) => s.prompt);
+        const successfulResults = sorted.filter((s) => !s.error);
+        const successfulPrompts = successfulResults.map((s) => s.prompt);
         if (successfulPrompts.length > 0) {
-          addExpandHistory({
+          const savedHistoryId = addExpandHistory({
             original: input.trim(),
             type,
             r18: r18Mode,
             prompts: successfulPrompts,
+            cardIds: successfulResults.map((s) => s.id),
           });
+          activeExpandHistoryIdRef.current = savedHistoryId;
           setHistory(getExpandHistory());
         }
 
@@ -4053,16 +4236,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                 setLoading(false);
                 setPendingExpandHandles((prev) => { const n = { ...prev }; delete n[handleKey]; return n; });
                 // Persist all fully-completed slots to history
-                const completed = resultsRef.current
-                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'))
-                  .map((r) => r.prompt);
+                const completedResults = resultsRef.current
+                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'));
+                const completed = completedResults.map((r) => r.prompt);
                 if (completed.length > 0) {
-                  addExpandHistory({
+                  const savedHistoryId = addExpandHistory({
                     original: input.trim(),
                     type,
                     r18: r18Mode,
                     prompts: completed,
+                    cardIds: completedResults.map((r) => r.id),
                   });
+                  activeExpandHistoryIdRef.current = savedHistoryId;
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current(`成功生成 ${pendingExpandFailed > 0 ? `${completed.length} 个（${pendingExpandFailed} 个失败）` : `${completed.length} 个`}提示词`);
@@ -4097,16 +4282,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               if (next <= 0) {
                 setLoading(false);
                 setPendingExpandHandles((prev) => { const n = { ...prev }; delete n[handleKey]; return n; });
-                const completed = resultsRef.current
-                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'))
-                  .map((r) => r.prompt);
+                const completedResults = resultsRef.current
+                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'));
+                const completed = completedResults.map((r) => r.prompt);
                 if (completed.length > 0) {
-                  addExpandHistory({
+                  const savedHistoryId = addExpandHistory({
                     original: input.trim(),
                     type,
                     r18: r18Mode,
                     prompts: completed,
+                    cardIds: completedResults.map((r) => r.id),
                   });
+                  activeExpandHistoryIdRef.current = savedHistoryId;
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current?.(`生成完成，成功 ${completed.length} 个`);
@@ -4122,16 +4309,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               if (c > 0) {
                 setLoading(false);
                 setPendingExpandHandles((prev) => { const n = { ...prev }; delete n[handleKey]; return n; });
-                const completed = resultsRef.current
-                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'))
-                  .map((r) => r.prompt);
+                const completedResults = resultsRef.current
+                  .filter((r) => r.prompt && !r.prompt.startsWith('[错误]'));
+                const completed = completedResults.map((r) => r.prompt);
                 if (completed.length > 0) {
-                  addExpandHistory({
+                  const savedHistoryId = addExpandHistory({
                     original: input.trim(),
                     type,
                     r18: r18Mode,
                     prompts: completed,
+                    cardIds: completedResults.map((r) => r.id),
                   });
+                  activeExpandHistoryIdRef.current = savedHistoryId;
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current(`生成完成，成功 ${successful} 个`);
@@ -4167,17 +4356,138 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     });
   };
 
-  const handleDeleteHistory = (id: string) => { removeExpandHistory(id); setHistory(getExpandHistory()); };
+  const handleDeleteHistory = (id: string) => {
+    removeExpandHistory(id);
+    if (activeExpandHistoryIdRef.current === id) activeExpandHistoryIdRef.current = null;
+    setHistory(getExpandHistory());
+  };
+
+  /** 删除当前结果卡中的单个视频预览（成片或某一段），并记入隐藏列表，防止任务轮询/历史恢复时再次出现 */
+  const handleDeleteVideo = useCallback((cardId: string, url: string) => {
+    if (!cardId || !url) return;
+    setHiddenVideoUrls((prev) => (prev[cardId]?.includes(url) ? prev : { ...prev, [cardId]: [...(prev[cardId] || []), url] }));
+    setCardVideoStates((prev) => {
+      const st = prev[cardId];
+      if (!st) return prev;
+      const allUrls = (st.urls || []).filter(Boolean);
+      const urls = allUrls.filter((u) => u !== url);
+      const next = {
+        ...st,
+        urls,
+        url: st.url === url ? undefined : st.url,
+        total: st.loading ? Math.max(0, (Number(st.total) || 0) - (allUrls.length - urls.length)) : urls.length,
+      };
+      return { ...prev, [cardId]: next };
+    });
+    setMainVideo((prev) => {
+      if (prev.url !== url) return prev;
+      return { loading: prev.loading, urls: (prev.urls || []).filter((u) => u !== url), total: 0 };
+    });
+  }, []);
+
+  /** 从历史记录里删除单个视频预览（历史面板与当前结果卡共用持久化字段 hiddenVideos） */
+  const handleDeleteHistoryVideo = useCallback((hid: string, promptIndex: number, url: string) => {
+    const item = getExpandHistory().find((h) => h.id === hid);
+    if (!item) return;
+    const prevHidden = item.hiddenVideos?.[promptIndex] || [];
+    const nextHiddenForPrompt = Array.from(new Set([...prevHidden, url]));
+    const nextHiddenVideos: (string[] | null)[] = (item.prompts || []).map((_, i) => item.hiddenVideos?.[i] || null);
+    nextHiddenVideos[promptIndex] = nextHiddenForPrompt;
+    const nextVideos: (ExpandHistoryVideo | null)[] = (item.prompts || []).map((_, i) => {
+      const v = item.videos?.[i] || null;
+      if (!v) return null;
+      const urls = (v.urls || []).filter((u) => u !== url);
+      return {
+        ...v,
+        urls,
+        url: v.url === url ? undefined : v.url,
+        total: v.loading ? Math.max(0, (Number(v.total) || 0) - ((v.urls || []).length - urls.length)) : urls.length,
+      };
+    });
+    updateExpandHistory(hid, { videos: nextVideos, hiddenVideos: nextHiddenVideos });
+    setHistory(getExpandHistory());
+    if (activeExpandHistoryIdRef.current === hid) {
+      const cardId = item.cardIds?.[promptIndex]
+        || results.find((r) => r.prompt === item.prompts?.[promptIndex])?.id;
+      if (cardId) {
+        setHiddenVideoUrls((prev) => ({ ...prev, [cardId]: nextHiddenForPrompt }));
+        setCardVideoStates((prev) => {
+          const st = prev[cardId];
+          if (!st) return prev;
+          const allUrls = (st.urls || []).filter(Boolean);
+          const urls = allUrls.filter((u) => u !== url);
+          return {
+            ...prev,
+            [cardId]: {
+              ...st,
+              urls,
+              url: st.url === url ? undefined : st.url,
+              total: st.loading ? Math.max(0, (Number(st.total) || 0) - (allUrls.length - urls.length)) : urls.length,
+            },
+          };
+        });
+        setMainVideo((prev) => {
+          if (prev.url !== url && !(prev.urls || []).includes(url)) return prev;
+          const urls = (prev.urls || []).filter((u) => u !== url);
+          return {
+            ...prev,
+            loading: !!prev.loading,
+            url: prev.url === url ? undefined : prev.url,
+            urls,
+            total: prev.loading
+              ? Math.max(0, (Number(prev.total) || 0) - ((prev.urls || []).length - urls.length))
+              : urls.length,
+          };
+        });
+      }
+    }
+  }, [results]);
 
   const handleHistoryLoad = (item: ExpandHistoryItem) => {
-    setInput(item.original);
-    setResults((item.prompts ?? []).map((prompt, i) => ({
-      id: `hist-${item.id}-${i}`,
+    const prompts = item.prompts ?? [];
+    const loadedResults = prompts.map((prompt, i) => ({
+      // 优先复用历史保存时的卡片 ID，使 VideoTaskList 里按 sourceCardId 绑定的任务
+      // 可以直接被匹配；旧历史没有 cardIds 时用 hist-* 并靠 prompt 兜底匹配。
+      id: item.cardIds?.[i] || `hist-${item.id}-${i}`,
       original: item.original,
       prompt,
       r18: item.r18,
-    })));
-    const prompts = item.prompts ?? [];
+      fromHistory: true,
+    }));
+    setInput(item.original);
+    setResults(loadedResults);
+    activeExpandHistoryIdRef.current = item.id;
+    // 恢复用户之前在历史记录中删除过的视频 URL，避免任务缓存里仍存在的成片/分段又冒出来
+    const restoredHidden: Record<string, string[]> = {};
+    loadedResults.forEach((r, i) => {
+      const hidden = item.hiddenVideos?.[i];
+      if (hidden?.length) restoredHidden[r.id] = hidden;
+    });
+    setHiddenVideoUrls(restoredHidden);
+    // 先从历史记录自带的 videos 恢复预览（即使任务缓存过期也能显示）；
+    // 若 VideoTaskList 里还有对应任务，下方订阅 videoTasks 的 effect 会用最新状态覆盖。
+    const restoredStates: Record<string, { loading: boolean; url?: string; urls?: string[]; total?: number; done?: number; error?: string; startTime?: number }> = {};
+    loadedResults.forEach((r, i) => {
+      const vid = item.videos?.[i];
+      if (!vid) return;
+      const filteredVisible = filterExpandVideoState({
+        loading: false,
+        url: vid.url,
+        urls: vid.urls || [],
+        total: vid.total,
+        done: vid.done,
+        error: vid.error,
+      }, item.hiddenVideos?.[i])!;
+      const visible = { ...filteredVisible, loading: !!filteredVisible.loading };
+      if (!visible.url && !(visible.urls?.length) && !visible.error) return;
+      restoredStates[r.id] = visible;
+    });
+    setCardVideoStates(restoredStates);
+    setMainVideo(restoredStates[loadedResults[0]?.id] || { loading: false });
+    // 旧历史首次加载时补写 cardIds：之后重新打开能直接按 sourceCardId 找回任务
+    if (!item.cardIds || item.cardIds.length !== prompts.length) {
+      updateExpandHistory(item.id, { cardIds: loadedResults.map((r) => r.id) });
+    }
     setOutputPrompts(prompts);
     setSelectedOutputIdx(0);
     setOutputText(prompts[0] || '');
@@ -4246,8 +4556,19 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const videoText = overridePrompt || outputText;
     if (!videoText.trim()) { onError('请先生成或选择提示词'); return; }
     if (!digitalHumanMode) { onError('请先开启数字人锚定，才能生成视频'); return; }
-    const vk = cardKey || videoText;
+    const matchedResultForVideo = results.find((r) => (r.prompt || '').trim() === videoText.trim());
+    const sourceCardId = cardKey || matchedResultForVideo?.id || results[selectedOutputIdx]?.id;
+    const vk = cardKey || sourceCardId || videoText;
     // 立即进入加载态：任何锚点解析/上传/提交都不能让按钮看起来“没反应”
+    // 同时清掉这张卡之前删除过的旧 URL（局部状态按 result.id 存储，不能只清 vk=提示词 的键），
+    // 保证新一轮生视频完成后新预览立即显示。
+    setHiddenVideoUrls((prev) => {
+      const keys = [vk, sourceCardId, cardKey].filter(Boolean) as string[];
+      if (!keys.some((k) => prev[k])) return prev;
+      const next = { ...prev };
+      keys.forEach((k) => delete next[k]);
+      return next;
+    });
     setCardVideoStates(prev => ({ ...prev, [vk]: { loading: true, startTime: Date.now() } }));
     setMainVideo({ loading: true });
     const anchorList = selectedAnchors.length ? selectedAnchors : ([selectedGirlfriend, getDefaultAnchor('female'), getDefaultAnchor('male')].filter(Boolean) as GirlfriendPreset[]);
@@ -4323,49 +4644,26 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         isH3Prompt ? videoText : buildH3FromScript(videoText, hasManForVideo, !!maleImage, videoShotCount, videoText, r18Mode),
         anchorList,
       ));
-      const submit = await submitDaotaiVideo(key, anchoredPrompt, { ...body, prompt: anchoredPrompt });
-      saveMainPending({ taskId: submit.taskId, promptKey: videoText, startTime: Date.now() });
-      const localId = `expand-video-${Date.now()}`;
-      publishExternalVideoTask({ id: localId, taskId: submit.taskId, status: 'RUNNING', prompt: videoText,
-        imagePreview: image, images: [], coins: null, elapsedSeconds: 0, error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai' });
-      let url: string | undefined;
-      // 对齐 RunningHub 后台任务 ID：轮询拿到平台真实 ID 后，历史/发布都用它。
-      let platId = submit.taskId;
-      for (let i = 0; i < 480; i++) {
-        await new Promise(r => setTimeout(r, 5000));
-        const data = await pollDaotaiTask(key, submit.taskId);
-        if (data.taskId) platId = data.taskId;
-        if (data.status === 'SUCCESS') {
-          // SUCCESS 但没有任何视频地址 = 假成功，不能弹“视频已生成”
-          const candidate = data.video_url || data.output?.video_url || data.url;
-          if (!candidate) throw new Error('任务返回 SUCCESS，但没有视频地址（假成功）');
-          url = candidate;
-          break;
-        }
-        if (data.status === 'FAILED') throw new Error(data.message || '视频生成失败');
+      // 统一交给 VideoTaskList 提交/持久化/轮询：这里用卡片展示的 videoText 作为任务 prompt，
+      // 真正提交给模型的 prompt 放在 body.prompt（带锚点），这样刷新恢复后仍能按提示词匹配回卡片。
+      const taskList = expandTaskListRef.current;
+      if (!taskList) throw new Error('任务列表尚未就绪，请稍后重试');
+      const localId = await taskList.submitDaotaiTask(videoText, { ...body, prompt: anchoredPrompt }, image, sourceCardId);
+      if (!localId) {
+        // VideoTaskList 已经通过 onError 报过具体原因（队列满 / 提交失败）
+        setMainVideo({ loading: false });
+        setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false } }));
+        return false;
       }
-      if (!url) throw new Error('视频生成超时');
-      setMainVideo({ loading: false, url });
-      setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false, url } }));
-      saveMainVideoDone(videoText, url);
-      clearMainPending();
-      publishExternalVideoTask({ id: localId, taskId: platId, status: 'FINISHED', prompt: videoText,
-        imagePreview: image, images: [url], coins: null, elapsedSeconds: 0, error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai' });
-      try {
-        const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
-        records.unshift({ id: `${localId}-${Date.now()}`, prompt: videoText, images: [url], coins: null,
-          taskId: platId, nodeInfoList: [], createdAt: Date.now(), workflowId: activeWorkflowId });
-        localStorage.setItem('nsfwxo_video_history', JSON.stringify(records.slice(0, 50)));
-      } catch {}
-      onSuccess('视频已生成');
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '视频生成失败';
       setMainVideo({ loading: false, error: msg });
       setCardVideoStates(prev => ({ ...prev, [vk]: { loading: false, error: msg } }));
-      clearMainPending();
       onError(msg);
+      return false;
     }
-  }, [outputText, selectedOutputIdx, results, genState, digitalHumanMode, selectedGirlfriend, selectedAnchors, apiKey, activeWorkflowId, duration, resolution, aspectRatio, shotsPerSeg, targetSegs, loopRoutes, videoShotCount, onError, onSuccess]);
+  }, [outputText, selectedOutputIdx, results, genState, digitalHumanMode, selectedGirlfriend, selectedAnchors, apiKey, activeWorkflowId, duration, resolution, aspectRatio, shotsPerSeg, targetSegs, loopRoutes, videoShotCount, input, r18Mode, onError]);
 
   // 每张卡独立提交；不要做全局串行，否则第二、三张卡会看起来无法点击
   const handleMainGenerateVideo = runMainGenerateVideo;
@@ -4474,9 +4772,9 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     const submitted = await Promise.allSettled(
       results.map((r) => handleMainGenerateVideo(r.prompt, undefined, r.id)),
     );
-    const ok = submitted.filter((x) => x.status === 'fulfilled').length;
+    const ok = submitted.filter((x) => x.status === 'fulfilled' && x.value === true).length;
     setBatchVideoLoading(false);
-    onSuccess(`已提交 ${ok} 个视频任务`);
+    if (ok > 0) onSuccess(`已提交 ${ok} 个视频任务`);
   }, [type, results, batchVideoLoading, handleMainGenerateVideo, onError, onSuccess]);
 
   // Handles single-panel image generation from StoryboardSection (ExpandMode version).
@@ -4702,6 +5000,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
 
   return (
     <div className="space-y-4">
+      {/* 视频任务列表 + 预览（与图生视频页共用同一组件：localStorage 持久化，
+          刷新/切走再回来会自动恢复并续跑轮询；切到生图模式时仅隐藏、不卸载） */}
+      <div className={type === 'video' ? '' : 'hidden'}>
+        <VideoTaskList
+          ref={expandTaskListRef}
+          apiKey={apiKey}
+          onError={onError}
+          onSuccess={onSuccess}
+          maxTasks={10}
+          onTasksChange={setVideoTasks}
+        />
+      </div>
       {type === 'video' && (
         <div className="sticky top-[104px] lg:top-[101px] z-30 rounded-2xl border border-fuchsia-200/80 bg-white/95 backdrop-blur-md shadow-lg shadow-fuchsia-500/5">
           <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border">
@@ -4872,7 +5182,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               输入简单描述
               {r18Mode && <span className="ml-2 text-xs text-red-500 font-medium">(R18)</span>}
             </span>
-            <button onClick={() => setShowHistory(!showHistory)} className={`flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium transition-all ${showHistory ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'}`}>
+            <button onClick={() => { setHistory(getExpandHistory()); setShowHistory(!showHistory); }} className={`flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium transition-all ${showHistory ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-bg-elevated text-text-tertiary hover:bg-bg-hover'}`}>
               <History size={12} />历史记录
             </button>
           </div>
@@ -4912,7 +5222,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             {loading ? <><Loader2 size={16} className="animate-spin" /> 生成中...</> : <><Send size={16} />{r18Mode ? '生成 R18 提示词' : '开始生成'}</>}
           </button>
           {results.length > 0 && (
-            <button onClick={() => { setInput(''); setResults([]); setOutputPrompts([]); setOutputText(''); setSelectedOutputIdx(0); clearExpandSession(); clearExpandHistory(); setHistory(getExpandHistory()); }}
+            <button onClick={() => { setInput(''); setResults([]); setOutputPrompts([]); setOutputText(''); setSelectedOutputIdx(0); activeExpandHistoryIdRef.current = null; setCardVideoStates({}); setHiddenVideoUrls({}); setMainVideo({ loading: false }); clearExpandSession(); clearExpandHistory(); setHistory(getExpandHistory()); }}
               className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl font-medium text-sm bg-bg-elevated text-text-tertiary hover:bg-bg-hover transition-colors">
               <RotateCcw size={14} />清空
             </button>
@@ -4927,6 +5237,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
           r18Mode={r18Mode}
           onLoad={handleHistoryLoad}
           onDelete={handleDeleteHistory}
+          onDeleteVideo={handleDeleteHistoryVideo}
           onClear={() => { clearExpandHistory(); setHistory([]); }}
           onCopy={handleCopy}
         />
@@ -4976,6 +5287,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
               digitalHumanMode={digitalHumanMode}
               selectedGirlfriend={selectedGirlfriend}
               onCopy={() => handleCopy(result.id, normalizeCardPrompt(result.prompt))}
+              onDeleteVideo={(url) => handleDeleteVideo(result.id, url)}
               onDelete={() => {
                 const idx = results.findIndex((r) => r.id === result.id);
                 setResults((p) => p.filter((r) => r.id !== result.id));
@@ -5027,19 +5339,34 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   );
 }
 
-function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCopy }: {
+function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onDeleteVideo, onClear, onCopy }: {
   history: ExpandHistoryItem[];
   r18Mode: boolean;
   onLoad: (h: ExpandHistoryItem) => void;
   onDelete: (id: string) => void;
+  onDeleteVideo: (historyId: string, promptIndex: number, url: string) => void;
   onClear: () => void;
   onCopy: (id: string, text: string) => void;
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [previewVideo, setPreviewVideo] = useState<{ url: string; label: string } | null>(null);
   const copy = (id: string, text: string) => { onCopy(id, text); setCopiedId(id); setTimeout(() => setCopiedId(null), 2000); };
+  const videoItemsOf = (h: ExpandHistoryItem, promptIndex: number) => {
+    const v = h.videos?.[promptIndex];
+    if (!v) return [] as Array<{ url: string; label: string; final: boolean }>;
+    const hidden = h.hiddenVideos?.[promptIndex] || [];
+    const items: Array<{ url: string; label: string; final: boolean }> = [];
+    (v.urls || []).forEach((url, idx) => {
+      if (url && !hidden.includes(url)) items.push({ url, label: `第${idx + 1}段`, final: false });
+    });
+    if (v.url && !hidden.includes(v.url)) items.push({ url: v.url, label: '最终成片', final: true });
+    return items;
+  };
+  const hasAnyVideo = (h: ExpandHistoryItem) => (h.prompts || []).some((_, pi) => videoItemsOf(h, pi).length > 0);
 
   return (
+    <>
     <div className={`rounded-2xl bg-white border shadow-card overflow-hidden ${r18Mode ? 'border-red-200' : 'border-border'}`}>
       <div className={`flex items-center justify-between px-4 py-3 border-b ${r18Mode ? 'border-red-100 bg-red-50/40' : 'border-border/50 bg-bg-elevated'}`}>
         <div className="flex items-center gap-2">
@@ -5066,6 +5393,9 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
                     <div className="flex items-center gap-2">
                       <p className="text-xs text-text-primary font-medium line-clamp-1">{h.original}</p>
                       <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-bg-elevated text-text-tertiary flex-shrink-0">{(h.prompts ?? []).length} 个提示词</span>
+                      {hasAnyVideo(h) && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-pink-50 text-pink-500 border border-pink-200 flex-shrink-0 flex items-center gap-0.5"><Video size={9} />有视频</span>
+                      )}
                     </div>
                     <p className="text-[11px] text-text-tertiary mt-0.5">
                       {new Date(h.timestamp).toLocaleString('zh-CN')}
@@ -5082,7 +5412,9 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
               </div>
               {expandedId === h.id && (
                 <div className="px-4 pb-3 space-y-2">
-                  {(h.prompts ?? []).map((prompt, pi) => (
+                  {(h.prompts ?? []).map((prompt, pi) => {
+                    const videoItems = videoItemsOf(h, pi);
+                    return (
                     <div key={pi} className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${r18Mode ? 'bg-red-50/60 text-red-800 border border-red-100' : 'bg-bg-elevated text-text-secondary'}`}>
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-[10px] text-text-tertiary">{pi + 1}</span>
@@ -5092,8 +5424,40 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
                         </button>
                       </div>
                       <p className="whitespace-pre-wrap">{prompt}</p>
+                      {videoItems.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-black/5" data-testid="expand-history-video-strip">
+                          <div className="flex items-center gap-1.5 mb-1.5">
+                            <Video size={10} className="text-pink-500" />
+                            <span className="text-[10px] font-medium text-text-secondary">视频预览 · {videoItems.length} 个</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {videoItems.map((item, vi) => (
+                              <div key={`${item.url}-${vi}`} className="relative w-[104px] flex-shrink-0 group">
+                                <button type="button" onClick={() => setPreviewVideo({ url: item.url, label: `${h.original.slice(0, 18)} · 第${pi + 1}条 · ${item.label}` })}
+                                  className="block w-full text-left" title={`${item.label}（点击播放）`}>
+                                  <div className={`relative w-full aspect-video rounded-md overflow-hidden bg-black border ${item.final ? 'border-pink-400/80' : 'border-black/10'} group-hover:border-pink-400 transition-colors`}>
+                                    <video src={item.url} muted playsInline preload="metadata" className="w-full h-full object-cover pointer-events-none"
+                                      onLoadedMetadata={(e) => {
+                                        const v = e.currentTarget;
+                                        if (v.currentTime === 0 && v.duration > 0) { try { v.currentTime = Math.min(0.01, v.duration); } catch { /* ignore */ } }
+                                      }} />
+                                    <span className="absolute inset-0 flex items-center justify-center text-white/90 text-xs drop-shadow pointer-events-none">▶</span>
+                                  </div>
+                                  <span className={`block mt-0.5 text-center text-[10px] leading-tight whitespace-nowrap ${item.final ? 'text-pink-400 font-semibold' : 'text-text-secondary'}`}>{item.label}</span>
+                                </button>
+                                <button type="button" title={`删除${item.label}`}
+                                  onClick={(e) => { e.stopPropagation(); onDeleteVideo(h.id, pi, item.url); }}
+                                  className="absolute -top-1 -right-1 z-10 w-4 h-4 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-red-500 transition-colors">
+                                  <Trash2 size={9} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -5101,16 +5465,30 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onClear, onCop
         </div>
       )}
     </div>
+    {previewVideo && (
+      <div className="fixed inset-0 z-[100] bg-black/90 flex flex-col items-center justify-center p-4" onClick={() => setPreviewVideo(null)}>
+        <div className="w-full max-w-4xl flex items-center justify-between text-white/90 mb-2" onClick={(e) => e.stopPropagation()}>
+          <span className="text-sm font-medium truncate pr-3">{previewVideo.label}</span>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <a href={previewVideo.url} target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs">新窗口打开</a>
+            <button type="button" onClick={() => setPreviewVideo(null)} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs">关闭</button>
+          </div>
+        </div>
+        <video src={previewVideo.url} controls autoPlay playsInline className="w-full max-w-4xl max-h-[80vh] rounded-xl bg-black" onClick={(e) => e.stopPropagation()} />
+      </div>
+    )}
+    </>
   );
 }
 
-function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onCopy, onDelete, onGenerateImage, onSendToH3Page, onUseAsOutput, onFavorited, taskManager, digitalHumanMode, selectedGirlfriend }: {
-  result: { id: string; original: string; prompt: string; r18: boolean };
+function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onCopy, onDelete, onDeleteVideo, onGenerateImage, onSendToH3Page, onUseAsOutput, onFavorited, taskManager, digitalHumanMode, selectedGirlfriend }: {
+  result: { id: string; original: string; prompt: string; r18: boolean; fromHistory?: boolean };
   r18Mode: boolean; isCopied: boolean;
   genState?: { loading: boolean; images: string[]; taskId: string | null };
   onCopy: () => void; onDelete: () => void; onGenerateImage: () => void; onSendToH3Page: () => void; onUseAsOutput: () => void;
+  onDeleteVideo?: (url: string) => void;
   onFavorited?: (url: string) => void;
-  videoState?: { loading: boolean; url?: string; urls?: string[]; error?: string; startTime?: number };
+  videoState?: { loading: boolean; url?: string; urls?: string[]; total?: number; done?: number; error?: string; startTime?: number };
   taskManager: TaskManagerReturn;
   digitalHumanMode?: boolean; selectedGirlfriend?: GirlfriendPreset | null;
 }) {
@@ -5123,7 +5501,33 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
   // — the user reported "点击扩写，没有任何生成中的状态显示".
   const isPromptLoading = !result.prompt;
   const displayPrompt = normalizeCardPrompt(result.prompt);
+  // 从扩写历史打开时提示词默认完全折叠，优先展示视频预览；普通新生成结果保持原来的
+  // “前几行预览 + 展开提示词”行为。
+  const isHistoryCard = !!result.fromHistory || result.id.startsWith('hist-');
   const [promptExpanded, setPromptExpanded] = useState(false);
+  const [videoPreview, setVideoPreview] = useState<{ url: string; label: string } | null>(null);
+  // 视频任务完成/重新生成时，预览弹窗若还开着也要立刻切到新 URL，不能停留在打开时的旧视频。
+  useEffect(() => {
+    setVideoPreview((prev) => {
+      if (!prev) return prev;
+      const segs = (videoState?.urls || []).filter(Boolean);
+      const finalUrl = videoState?.url;
+      if (prev.label === '最终成片') {
+        if (finalUrl && finalUrl !== prev.url) return { ...prev, url: finalUrl };
+        if (!finalUrl) return null;
+        return prev;
+      }
+      const m = prev.label.match(/^第(\d+)段$/);
+      if (m) {
+        const u = segs[Number(m[1]) - 1];
+        if (u && u !== prev.url) return { ...prev, url: u };
+        if (!u) return null;
+        return prev;
+      }
+      const all = [finalUrl, ...segs].filter(Boolean);
+      return all.includes(prev.url) ? prev : null;
+    });
+  }, [videoState?.url, videoState?.urls]);
   // Tick once per second so the "已等待 X 秒" label re-renders.
   const [loadingSeconds, setLoadingSeconds] = useState(0);
   useEffect(() => {
@@ -5153,9 +5557,9 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
           </span>
         )}
         <button onClick={onSendToH3Page}
-          disabled={isPromptLoading || !digitalHumanMode || !selectedGirlfriend}
-          className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium flex-shrink-0 ml-auto ${isPromptLoading || !digitalHumanMode || !selectedGirlfriend ? 'bg-indigo-100 text-indigo-300 cursor-not-allowed' : 'bg-indigo-500 text-white hover:bg-indigo-600'}`}
-          title={isPromptLoading ? '提示词还在生成中' : !digitalHumanMode || !selectedGirlfriend ? '请先锚定数字人' : '用数字人锚定生成视频'}
+          disabled={isPromptLoading || !digitalHumanMode || !selectedGirlfriend || !!videoState?.loading}
+          className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium flex-shrink-0 ml-auto ${isPromptLoading || !digitalHumanMode || !selectedGirlfriend || videoState?.loading ? 'bg-indigo-100 text-indigo-300 cursor-not-allowed' : 'bg-indigo-500 text-white hover:bg-indigo-600'}`}
+          title={isPromptLoading ? '提示词还在生成中' : !digitalHumanMode || !selectedGirlfriend ? '请先锚定数字人' : videoState?.loading ? '该提示词的视频任务正在生成中，可在上方任务列表查看进度' : '用数字人锚定生成视频'}
         >
           {videoState?.loading ? <><Loader2 size={11} className="animate-spin" /> 视频生成中... <VideoElapsed startTime={videoState.startTime} active={videoState.loading} /></> : <><Video size={11} />生视频</>}
         </button>
@@ -5178,7 +5582,11 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
             </div>
           ) : (
             <div className="flex-1 min-w-0">
-              <p className={`text-sm leading-relaxed whitespace-pre-wrap ${promptExpanded ? '' : 'max-h-28 overflow-hidden'} ${r18Mode ? 'text-red-700' : 'text-text-secondary'}`}>{displayPrompt}</p>
+              {isHistoryCard && !promptExpanded ? (
+                <p className="text-xs text-text-tertiary py-1">提示词已折叠</p>
+              ) : (
+                <p className={`text-sm leading-relaxed whitespace-pre-wrap ${promptExpanded ? '' : 'max-h-28 overflow-hidden'} ${r18Mode ? 'text-red-700' : 'text-text-secondary'}`}>{displayPrompt}</p>
+              )}
               <button onClick={() => setPromptExpanded((v) => !v)} className="mt-1 text-[11px] text-text-tertiary hover:text-primary">
                 {promptExpanded ? '收起提示词' : '展开提示词'}
               </button>
@@ -5211,25 +5619,95 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
           </div>
         )}
 
-        {videoState?.url && (
-          <div className="mt-3 pt-3 border-t border-border/50">
-            <div className="mb-1 text-[11px] font-medium text-foreground/70">最终合成视频</div>
-            <video src={videoState.url} controls playsInline className="w-full rounded-xl border border-border bg-black max-h-[420px] object-contain" />
-            {videoState.urls && videoState.urls.length > 0 && (
-              <div className="mt-3">
-                <div className="mb-1 text-[11px] font-medium text-foreground/70">分段预览（{videoState.urls.length} 段）</div>
-                <div className="grid grid-cols-2 gap-2">
-                  {videoState.urls.map((u, i) => (
-                    <div key={u + i} className="relative">
-                      <video src={u} controls playsInline preload="metadata" className="w-full rounded-lg border border-border bg-black" />
-                      <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">第 {i + 1} 段</span>
-                    </div>
-                  ))}
+        {(() => {
+          const segUrls = (videoState?.urls || []).filter(Boolean);
+          const total = Math.max(Number(videoState?.total) || 0, segUrls.length);
+          const finalUrl = videoState?.url;
+          if (total === 0 && !finalUrl) return null;
+          const tiles: Array<{ key: string; label: string; url?: string; placeholder?: string; final?: boolean }> = [];
+          for (let i = 0; i < Math.max(total, segUrls.length); i++) {
+            tiles.push({ key: `seg-${i + 1}`, label: `第${i + 1}段`, url: segUrls[i], placeholder: videoState?.loading ? '生成中...' : '缺段', final: false });
+          }
+          tiles.push({
+            key: 'final',
+            label: '最终成片',
+            url: finalUrl,
+            placeholder: videoState?.loading ? '合成中...' : (segUrls.length > 0 ? '成片未出' : ''),
+            final: true,
+          });
+          const allUrls = Array.from(new Set(tiles.map((t) => t.url).filter(Boolean) as string[]));
+          return (
+            <div className="mt-3 pt-3 border-t border-border/50" data-testid="expand-video-preview-strip">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[11px] font-medium text-foreground/70">视频预览</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-text-tertiary">
+                    {videoState?.loading ? `已完成 ${segUrls.length}/${Math.max(total, 1)} 段` : `${segUrls.length}段${finalUrl ? '+成片' : ''}`}
+                  </span>
+                  {onDeleteVideo && allUrls.length > 0 && (
+                    <button type="button" onClick={() => allUrls.forEach((u) => onDeleteVideo(u))}
+                      className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] text-text-tertiary hover:text-red-500 hover:bg-red-50 transition-colors" title="删除这张卡片的全部视频预览">
+                      <Trash2 size={9} />清除预览
+                    </button>
+                  )}
                 </div>
               </div>
-            )}
-          </div>
-        )}
+              <div className="flex flex-wrap gap-1.5">
+                {tiles.map((tile) => (
+                  <div key={tile.key} className="relative w-[104px] flex-shrink-0 group">
+                    {tile.url ? (
+                      <button
+                        type="button"
+                        onClick={() => setVideoPreview({ url: tile.url!, label: tile.label })}
+                        className="group block w-full text-left"
+                        title={`${tile.label}（点击放大播放）`}
+                      >
+                        <div className={`relative w-full aspect-video rounded-md overflow-hidden bg-black border ${tile.final ? 'border-pink-400/80' : 'border-white/15'} group-hover:border-pink-400 transition-colors`}>
+                          <video
+                            key={tile.url}
+                            src={tile.url}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-full object-cover pointer-events-none"
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (v.currentTime === 0 && v.duration > 0) {
+                                try { v.currentTime = Math.min(0.01, v.duration); } catch { /* ignore */ }
+                              }
+                            }}
+                          />
+                          <span className="absolute inset-0 flex items-center justify-center text-white/90 text-xs drop-shadow pointer-events-none">▶</span>
+                        </div>
+                        <span className={`block mt-0.5 text-center text-[10px] leading-tight whitespace-nowrap ${tile.final ? 'text-pink-400 font-semibold' : 'text-text-secondary'}`}>{tile.label}</span>
+                      </button>
+                    ) : (
+                      <>
+                        <div className={`w-full aspect-video rounded-md overflow-hidden bg-bg-elevated border border-dashed ${tile.final ? 'border-pink-300/60' : 'border-border'} flex items-center justify-center`}>
+                          {videoState?.loading && (tile.final ? segUrls.length > 0 : true) ? (
+                            <Loader2 size={14} className="animate-spin text-text-tertiary" />
+                          ) : (
+                            <span className="text-[10px] text-text-tertiary">—</span>
+                          )}
+                        </div>
+                        <span className={`block mt-0.5 text-center text-[10px] leading-tight whitespace-nowrap ${tile.final ? 'text-pink-400/80 font-semibold' : 'text-text-tertiary/80'}`}>
+                          {tile.placeholder || tile.label}
+                        </span>
+                      </>
+                    )}
+                    {tile.url && onDeleteVideo && (
+                      <button type="button" title={`删除${tile.label}`}
+                        onClick={(e) => { e.stopPropagation(); onDeleteVideo(tile.url!); }}
+                        className="absolute -top-1 -right-1 z-10 w-4 h-4 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-red-500 transition-colors">
+                        <Trash2 size={9} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
         {videoState?.error && <p className="mt-2 text-[11px] text-red-500">{videoState.error}</p>}
 
         {/* Running tasks status */}
@@ -5242,6 +5720,26 @@ function ExpandResultCard({ result, r18Mode, isCopied, genState, videoState, onC
           </div>
         )}
       </div>
+      {videoPreview && (
+        <div className="fixed inset-0 z-[100] bg-black/90 flex flex-col items-center justify-center p-4" onClick={() => setVideoPreview(null)}>
+          <div className="w-full max-w-4xl flex items-center justify-between text-white/90 mb-2" onClick={(e) => e.stopPropagation()}>
+            <span className="text-sm font-medium">{videoPreview.label}</span>
+            <div className="flex items-center gap-2">
+              <a href={videoPreview.url} target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs">新窗口打开</a>
+              <button type="button" onClick={() => setVideoPreview(null)} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs">关闭</button>
+            </div>
+          </div>
+          <video
+            key={videoPreview.url}
+            src={videoPreview.url}
+            controls
+            autoPlay
+            playsInline
+            className="w-full max-w-4xl max-h-[80vh] rounded-xl bg-black"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
     </div>
   );
 }

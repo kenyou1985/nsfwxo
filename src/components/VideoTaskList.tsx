@@ -15,6 +15,8 @@ interface VideoTask {
   taskId: string | null;
   status: 'QUEUEING' | 'RUNNING' | 'FINISHED' | 'FAILED';
   prompt: string;
+  /** 智能扩写结果卡的唯一 ID：用于把视频任务绑定到具体卡片，避免多条相同提示词共用“生成中” */
+  sourceCardId?: string;
   imagePreview: string;
   images: string[];
   coins: string | null;
@@ -40,6 +42,10 @@ interface VideoTask {
   segmentVideos?: string[];
   /** 是否已从后台同步过分段视频（旧任务补全后避免每次刷新重复请求） */
   segmentsSynced?: boolean;
+  /** 运行中的分段进度（每段状态+已完成段的URL），用于单段完成即预览 */
+  segmentProgress?: { index: number; status: string; url: string | null; file?: string; error?: string | null }[];
+  /** 分段总数（运行中占位用） */
+  segmentTotal?: number;
 }
 
 // ─── localStorage 配额保护 ─────────────────────────────────────────────────────
@@ -104,12 +110,14 @@ interface VideoTaskListProps {
   maxTasks?: number;
   workflowId?: string;  // 默认工作流 ID，可被外部覆盖
   onTaskComplete?: (result: VideoTaskCompleteResult) => void; // 任务完成时回调，暴露完整结果
+  /** 任务列表变化时同步给父组件（用于驱动页面内对应的卡片/主按钮状态） */
+  onTasksChange?: (tasks: VideoTask[]) => void;
 }
 
 export interface VideoTaskListHandle {
   submitTask: (prompt: string, imagePath: string, imagePreview: string, nodeInfoList: NodeInfo[], workflowId?: string) => void;
   /** 提交本地导演台（det16）任务：走 /api/daotai/video，轮询 /api/daotai/query */
-  submitDaotaiTask: (prompt: string, body: Record<string, unknown>, preview?: string) => void;
+  submitDaotaiTask: (prompt: string, body: Record<string, unknown>, preview?: string, sourceCardId?: string) => Promise<string | null>;
 }
 
 interface VideoTaskCompleteResult {
@@ -208,27 +216,39 @@ function normalizeMediaUrl(raw: string): string {
   return u;
 }
 
-/** 解析导演台 /api/daotai/query 返回：最终成片 + 按段序号排序的各段视频。 */
-function parseDaotaiVideoPayload(data: Record<string, unknown> | null | undefined): { finalUrl: string; segmentVideos: string[] } {
+/** 解析导演台 /api/daotai/query 返回：最终成片 + 按段序号排序的各段视频 + 运行中分段进度。 */
+function parseDaotaiVideoPayload(data: Record<string, unknown> | null | undefined): {
+  finalUrl: string;
+  segmentVideos: string[];
+  segmentProgress: { index: number; status: string; url: string | null; file?: string; error?: string | null }[];
+  segmentTotal: number;
+} {
   const d = (data || {}) as Record<string, unknown>;
   const out = (d.output && typeof d.output === 'object' ? d.output : {}) as Record<string, unknown>;
   const rawSegments: unknown[] = Array.isArray(d.segments) ? d.segments : Array.isArray(out.segments) ? out.segments : [];
-  const parsed = rawSegments
-    .map((s, i) => {
-      if (typeof s === 'string') return { url: s, index: i + 1, file: '' };
-      const o = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
-      const rawIdx = o.index;
-      const index = typeof rawIdx === 'number'
-        ? rawIdx
-        : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx) ? Number(rawIdx) : i + 1;
-      return {
-        url: normalizeMediaUrl(String(o.url || o.video_url || o.final_url || '')),
-        index,
-        file: String(o.file || ''),
-      };
-    })
-    .filter((s) => !!s.url)
-    .sort((a, b) => a.index - b.index || a.file.localeCompare(b.file, undefined, { numeric: true }));
+  const parsedAll = rawSegments.map((s, i) => {
+    if (typeof s === 'string') {
+      return { url: normalizeMediaUrl(s) || null, index: i + 1, file: '', status: 'done', error: null as string | null };
+    }
+    const o = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+    const rawIdx = o.index;
+    const index = typeof rawIdx === 'number'
+      ? rawIdx
+      : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx) ? Number(rawIdx) : i + 1;
+    const rawUrl = String(o.url || o.video_url || o.final_url || '');
+    const url = rawUrl ? normalizeMediaUrl(rawUrl) : null;
+    return {
+      url: url || null,
+      index,
+      file: String(o.file || ''),
+      status: String(o.status || (url ? 'done' : 'running')),
+      error: o.error == null ? null : String(o.error),
+    };
+  });
+  const segSort = (a: { index: number; file?: string }, b: { index: number; file?: string }) =>
+    a.index - b.index || String(a.file || '').localeCompare(String(b.file || ''), undefined, { numeric: true });
+  const parsed = parsedAll.filter((s) => !!s.url).sort(segSort);
+  const segmentProgress = parsedAll.slice().sort(segSort);
 
   const rawVideos = Array.isArray(d.videos) ? d.videos : Array.isArray(out.videos) ? out.videos : [];
   const videoUrls = Array.from(new Set(
@@ -236,7 +256,7 @@ function parseDaotaiVideoPayload(data: Record<string, unknown> | null | undefine
       .filter((u): u is string => typeof u === 'string' && isVideoUrl(u))
       .map(normalizeMediaUrl),
   ));
-  let segmentVideos = Array.from(new Set(parsed.map((s) => s.url)));
+  let segmentVideos = Array.from(new Set(parsed.map((s) => s.url).filter((u): u is string => !!u)));
   if (segmentVideos.length === 0) segmentVideos = videoUrls;
   const explicitFinal = normalizeMediaUrl(String(d.video_url || d.final_url || d.url || out.video_url || out.final_url || ''));
   // 仅当后端明确给出独立成片地址时才从分段里剔除成片；否则 videoUrls 本身就全是分段。
@@ -246,7 +266,9 @@ function parseDaotaiVideoPayload(data: Record<string, unknown> | null | undefine
     const withoutFinal = segmentVideos.filter((u) => u !== finalUrl);
     if (withoutFinal.length > 0) segmentVideos = withoutFinal;
   }
-  return { finalUrl, segmentVideos };
+  const declaredTotal = Number(d.segment_total);
+  const segmentTotal = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : parsedAll.length;
+  return { finalUrl, segmentVideos, segmentProgress, segmentTotal };
 }
 
 /** 任务预览项：多段任务 = 第一段…第N段 + 合成成片；普通任务 = 原有结果项。 */
@@ -406,11 +428,11 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
           </div>
 
           {/* 右侧小窗：多段任务显示「第一段…第N段 + 合成成片」，点击放大播放 */}
-          {task.status === 'FINISHED' && mediaItems.length > 0 && (
+          {(task.status === 'FINISHED' || segmentVideos.length > 0) && mediaItems.length > 0 && (
             <div className="shrink-0 w-[236px] rounded-lg border border-border/60 bg-black/20 p-1.5" data-testid="video-task-preview-window">
               <div className="flex items-center justify-between text-[10px] text-text-tertiary mb-1 px-0.5">
-                <span>视频预览</span>
-                <span>{segmentVideos.length > 0 ? `${segmentVideos.length}段+成片` : `${mediaItems.length}`}</span>
+                <span>{task.status === 'RUNNING' ? '已完成分段' : '视频预览'}</span>
+                <span>{task.status === 'RUNNING' ? `${segmentVideos.length}/${task.segmentTotal || segmentVideos.length}段` : (segmentVideos.length > 0 ? `${segmentVideos.length}段+成片` : `${mediaItems.length}`)}</span>
               </div>
               <div className={mediaItems.length > 1 ? 'grid grid-cols-5 gap-1' : 'flex justify-center'}>
                 {mediaItems.map((item, idx) => {
@@ -515,7 +537,7 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
   );
 }
 
-export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>(({ apiKey, onError, onSuccess, maxTasks = 10, workflowId: defaultWorkflowId, onTaskComplete }, ref) => {
+export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>(({ apiKey, onError, onSuccess, maxTasks = 10, workflowId: defaultWorkflowId, onTaskComplete, onTasksChange }, ref) => {
   // Restore ALL tasks from localStorage, including completed ones (within 24h).
   // Previously only QUEUEING/RUNNING tasks were restored, causing completed tasks
   // submitted from other pages (e.g. smart storyboard) to disappear on return.
@@ -569,12 +591,33 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const pollingRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const mountedRef = useRef(true);
   const onErrorRef = useRef(onError);
   const onSuccessRef = useRef(onSuccess);
+  const onTasksChangeRef = useRef(onTasksChange);
   const imagesExtractedRef = useRef<Record<string, boolean>>(
     Object.fromEntries(tasks.filter((t) => t.status === 'FINISHED').map((t) => [t.id, true]))
   );
   const saveToHistoryRef = useRef<(task: VideoTask) => void>(() => {});
+
+  useEffect(() => {
+    onTasksChangeRef.current = onTasksChange;
+  }, [onTasksChange]);
+
+  useEffect(() => {
+    onTasksChangeRef.current?.(tasks);
+  }, [tasks]);
+
+  // 切页/刷新时组件会卸载：清掉所有轮询定时器，避免旧实例继续轮询造成重复任务/重复提示；
+  // 重新挂载后会从 localStorage 恢复任务并自动续跑轮询。
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      Object.values(pollingRef.current).forEach((timer) => clearTimeout(timer));
+      pollingRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     // 一次性丢弃旧版任务缓存，避免历史失败任务刷新后再次出现
@@ -716,15 +759,18 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           body: JSON.stringify({ taskId: task.taskId }),
         });
         const data = await resp.json().catch(() => ({}));
-        const { finalUrl, segmentVideos } = parseDaotaiVideoPayload(data);
+        const { finalUrl, segmentVideos, segmentProgress, segmentTotal } = parseDaotaiVideoPayload(data);
         const url = finalUrl || segmentVideos[0] || '';
-        if (url || segmentVideos.length > 0) {
+        const isSuccessPayload = String((data as Record<string, unknown>).status || '').toUpperCase() === 'SUCCESS';
+        if (isSuccessPayload && (url || segmentVideos.length > 0)) {
           setTasks((prev) => prev.map((t) => t.id === task.id ? {
             ...t,
             status: 'FINISHED',
             images: finalUrl ? [finalUrl] : segmentVideos,
             segmentVideos,
             segmentsSynced: true,
+            segmentProgress,
+            segmentTotal,
           } : t));
           if (url && task.poseId) {
             addPoseVideo({
@@ -747,9 +793,16 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           }
           console.log(`[VideoTaskList] Restored daotai video for task ${task.id}`);
         } else {
-          // 还没落盘/仍在生成：允许下一次继续尝试，并恢复轮询。
+          // 还没落盘/仍在生成：允许下一次继续尝试，并恢复轮询；已完成的段先展示。
           imagesExtractedRef.current[task.id] = false;
-          setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, status: 'RUNNING' } : t));
+          const doneUrls = segmentProgress.filter((s) => !!s.url).map((s) => s.url as string);
+          setTasks((prev) => prev.map((t) => t.id === task.id ? {
+            ...t,
+            status: 'RUNNING',
+            segmentProgress,
+            segmentTotal,
+            segmentVideos: doneUrls.length > 0 ? doneUrls : t.segmentVideos,
+          } : t));
         }
       } catch (err) {
         imagesExtractedRef.current[task.id] = false;
@@ -817,6 +870,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     if (pollingRef.current[task.id]) return;
 
     const poll = async () => {
+      if (!mountedRef.current) return;
       try {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 20000);
@@ -845,8 +899,9 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
             : t)));
           task = { ...task, taskId: platId || task.taskId, platformTaskIds: mergedPids };
         }
+        const { finalUrl, segmentVideos, segmentProgress, segmentTotal } = parseDaotaiVideoPayload(data);
         if (data.status === 'SUCCESS') {
-          const { finalUrl, segmentVideos } = parseDaotaiVideoPayload(data);
+          delete pollingRef.current[task.id];
           const videoUrl = finalUrl || segmentVideos[0] || '';
           const updatedTask: VideoTask = {
             ...task,
@@ -856,6 +911,9 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
             images: finalUrl ? [finalUrl] : segmentVideos,
             segmentVideos,
             segmentsSynced: true,
+            segmentProgress,
+            segmentTotal,
+            error: null,
           };
           setTasks((prev) => prev.map((t) => (t.id === task.id ? updatedTask : t)));
           // 写入历史记录，便于 HistoryPage 回溯
@@ -884,11 +942,12 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
             void cacheVideo(videoUrl);
             // 通知提示词卡片显示该条提示词对应的预览视频
             window.dispatchEvent(new CustomEvent('nsfwxo:daotai-finished', {
-              detail: { prompt: task.prompt, videoUrl },
+              detail: { prompt: task.prompt, videoUrl, taskId: task.taskId, images: updatedTask.images, segmentVideos },
             }));
           }
           onTaskComplete?.({ task: updatedTask, results: [] });
         } else if (data.status === 'FAILED') {
+          delete pollingRef.current[task.id];
           const msg = data.message || '生成失败';
           setTasks((prev) =>
             prev.map((t) => (t.id === task.id ? { ...t, status: 'FAILED', error: msg, platformTaskIds: mergedPids } : t)),
@@ -898,15 +957,37 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           }));
           onErrorRef.current?.(msg);
         } else {
-          // PROCESSING / QUEUEING → 8 秒后继续（工作流自动切分 + 自杀式免扣分）
+          // PROCESSING / QUEUEING → 把已完成的分段进度写回任务（单段完成即可预览），8 秒后继续
+          const doneUrls = segmentProgress.filter((s) => !!s.url).map((s) => s.url as string);
+          if (segmentProgress.length > 0 || segmentTotal > 0) {
+            setTasks((prev) => prev.map((t) => t.id === task.id ? {
+              ...t,
+              status: 'RUNNING',
+              engine: 'daotai',
+              platformTaskIds: mergedPids,
+              segmentProgress,
+              segmentTotal,
+              segmentVideos: doneUrls.length > 0 ? doneUrls : t.segmentVideos,
+            } : t));
+            task = {
+              ...task,
+              status: 'RUNNING',
+              segmentProgress,
+              segmentTotal,
+              segmentVideos: doneUrls.length > 0 ? doneUrls : task.segmentVideos,
+            };
+          }
+          if (!mountedRef.current) return;
           pollingRef.current[task.id] = setTimeout(poll, 8000);
         }
       } catch {
+        if (!mountedRef.current) return;
         // 轮询瞬时失败不终止任务，下一轮继续
         pollingRef.current[task.id] = setTimeout(poll, 8000);
       }
     };
 
+    if (!mountedRef.current) return;
     pollingRef.current[task.id] = setTimeout(poll, 5000);
   }, [apiKey, onTaskComplete]);
 
@@ -1133,10 +1214,11 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     prompt: string,
     body: Record<string, unknown>,
     preview = '',
-  ) => {
+    sourceCardId?: string,
+  ): Promise<string | null> => {
     if (tasks.length >= maxTasks) {
       onError('任务队列已满');
-      return;
+      return null;
     }
 
     const id = `vtd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1145,6 +1227,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       taskId: null,
       status: 'QUEUEING',
       prompt,
+      sourceCardId,
       imagePreview: preview,
       images: [],
       coins: null,
@@ -1172,9 +1255,15 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     console.log(`[VideoTaskList] handleDaotaiSubmit: task ${id} added, QUEUEING. body keys:`, Object.keys(body));
 
     try {
+      // 有些调用方需要“卡片显示的提示词”和“真正提交给模型的提示词”不同
+      // （例如智能扩写：结果卡里是原始 H3 文本，提交前才补上锚点 @名字）。
+      // 没有 body.prompt 时保持原有行为，直接用 prompt。
+      const submitPrompt = typeof body.prompt === 'string' && body.prompt
+        ? body.prompt
+        : prompt;
       const submitBody = {
         ...body,
-        prompt,
+        prompt: submitPrompt,
         workflow_id: body.workflow_id != null ? String(body.workflow_id) : body.workflow_id,
         api_tier: getEffectiveRhApiTier(apiKey),
       };
@@ -1195,21 +1284,39 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         throw new Error('提交成功但未返回 taskId');
       }
       const taskWithId: VideoTask = { ...newTask, taskId, status: 'RUNNING', engine: 'daotai' };
-      window.dispatchEvent(new CustomEvent('nsfwxo:daotai-started', { detail: { prompt: body.prompt, taskId } }));
+      window.dispatchEvent(new CustomEvent('nsfwxo:daotai-started', { detail: { prompt, taskId } }));
       setTasks((prev) => prev.map((t) => (t.id === id ? taskWithId : t)));
       onSuccess(`已提交到导演台 H3（det16）生成队列，任务 ${taskId}`);
       pollDaotaiTask(taskWithId);
+      return id;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '提交失败';
       setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'FAILED', error: msg } : t)));
       onError(msg);
+      return null;
     }
   }, [apiKey, tasks.length, maxTasks, onError, onSuccess, pollDaotaiTask]);
 
   const cancelTask = useCallback((id: string) => {
     const t = tasks.find((x) => x.id === id);
-    if (t?.taskId) {
-      fetch('/api/daotai/cancel', {
+    if (!t) return;
+    if (t.engine === 'daotai') {
+      // 导演台任务取消：只通知后端停止等待剩余段，任务卡片保留并继续轮询，
+      // 后端会用已完成分段尽快合成部分成片后返回 SUCCESS（或失败）。
+      if (t.taskId) {
+        fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskId: t.taskId }),
+        }).catch(() => {});
+      }
+      if (t.taskId && !pollingRef.current[id]) {
+        void pollDaotaiTask(t);
+      }
+      return;
+    }
+    if (t.taskId) {
+      fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ taskId: t.taskId }),
@@ -1220,7 +1327,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       delete pollingRef.current[id];
     }
     setTasks((prev) => prev.filter((t) => t.id !== id));
-  }, []);
+  }, [tasks, pollDaotaiTask]);
 
   const clearCompleted = useCallback(() => {
     const active = tasks.filter((t) => t.status !== 'FINISHED' && t.status !== 'FAILED');
@@ -1242,9 +1349,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     submitTask: (prompt: string, imagePath: string, imagePreview: string, nodeInfoList: NodeInfo[], workflowId?: string) => {
       handleSubmit(prompt, imagePath, imagePreview, nodeInfoList, workflowId);
     },
-    submitDaotaiTask: (prompt: string, body: Record<string, unknown>, preview?: string) => {
-      handleDaotaiSubmit(prompt, body, preview ?? '');
-    },
+    submitDaotaiTask: (prompt: string, body: Record<string, unknown>, preview?: string, sourceCardId?: string) => handleDaotaiSubmit(prompt, body, preview ?? '', sourceCardId),
   }), [handleSubmit, handleDaotaiSubmit]);
 
   // Use ref to always call the latest handleSubmit

@@ -78,30 +78,14 @@ function getSection(text: string, name: string, nextNames: string[]): string {
   return rest.slice(0, end).trim();
 }
 
-function ensureShotHasPov(shots: ParsedShot[]): void {
-  if (shots.length === 0) return;
-  const povRe = /\b(?:first[- ]person\s+POV|POV\b|point[- ]of[- ]view|from (?:his|her|the man's|the woman's) own eyes)\b/i;
-  const existing = shots.filter((s) => povRe.test(s.body)).length;
-  if (existing >= 4) return;
-  const picks = [0.22, 0.42, 0.62, 0.80].map((p) => Math.min(shots.length - 1, Math.max(1, Math.round((shots.length - 1) * p))));
-  const unique = Array.from(new Set(picks));
-  let order = 0;
-  for (const idx of unique) {
-    if (existing + order >= 4) break;
-    if (povRe.test(shots[idx].body)) { order++; continue; }
-    const dir = order % 2 === 0
-      ? 'Strict first-person POV from the adult woman\'s own eyes, her own body and hands visible in frame, looking down at the action: '
-      : 'Strict first-person POV from the adult man\'s own eyes looking down at the adult woman, his own hands visible in frame, his face out of view: ';
-    shots[idx].body = `${dir}${shots[idx].body}`;
-    order++;
-  }
-}
+const POV_RE = /\b(?:first[- ]person\s+POV|POV\b|point[- ]of[- ]view|from (?:his|her|the man's|the woman's) own eyes)\b/i;
 
 /**
  * 将智能扩写生成的标准 H3 提示词整理为与「图生视频 → 主题预设库」一致的 120s / 26 镜模板：
  * - summary 写入 [H3_COMPACT_V5] / [H3_PACE:pika15_26] / [planned_seconds:120]
  * - detailed_description 使用导演分镜说明 + 双行 `[Shot N] MM:SS.mmm\n正文` 结构
- * - 确保 4 个第一人称 POV 镜头，并经由 syncH3FinalPrompt 追加逐镜 [Camera] 与 [H3_CINEMA_V2] 摄影方向
+ * - 不强制注入第一人称 POV；只有主题剧本本身写了 POV 的镜头才保留
+ * - 经由 syncH3FinalPrompt 整理对白与空白，但不追加默认性爱镜头或 [H3_CINEMA_V2] 成人摄影方向
  * - 保留原世界观、对白、角色定义、声音和说话人映射
  */
 export function finalizeExpandThemePrompt(rawPrompt: string, opts: { topic?: string; plannedSeconds?: number } = {}): string {
@@ -123,20 +107,43 @@ export function finalizeExpandThemePrompt(rawPrompt: string, opts: { topic?: str
   // 如果超出 26，保留前 26 个；不足时保留实际数量，不伪造镜头内容（由生成侧重试保证 26）。
   const total = Math.min(shots.length, EXPAND_VIDEO_SHOT_COUNT);
   shots = shots.slice(0, total);
-  ensureShotHasPov(shots);
+  const hasPov = shots.some((s) => POV_RE.test(s.body));
+  const hasExplicit = /\b(?:erect penis|wet vagina|penetrat\w*|thrust\w*|vagina|penis|clitoris|fellatio|blowjob|deepthroat|deep-throat|creampie|naked|nude|cowgirl|doggy|missionary|pile[- ]?driver|sixty[- ]nine|69)\b/i.test(raw);
 
-  const topicClean = String(opts.topic || '').replace(/\s+/g, ' ').replace(/"/g, "'").trim().slice(0, 80);
   const subjectLine = hasMan ? '<Subject 1> and <Subject 2>' : '<Subject 1>';
   const clipHint = total === 26 ? '1-3, 4-6, 7-9, 10-12, 13-16, 17-19, 20-22, 23-26' : 'sequential clip groups';
+  // 图生视频主题库的 head 约定：[reference generation] ...; themed as "<主题>"; 这是 V5 分段渲染
+  // 识别并替换“整片概要”为“本 clip 概要”的锚点。之前 finalize 丢掉 themed as，V5 只好保留整片
+  // 概要行 + 追加自己的 clip 句，导致每个片段重复播报 summary，且真正的剧情/体位被通用描述盖住。
+  const topicLabel = String(opts.topic || '')
+    .replace(/["\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  const storyDigest = shots
+    .slice(0, 2)
+    .map((s) => s.body
+      .replace(/^\[Shot\s+\d+\][^\n]*/i, ' ')
+      .replace(/\(S[12]\):\s*<d>[\s\S]*?<\/d>/gi, ' ')
+      .replace(/<d>[\s\S]*?<\/d>/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim())
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 360);
   const summary = [
     `[H3_COMPACT_V5] [H3_PACE:pika15_${total}] [planned_seconds:${plannedSeconds}]`,
-    `[reference generation] ${subjectLine}${topicClean ? `; themed as "${topicClean}"` : ''}. ${total} distinct shots over ${plannedSeconds} seconds in strict forward order. ${total} shots across 8 short clips (${clipHint}). Directed multi-shot coverage: establishing frames, medium shots, close-ups, motivated inserts, deliberate camera movement and angles, and first-person POV shots for both the adult woman and adult man. Each shot is one new beat; clothing, nudity, cast and location follow the detailed_description continuously.`,
+    `[reference generation] ${subjectLine}; themed as "${topicLabel || 'the written screenplay'}". ${storyDigest ? `Story opening: ${storyDigest}. ` : ''}${total} distinct shots over ${plannedSeconds} seconds in strict forward order, across 8 short clips (${clipHint}). This summary is a silent generation brief, never spoken or narrated. Each shot is one new beat; clothing state, cast, specific written acts and location follow the detailed_description continuously and purely in theme order.${hasPov ? ' Preserve the strict first-person POV shots written in the shot texts; alternate male and female POV where both appear, and keep the POV camera-holder\'s face and head out of frame.' : ' Objective third-person coverage; no first-person POV unless a shot text explicitly calls for it.'}`,
   ].join('\n');
+
+  const directorPlan = hasExplicit
+    ? `Director's coverage plan: across the ${total} shots alternate wide establishing, medium two-shot, over-the-shoulder, motivated tracking, reaction close-ups and explicit detail inserts; keep each clip on one continuous position/beat and vary camera size and angle within the clip.${hasPov ? ' Preserve every strict first-person POV shot written in the shot texts; where both cast members appear, alternate male and female POV, and never show the POV camera-holder\'s face or head (only their own hands, forearms, abdomen or penis at the frame edge).' : ''}`
+    : `Director's shot plan: establish geography with wide/medium coverage, then alternate close-ups and motivated inserts; use motivated camera movement (push-in, tracking, controlled handheld sway) and deliberate angles/composition only where the shot text motivates them.${hasPov ? ' Preserve the first-person POV only on the shots whose own text explicitly requests it.' : ' Keep objective third-person coverage: do not invent first-person POV or body-visible POV unless the shot text explicitly requests it.'}`;
 
   const directorIntro = [
     '[ABSOLUTE OUTPUT CONSTRAINT] No subtitles, captions, on-screen text, typography, logos or watermarks; dialogue is audio only.',
     '[Opening constraint] The first frame begins directly in Shot 1; no static reference freeze-frame.',
-    `Cinematic photorealistic live-action footage. Opening exactly on the first-frame state written in Shot 1; every shot keeps the same cast, location, costume continuity and props as its shot text. Director's shot plan: establish geography with wide/medium coverage, then alternate close-ups, extreme close-ups and motivated inserts; use motivated camera movement (push-in, tracking, orbit, controlled handheld sway) and deliberate angles/composition (low angle, high angle, over-the-shoulder, dirty foreground); include explicit first-person POV shots for the adult woman and adult man with their own bodies and hands visible in frame and their faces kept out of their own POV. ${total} shots are played in strict forward order, each shot is one new beat; no static reference freeze-frame.`,
+    `Cinematic photorealistic live-action footage of fictional adults. Opening exactly on the first-frame state written in Shot 1; every shot keeps the same cast, location, costume continuity and props as its shot text. ${directorPlan} ${hasExplicit ? 'Render the written nudity, anatomy and sexual acts exactly as written, in natural full detail, with no censorship, no fade-out and no substituted clothing.' : 'Keep the written wardrobe and action exactly as written; do not invent nudity or acts.'} Do not read or narrate the summary field. ${total} shots are played in strict forward order, each shot is one new beat; no static reference freeze-frame.`,
   ].join('\n');
 
   const shotLines = shots.map((s, i) => {
@@ -166,7 +173,7 @@ export function finalizeExpandThemePrompt(rawPrompt: string, opts: { topic?: str
     tail || 'overall_soundscape: Location ambience, fabric friction, breathing and the physical sounds implied by the written actions; dialogue only from the <d> tags; no music, no narration.\nnon_diegetic_music: None',
   ].join('\n');
 
-  const synced = syncH3FinalPrompt(rebuilt);
+  const synced = syncH3FinalPrompt(rebuilt, { skipCinematography: true, skipPositiveRewrite: true });
   return synced.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 

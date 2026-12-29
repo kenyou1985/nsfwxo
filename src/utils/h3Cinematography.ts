@@ -16,16 +16,16 @@ const ADULT_RE = /\b(?:penis|cock|shaft|glans|vagina|pussy|vulva|labia|clit|clit
 const H3_STRUCTURE_RE = /detailed_description\s*:|subject_definitions\s*:|retention_analysis\s*:|overall_soundscape\s*:|(?:^|\n)\s*\[Shot\s+\d+\]/;
 
 const STYLE_BLOCK = `${H3_CINEMA_MARKER} Cinematography direction for the whole sequence — shoot every shot like a high-budget explicit adult film, never a static photo session. Keep each shot's existing pose, location, cast, clothing state, timing and spoken lines unchanged, and upgrade only HOW it is photographed:
-(1) Immersion & point of view: strict first-person POV puts the lens at the character's own eyes with handheld breathing micro-shake and small jolts synchronized to every thrust; over-the-shoulder framing looks past one person's shoulder or neck to the other's face and body; worm's-eye low angles shoot from floor or bed level tilting upward with an 18-24mm wide lens so the bodies tower with raw force; high angles look down to stress exposure and vulnerability.
+(1) Immersion & point of view: strict first-person POV puts the lens at the character's own eyes with handheld breathing micro-shake and small jolts synchronized to every thrust; over-the-shoulder framing looks past one person's shoulder or neck to the other's face and body; worm's-eye low angles shoot from floor level tilting upward with an 18-24mm wide lens so the bodies tower with raw force; high angles look down to stress exposure and vulnerability.
 (2) Shot sizes & detail: use extreme close-ups on the point of penetration, on oral contact, and on fingers — macro lens, razor focus on stretched wet skin, fluids, saliva strands, sweat beads, muscle tension and rim-lit highlights. Across consecutive shots alternate between tight face close-ups (knitted brows, parted lips, hazy unfocused eyes, flushed wet cheeks, ecstatic or overwhelmed expressions) and extreme close-ups of the wet point of contact, so no two neighboring shots repeat the same framing.
 (3) Camera motion: slow dolly push-in toward faces or the wet junction to build pressure; handheld tracking that follows the push-and-pull rhythm of the hips; a slow half-orbit arc around the couple; controlled intense handheld shake on the hardest beats without mush or motion blur — keep subjects readable. A tilt or quick reframe may move from face to junction only where the shot permits a cut; shots marked no-cuts / one continuous stay single unbroken takes.
 (4) Angles & composition: Dutch tilt of 4-10 degrees during overwhelming or peak-intensity beats; dirty foreground framing through his forearm, her hair, a lifted thigh, a doorframe or a shoulder lightly occluding the frame edges for voyeuristic realism without hiding the action.
-(5) Light & texture: low-key dim ambient with motivated practical sources (bedside lamp, bar neon, hallway bulb, TV glow, window spill) as the warm key; a cool rim/back light outlines muscles, hips and sweat-slick shoulders; a localized pool of light falls on faces and the wet junction; deliberately glossy specular wet highlights on skin, sweat, saliva and fluids so everything looks damp and glistening; shallow depth of field, fine film grain, natural realistic anatomy and fluid physics, high dynamic range.
+(5) Light & texture: low-key dim ambient with motivated practical sources (an existing lamp in the room, bar neon, hallway bulb, TV glow, window spill) as the warm key; a cool rim/back light outlines muscles, hips and sweat-slick shoulders; a localized pool of light falls on faces and the wet junction; deliberately glossy specular wet highlights on skin, sweat, saliva and fluids so everything looks damp and glistening; shallow depth of field, fine film grain, natural realistic anatomy and fluid physics, high dynamic range.
 Rhythm across the timeline: open with slower push-ins and establishing frames, escalate camera energy, tighter lenses and stronger tilt/handheld drive as the action intensifies, and end on the most intimate close-up of faces and release. No subtitles, captions, logos or watermarks.`;
 
 const DUAL_STYLE_BLOCK = `${H3_DUAL_CINEMA_MARKER} Cinematography direction for this two-man sequence — shoot like a high-budget explicit adult film. Each shot's own written camera line, staging and cast are authoritative:
 (1) Each shot holds its stated framing, angle and camera move for the whole take: third-person and side-on shots stay third-person or side-on; macro close-ups stay macro; POV shots stay at the named POV man's stated viewpoint with his face and torso behind the camera; the quiet aftermath shows the woman alone. Each shot is one continuous take, with any orbit, Dutch tilt, worm's-eye angle or over-the-shoulder reframing appearing only where its own text states it.
-(2) Perform exactly what that shot's own text describes: the opening shots are a clothed story scene; the two-man shots show only the acts, holes, shafts and positions their text names; the pile-driver shots are single-man POV with one shaft; the last shots are quiet aftermath with the woman alone and the sex over.
+(2) Perform exactly what that shot's own text describes: the opening shots are a clothed story scene; the two-man shots show only the acts, holes, shafts and positions their text names; the single-man POV shots (the pile-driver creampie and the deep-throat mouth-fuck right after it) are single-man POV with one shaft only; the last shots are quiet aftermath with the woman alone and the sex over.
 (3) Visual texture inside that locked framing: low-key motivated practical key light with a cool rim light on sweat-slick skin, glossy wet highlights on skin and fluid, shallow depth of field on the stated focus, natural realistic anatomy and fluid physics, fine film grain. High dynamic range, clean frames with subtle fine film grain.`;
 
 function isPov(t: string): boolean {
@@ -73,6 +73,36 @@ const LIGHT_NOTES = [
   'Lighting: warm side key plus cool rim/backlight, strong contrast, deliberately damp specular highlights on flushed skin, saliva and slick fluids, shallow depth of field.',
 ];
 
+const SEASIDE_RE = /seaside rocks|crashing waves|wet rock ledge/i;
+
+/** 海边夜景露天主题（theme_433）：把逐镜 [Camera] 里的室内灯光/地面措辞换成月光+礁石。 */
+function coastalCamera(dir: string): string {
+  return dir
+    .replace(/at mattress height/gi, 'at hip height in the open air')
+    .replace(/from the floor\b/gi, 'from the wet rock')
+    .replace(/from floor level\b/gi, 'from rock level')
+    .replace(/\bthe floor\b/gi, 'the wet rock')
+    .replace(/\bfloor level\b/gi, 'rock level')
+    .replace(/Warm practical side key/g, 'Cool moonlight key over the open sea, faint warm glow from the distant shore')
+    .replace(/Warm practical key/g, 'Cool moonlight key over the open sea, faint warm glow from the distant shore')
+    .replace(/Warm side key/g, 'Cool moonlit side key')
+    .replace(/warm practical side key/gi, 'cool moonlit side key over the open sea')
+    .replace(/warm practical key/gi, 'cool moonlit key over the open sea')
+    .replace(/warm side key/gi, 'cool moonlit side key')
+    .replace(/warm practical fill/gi, 'cool moonlit fill')
+    .replace(/nearby lamp or spill/gi, 'moonlight through thin clouds and sea mist')
+    .replace(/dim motivated practical source/gi, 'cool moonlit key over the open sea')
+    .replace(/warm side key plus/gi, 'cool moonlit side key plus');
+}
+
+const STYLE_BLOCK_COASTAL = `${H3_CINEMA_MARKER} Cinematography direction for the whole sequence — shoot every shot like a high-budget explicit adult film, never a static photo session. Keep each shot's existing pose, location, cast, clothing state, timing and spoken lines unchanged, and upgrade only HOW it is photographed:
+(1) Immersion & point of view: strict first-person POV puts the lens at the character's own eyes with handheld breathing micro-shake and small jolts synchronized to every thrust; over-the-shoulder framing looks past one person's shoulder or neck to the other's face and body; low angles shoot from the wet rock surface tilting upward with an 18-24mm wide lens so the bodies loom with raw force; high angles look down to stress exposure and vulnerability.
+(2) Shot sizes & detail: use extreme close-ups on the point of penetration, on oral contact, and on fingers — macro lens, razor focus on stretched wet skin, fluids, saliva strands, sweat beads, muscle tension and rim-lit highlights. Across consecutive shots alternate between tight face close-ups (knitted brows, parted lips, hazy unfocused eyes, flushed wet cheeks, overwhelmed expressions) and extreme close-ups of the wet point of contact, so no two neighboring shots repeat the same framing.
+(3) Camera motion: slow dolly push-in toward faces or the wet junction to build pressure; handheld tracking that follows the push-and-pull rhythm of the hips; a slow half-orbit arc around the couple; controlled intense handheld shake on the hardest beats without mush or motion blur — keep subjects readable. A tilt or quick reframe may move from face to junction only where the shot permits a cut; shots marked no-cuts / one continuous stay single unbroken takes.
+(4) Angles & composition: Dutch tilt of 4-10 degrees during overwhelming or peak-intensity beats; dirty foreground framing through his forearm, her windblown hair, a lifted thigh or a shoulder lightly occluding the frame edges for voyeuristic realism without hiding the action.
+(5) Light & texture: open-air night on the shore, all outdoors — cool blue-white moonlight through broken clouds as the key, a faint warm glow from the distant shore on the horizon, cool rim/back light outlining wet shoulders, hips and muscles, the wet rocks and crashing surf glittering around them; deliberately glossy specular wet highlights on skin, sweat, saliva and fluids so everything looks damp and glistening; shallow depth of field, fine film grain, natural realistic anatomy and fluid physics, high dynamic range.
+Rhythm across the timeline: open with slower push-ins and establishing frames, escalate camera energy, tighter lenses and stronger tilt/handheld drive as the action intensifies, and end on the most intimate close-up of faces and release. No subtitles, captions, logos or watermarks.`;
+
 /**
  * 轻度主题（intensity === 'light'）专用摄影升级层。
  * 只保留电影感/时尚大片的运镜、景别、构图与光线质感；不出现任何男性角色、
@@ -91,7 +121,7 @@ const LIGHT_STYLE_BLOCK = `${H3_LIGHT_CINEMA_MARKER} Cinematography direction fo
 (2) Shot sizes & detail: alternate full-body silhouettes, medium portraits and intimate close-ups of her eyes, lips, collarbones, jawline, fingers and fabric texture with macro-style shallow focus; let rim light catch fine skin texture and thread details, keeping the framing tasteful and graceful.
 (3) Camera motion: slow dolly push-ins build poise and intimacy; a slow half-orbit arc reveals her posture and outfit in three dimensions; gentle side tracking follows her steps and turns; controlled handheld sway keeps the moment alive without becoming jittery.
 (4) Angles & composition: restrained Dutch tilt of 3-6 degrees on stylish beats; dirty foreground framing through a curtain edge, doorway, flower branch or furniture edge for editorial depth; keep her face and silhouette readable.
-(5) Light & texture: motivated practical light (window spill, bedside lamp, pool reflection, neon sign or candlelight) as the warm key; a cool rim light outlining her hair, shoulders and curves; soft specular sheen on healthy skin and satin fabric; shallow depth of field and fine film grain.
+(5) Light & texture: motivated practical light (window spill, an existing lamp, pool reflection, neon sign or candlelight) as the warm key; a cool rim light outlining her hair, shoulders and curves; soft specular sheen on healthy skin and satin fabric; shallow depth of field and fine film grain.
 Rhythm across the timeline: open with slow push-ins and poised framing, build playful confidence with tighter beauty shots, arcs and gentle tilts, then finish on a warm, luminous close-up of her smile. No on-screen text, captions, logos or watermarks.`;
 
 function lightCinematicDirectionForShot(text: string, index: number, total: number): string {
@@ -206,25 +236,31 @@ export function cinematicDirectionForShot(text: string, index: number, total: nu
   if (/cowgirl-oral pov\b/i.test(t)) {
     return `[Camera] Tight downward face-level POV from the standing man's own eyes just above her upturned face, 35mm lens with creamy shallow depth of field, slow gentle push-in; her upright face, eyes, lips and the viewer's single shaft stay sharp and centered while her shoulders, arched back and the blurred figure of the man beneath her fall into soft bokeh behind. Warm practical side key, cool rim light, wet glossy highlights on her lips and his shaft, fine film grain.`;
   }
-  if (/kneels directly behind her at the edge of[\s\S]{0,320}stands two full steps away/i.test(t)) {
-    return `[Camera] Locked-off medium-wide shot at hip height from a three-quarter side angle, 35mm lens, very slow gentle push-in; keep the active kneeling man directly behind her hips with his single shaft visibly entering her from behind at the center of the frame, her whole nude body on all fours clearly readable, and the waiting man standing two full steps back near the wall in the background at a clear distance with empty floor between him and the pair; no cut, no position change. Warm practical side key, cool rim light, glossy wet highlights on skin, natural skin texture, fine film grain.`;
+  if (/kneels directly behind her at the edge of[\s\S]{0,700}stands two full steps away/i.test(t)) {
+    return `[Camera] Locked-off medium-wide shot at hip height from a three-quarter side angle, 35mm lens, very slow gentle push-in; keep the active kneeling man directly behind her hips with his single shaft visibly entering her wet pink vagina from behind at the center of the frame, his hands reaching forward around her to her breasts and away from her hips so her buttocks and the penetration stay completely unobstructed, and her face turned back over her shoulder looking straight at him; in the background the waiting man stands two full steps back near the wall, fully visible, one hand wrapped around his own erect penis and clearly stroking it up and down in a continuous jerk-off rhythm; empty floor stays between him and the pair; no cut, no position change. Warm practical side key, cool rim light, glossy wet highlights on skin, natural skin texture, fine film grain.`;
+  }
+  if (/strict first-person rear-entry pov shot/i.test(t)) {
+    return `[Camera] First-person doggy-style POV from the active man's own eyes just behind and slightly above her raised bare buttocks, 24mm lens, looking forward and down over her arched back; the viewer's own single thick erect penis enters from the bottom center edge and slides in and out of her wet pink vagina from behind at the lower-center foreground, her raised buttocks, spread knees and arched back filling the lower and middle frame, her lowered head and a glimpse of her face in profile beyond, and the other naked man standing two full steps back near the wall stroking his own shaft in the upper background; the viewer's own face, head, chest and arms never enter the frame; the viewer's own two hands grip her hips at the left and right frame edges; subtle handheld sway synced to each deep stroke; warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
   if (/from a front-right three-quarter angle slightly above hip height/i.test(t)) {
-    return `[Camera] Locked-off front-right three-quarter medium-wide shot from slightly above hip height, 35mm lens, very slow push-in; keep all three nude performers head to toe in frame for the whole take: her lowered head on the standing man's shaft at the left, her arched back in the middle, and at the right her raised buttocks with the kneeling man on both knees on the bed directly behind her, his single shaft visibly buried and thrusting into her from behind; both men's full bodies and both points of penetration stay unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, fine film grain.`;
+    return `[Camera] Locked-off front-right three-quarter medium-wide shot from slightly above hip height, 35mm lens, very slow push-in; keep all three nude performers head to toe in frame for the whole take: her lowered head on the standing man's shaft at the left, her arched back in the middle, and at the right her raised buttocks with the kneeling man on both knees on the same surface directly behind her, his single shaft visibly buried and thrusting into her from behind; both men's full bodies and both points of penetration stay unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, fine film grain.`;
   }
   if (/third-person side-profile medium-wide shot[\s\S]{0,240}all three nude bodies from head to toe arranged left to right/i.test(t)) {
     return `[Camera] Locked-off side-profile medium-wide shot at hip height, 35mm lens, slow gentle push-in toward the joined hips while all three full nude bodies stay in frame from head to toe; both penetrations unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, fine film grain.`;
   }
 
-  // 强制主题 69（新版：女下男上；女 POV 只含阴茎，男 POV 只舔阴道）。
+  // 强制主题 69（女下男上；女 POV：无手、男人阴茎用力抽插嘴巴；男 POV：男人双手掰开阴唇 + 舌头舔阴蒂）。
   if (/\bwoman's first-person pov shot[\s\S]{0,140}\bin 69\b/i.test(t)) {
-    return `[Camera] Close upward POV from her own eyes beneath him, 28mm lens, gentle breathing sway and subtle head-bob rhythm; his single shaft descends from upper center into her own open lips at the bottom center foreground, her own hands gripping its base at the lower frame corners, his hips and thighs above; shallow focus on her wet lips and the shaft, no vulva and no second oral action in frame. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
+    return `[Camera] Close upward POV from her own eyes beneath him, 28mm lens, gentle breathing sway and subtle head-bob rhythm synced to the hard thrusts; his single thick shaft pistons forcefully in and out of her wide-open lips at the bottom center foreground, plunging deep from the top center of the frame in a vigorous rhythmic face-fuck, his hips and thighs pumping above; NO hands anywhere in frame — neither hers nor his; shallow focus on her stretched wet lips and the pounding shaft, no vulva and no second oral action in frame. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
   if (/\bman's first-person pov shot[\s\S]{0,140}\bin 69\b/i.test(t)) {
-    return `[Camera] Soft downward POV from his own eyes above her, 28mm lens, gentle slow push-in on her wet pink vulva and soft parted thighs in the center of the frame; only his own soft wet pink tongue enters from the bottom center edge and licks gently up her slick slit, no mouth, no chin, no hands, no fingers and no other part of his body in frame; her flat belly and bare breasts recede in the upper background, shallow focus on her slick pink skin and his tongue, his penis stays behind the camera out of frame. Warm practical side key, cool rim light, wet highlights, natural skin texture, fine film grain.`;
+    return `[Camera] Over-the-back-of-the-head POV from a camera hovering just above and behind his own head, 28mm lens, looking down over the crown and back of his short-haired head and nape at her wet pink vulva centered in the frame, slow gentle push-in; only the BACK of his head shows at the bottom edge — his face is turned down toward her and never visible; his wet pink tongue emerges from under his face at the lower edge, first lapping quickly up and down her labia, then his own two hands enter from the lower corners and spread her labia wide while the tongue flicks and circles rapidly on her clitoris; at the end her thighs tremble and a clear jet of fluid squirts from her vagina across the lower frame; shallow focus on her slick labia, clitoris and his lapping tongue; only the back of his head, his two hands and his tongue appear in the frame — his hips, groin and belly stay entirely outside the picture, nothing enters her, and the soft flexible pink tongue is the only thing touching her vulva apart from his two hands. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
   if (/woman-on-bottom 69 mutual-oral position/i.test(t)) {
-    return `[Camera] Locked-off side-view medium two-shot at mattress height, 35mm lens with a very slow gentle push-in; the woman lies underneath on her back and the man lies prone on top facing the opposite way in one clear straight head-to-groin line, both nude bodies fully in frame with her mouth on his shaft and his mouth on her vulva unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and saliva, natural skin texture, fine film grain.`;
+    return `[Camera] Locked-off side-view medium two-shot at hip height, 35mm lens with a very slow gentle push-in; the woman lies underneath on her back and the man lies prone on top facing the opposite way in one clear straight head-to-groin line, both nude bodies fully in frame with her mouth on his shaft and his mouth on her vulva unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and saliva, natural skin texture, fine film grain.`;
+  }
+  if (/strict first-person standing rear three-quarter pov shot/i.test(t)) {
+    return `[Camera] First-person standing rear three-quarter POV from the standing man's own eyes just behind and slightly to the left side of her raised bare buttocks, 28mm lens, angled forward past her arched back and left hip toward her face — a rear three-quarter view rather than straight behind her; the viewer's own single thick erect shaft enters from the bottom center edge and slides in and out of her wet pink vagina from behind at the lower-center foreground, her raised bare buttocks bouncing in the lower-left foreground, her arched back and shoulder rising to her lowered face in profile at the upper-center right, where the other standing man's single erect shaft slides in and out of her open mouth and her lips wrap clearly around it; the viewer's own face, head, chest and arms never enter the frame; the viewer's own hands grip her hips at the left and right frame edges; subtle handheld sway synced to each thrust; warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
   if (/dual-oral pov/i.test(t)) {
     return `[Camera] Strict first-person POV from the standing man's own eye line, 28mm lens, looking down at her face right in front of him; the bottom edge of the frame starts at the root of the viewer's single shaft, which rises from bottom center straight up into her open mouth, her lips large and centered in the foreground; nothing of the viewer's chest, belly, pecs, shoulders or arms ever enters the frame; behind her head her raised buttocks and the kneeling man's hips and shaft thrusting into her from behind stay readable in the upper background; exactly two separate shafts, never duplicated, merged or crossing; subtle breathing sway and slow push-in, shallow focus on her mouth and the foreground shaft. Warm side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
@@ -240,12 +276,39 @@ export function cinematicDirectionForShot(text: string, index: number, total: nu
     return `[Camera] 24mm handheld close-range POV, camera just above <Picture 1>'s upturned face, holding her face large at about half the frame height in the center foreground with the viewer's single shaft entering from bottom center; enough depth of field to keep the second man and the other penetration clearly readable behind her; gentle breathing micro-shake and slow push-in. Warm side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
   if (/horizontal side-view medium two-shot[\s\S]{0,500}classic 69/i.test(t) || /classic 69 mutual-oral position/i.test(t) && !/first-person pov/i.test(t)) {
-    return `[Camera] Locked-off side-view medium two-shot at mattress height, 35mm lens with a very slow gentle push-in; both nude bodies stay fully in frame from head to toe as one clear straight head-to-groin line, with both mouths and both oral acts unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and saliva, natural skin texture, fine film grain.`;
+    return `[Camera] Locked-off side-view medium two-shot at hip height, 35mm lens with a very slow gentle push-in; both nude bodies stay fully in frame from head to toe as one clear straight head-to-groin line, with both mouths and both oral acts unobstructed. Warm practical side key, cool rim light, glossy wet highlights on skin and saliva, natural skin texture, fine film grain.`;
   }
   if (/one continuous side-profile medium-wide shot[\s\S]{0,600}showing all three nude bodies from head to toe in one clear horizontal line/i.test(t)) {
     return `[Camera] Locked-off side-profile medium-wide shot, camera exactly perpendicular at waist height, 35mm lens with a very slow gentle push-in; all three nude bodies stay fully in frame from head to toe in one clear horizontal line, the two men on opposite ends of her body with both penetrations unobstructed. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
   }
 
+  // 单人主题新姿势 kneelStandRear（女跪臀朝镜头、男站立身后弯腰后入）：全部低角度后视，必须同时看清阴道与阴茎抽插；不能让通用 POV/低机位句把它改成别的机位或去拍脸。
+  if (/single continuous low-angle rear close shot[\s\S]{0,140}from a low rear angle just behind and below the kneeling woman/i.test(t)) {
+    return `[Camera] Low rear-angle tight close shot, 35mm lens, camera placed just behind and slightly below her raised bare buttocks at about knee height behind her, tilted slightly upward toward the penetration point; <Picture 1>'s lowered shoulders and arched back lead to her raised bare buttocks and spread kneeling knees in the lower foreground, and the penetration point with his thick shaft sliding in and out of her from behind stays clearly visible at the center of the frame. The naked man stands upright directly behind her; only his lower body enters the top of the frame — his bare thighs, hips and groin — while his chest, shoulders, face and head stay above the top edge of the frame and NEVER appear. Slow gentle push-in synchronized with each deep stroke, subtle breathing micro-shake, no cut. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, natural skin texture, fine film grain.`;
+  }
+  if (/single continuous low-angle full-body shot[\s\S]{0,140}from a low rear angle just behind and below the kneeling woman/i.test(t)) {
+    return `[Camera] Low rear-angle full-body shot, 35mm lens, camera placed just behind and slightly below her raised bare buttocks at about knee height behind her, tilted slightly upward toward the penetration point; <Picture 1>'s lowered shoulders and arched back lead to her raised bare buttocks and spread kneeling knees in the lower-center foreground, and the wet pink folds of her vagina with his thick shaft sliding in and out of her from behind stay clearly visible at the center of the frame between her buttocks and his groin; his own straight bare legs stand planted on the floor behind her as he bends forward over her back. Slow gentle push-in synchronized with each deep stroke, subtle breathing micro-shake, no cut. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, natural skin texture, fine film grain.`;
+  }
+  if (/extreme low-angle shot from the (?:floor|wet rock) directly behind <picture 1> looking upward/i.test(t)) {
+    return `[Camera] Extreme low-angle shot from floor level directly behind her, 20mm wide lens tilted upward, her raised bare buttocks and the wet pink underside of her vulva with the penetration point fill the center of the frame while his thick shaft visibly slides in and out of her from behind; only his lower body — his bare legs and thighs planted behind her, his hips and groin at the top center — enters the frame, while his chest, shoulders, face and head stay above the top edge and NEVER appear; slow gentle push-in with a controlled handheld jolt on each deep stroke. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, natural skin texture, fine film grain.`;
+  }
+  if (/strict over-the-back pov shot from just above and behind/i.test(t)) {
+    return `[Camera] Over-the-back POV mounted just above and behind the standing man's bare back, 24mm lens, looking forward and steeply downward along his bare muscular back and raised buttocks to the point just beyond his groin where his thick shaft slides smoothly in and out of her from behind — a few natural strokes in her wet pink vagina first, then he draws out and presses steadily into her tight anus and keeps pumping deep anal strokes there for the rest of the take — tight close-up at the center-lower frame; the man's bare back, waist, hips and raised buttocks fill the upper and center frame while the back of his head sits above the top edge and his face, chest and arms stay out of view; her arched back and raised bare buttocks fill the lower foreground; slow push-in synced to each thrust, subtle handheld shake; shallow focus on his shaft and her stretched anal ring, her wet pink labia just below, warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
+  }
+
+  if (/extreme low-angle close-up from behind and below at floor level[\s\S]{0,200}raised bare buttocks and her tight anus/i.test(t)) {
+    return `[Camera] Extreme low-angle close-up from behind and below her raised bare buttocks, 85mm macro lens, camera placed low at floor level just behind her and tilted up toward her anus; her spread kneeling knees, raised bare buttocks and stretched anal ring fill the center of the frame, with her wet pink vagina just below staying untouched; only the naked man's lower body enters at the top of the frame — bare thighs, hips and groin, with his chest, shoulders, face and head above the top edge and out of view — as his thick shaft slowly draws almost all the way out to the tip and pushes smoothly back into her anus in a natural unhurried rhythm; wet highlights on the anal rim and his glistening shaft, gentle push-in synchronized to each stroke, subtle handheld micro-shake, no cut. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, natural skin texture, fine film grain.`;
+  }
+  // 站立后入 POV（含被规则改回来的 liftedLeg POV）：女方正常站立弯腰、双脚落地不抬腿，镜头从身后略高处看臀和抽插点，不去拍脸。
+  if (/strict first-person pov shot[\s\S]{0,400}standing bent-over rear entry/i.test(t)) {
+    return `[Camera] Strict first-person POV from his own eyes at standing height directly behind her, 28mm lens, looking down over her arched back at her raised bare buttocks and at the point below them where his own shaft slides in and out of her wet pink vagina; the viewer's own two hands grip her hips at the left and right frame edges, his own shaft enters from bottom center; both of her feet are planted apart on the floor and neither leg is lifted; her face, the viewer's own face and torso never appear; gentle breathing micro-shake and slow push-in synchronized with the deep thrusts, shallow focus on her slick labia and his shaft. Warm practical side key, cool rim light, glossy wet highlights on skin and fluids, natural skin texture, fine film grain.`;
+  }
+  if (/single continuous strict side-profile shot, no cuts, camera perpendicular to their bodies at hip height/i.test(t)) {
+    return `[Camera] Locked-off strict side-profile medium-wide two-shot at hip height, 35mm lens, camera exactly perpendicular to both bodies in bright even lighting; both nude bodies stay in clear side profile facing right — she stands bent forward at the waist with her buttocks pushed back, he stands directly behind her with his shaft visibly entering her wet vagina from behind at the center of the frame; a very slow straight push-in from medium-wide to a tight side close-up of their joined hips keeps his gliding shaft, her stretched wet labia and the glossy fluid clearly readable in the center of the frame; subtle breathing micro-shake synced to each deep stroke, both stay in profile, no cut. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
+  }
+  if (/single continuous side-on medium-wide shot, no cuts,/i.test(t)) {
+    return `[Camera] Locked-off side-on medium-wide two-shot at hip height, 35mm lens, camera perpendicular to her body; she stays bent forward in profile on her one supporting foot, his arm hooked under her other thigh lifting that knee high and wide beside her hip, his shaft visibly entering her wet vagina from behind at the center of the frame; slow gentle push-in toward the joined hips keeping the raised thigh, her lips around his shaft and the penetration clearly visible, subtle handheld sway synced to each deep stroke, no cut. Warm practical side key, cool rim light, glossy wet highlights, natural skin texture, fine film grain.`;
+  }
   if (pov) {
     if (/pile-?driver/.test(t)) {
       return `[Camera] Locked first-person POV mounted at his hips looking steeply straight down from high above her, 28mm lens, subtle breathing micro-shake and a tiny slow jolt synchronized to each deliberate deep plunge; keep her folded body, her upturned face and the ONE vertically descending penis entering from top center fully in frame; no man's body, head, chest, arms or hands enter the frame and no second shaft appears. Warm practical key, cool rim light, glossy wet highlights on skin and fluid, fine film grain.`;
@@ -299,13 +362,14 @@ export function cinematicDirectionForShot(text: string, index: number, total: nu
   return `${move} ${light}`;
 }
 
-function insertStyleBlock(out: string): string {
+function insertStyleBlock(out: string, coastal = false): string {
   if (out.includes(H3_CINEMA_MARKER)) return out;
+  const block = coastal ? STYLE_BLOCK_COASTAL : STYLE_BLOCK;
   const soundAnchor = out.search(/\n\s*overall_soundscape\s*:/i);
-  if (soundAnchor >= 0) return `${out.slice(0, soundAnchor)}\n\n${STYLE_BLOCK}\n${out.slice(soundAnchor)}`;
+  if (soundAnchor >= 0) return `${out.slice(0, soundAnchor)}\n\n${block}\n${out.slice(soundAnchor)}`;
   const musicAnchor = out.search(/\n\s*non_diegetic_music\s*:/i);
-  if (musicAnchor >= 0) return `${out.slice(0, musicAnchor)}\n\n${STYLE_BLOCK}\n${out.slice(musicAnchor)}`;
-  return `${out.trimEnd()}\n\n${STYLE_BLOCK}`;
+  if (musicAnchor >= 0) return `${out.slice(0, musicAnchor)}\n\n${block}\n${out.slice(musicAnchor)}`;
+  return `${out.trimEnd()}\n\n${block}`;
 }
 
 function insertDualStyleBlock(out: string): string {
@@ -340,15 +404,19 @@ function dualGangCinematicDirectionForShot(text: string, index: number, total: n
     ? (/^extreme macro close-up/.test(s) ? 'aftermath-close' : 'aftermath-normal')
     : /^strict male first-person pov in the pile-driver position/.test(s)
       ? 'pile'
-      : /^strict first-person pov shot from the named pov man/.test(s)
-        ? 'pov'
-        : /^extreme macro close-up/.test(s)
-          ? 'close'
-          : /^low-angle medium shot/.test(s)
-            ? 'low'
-            : /^third-person medium shot from a three-quarter/.test(s) || /^strict 90-degree side-on profile medium shot/.test(s)
-              ? 'normal'
-              : 'opening';
+      : /^strict male first-person pov after the pile-driver creampie/.test(s)
+        ? 'afterPileThroat'
+        : /^strict first-person pov shot from the named pov man/.test(s)
+          ? 'pov'
+          : /^extreme macro close-up/.test(s)
+            ? 'close'
+            : /^low-angle medium shot/.test(s)
+              ? 'low'
+              : /^third-person frontal medium shot/.test(s)
+                ? 'front'
+                : /^third-person medium shot from a three-quarter/.test(s) || /^strict 90-degree side-on profile medium shot/.test(s)
+                  ? 'normal'
+                  : 'opening';
   const light = LIGHT_NOTES[index % LIGHT_NOTES.length];
   const progress = total > 1 ? index / (total - 1) : 0;
   if (mode === 'pile') {
@@ -364,6 +432,13 @@ function dualGangCinematicDirectionForShot(text: string, index: number, total: n
       return `[Camera] Strict handheld POV from the stated POV man's own eyes only, 24-28mm lens with shallow focus, breathing micro-shake and small jolts synchronized to each thrust; slow push-in on the stated anatomy and action. Exactly one penis is visible in this shot — only the viewer's own shaft at the bottom-centre edge; his face, head, shoulders, torso and the other man stay outside the frame, and the view remains first-person for the whole take. Warm practical key, cool rim light, wet highlights and fine film grain.`;
     }
     return `[Camera] Strict handheld POV from the stated POV man's own eyes only, 24-28mm lens with shallow focus, breathing micro-shake and small jolts synchronized to each thrust; slow push-in on the stated anatomy and action while keeping the named cast, their two separate penises and the two stated holes readable; his own face and torso stay behind the camera and the view remains first-person for the whole take. Warm practical key, cool rim light, wet highlights and fine film grain.`;
+  }
+  if (mode === 'afterPileThroat') {
+    // 单男打桩机内射后的深喉 POV：正文已写完整，只追加兼容的 POV 运镜，绝不提第二人。
+    return `[Camera] Strict single-man first-person POV, 24-28mm lens with shallow focus, breathing micro-shake and small jolts synchronized to each of his hard thrusts; slow push-in on her upturned tear-streaked face at the centre of frame as the viewer's own single semen-slick shaft descends from the bottom-centre edge deep into her mouth and throat. Exactly one penis and one man exist in this shot; his face, head, shoulders and torso stay behind the camera and no second man ever enters the frame. Warm practical key, cool rim light, wet glossy highlights on skin and fluid, fine film grain.`;
+  }
+  if (mode === 'front') {
+    return `[Camera] Symmetric frontal medium shot directly in front of the woman's face at chest height, 35mm lens, slow steady push-in with gentle handheld breathing timed to her bouncing; keep her face, bare chest and all three performers readable while the lower shaft and the rear shaft stay anatomically unobstructed. ${light}`;
   }
   if (mode === 'close') {
     return `[Camera] 100mm macro slow push-in locked on the stated close-up details, razor-shallow depth of field on stretched wet skin, distinct shaft colours and glossy fluid, tiny controlled handheld micro-shake timed to the strokes; warm practical key with cool rim light, fine film grain. ${light}`;
@@ -402,7 +477,7 @@ export function upgradeH3Cinematography(input: string, options?: { lightSafe?: b
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*\[Shot\s+\d+\]/.test(lines[i])) starts.push(i);
   }
-  if (starts.length === 0) return dualGang ? insertDualStyleBlock(raw) : insertStyleBlock(raw);
+  if (starts.length === 0) return dualGang ? insertDualStyleBlock(raw) : insertStyleBlock(raw, SEASIDE_RE.test(raw));
 
   const total = starts.length;
   for (let k = 0; k < starts.length; k++) {
@@ -424,12 +499,13 @@ export function upgradeH3Cinematography(input: string, options?: { lightSafe?: b
     }
     const blockText = lines.slice(start, end).join('\n');
     if (!blockText.trim()) continue;
-    const dir = dualGang
+    let dir = dualGang
       ? dualGangCinematicDirectionForShot(blockText, k, total)
       : cinematicDirectionForShot(blockText, k, total);
+    if (!dualGang && SEASIDE_RE.test(blockText)) dir = coastalCamera(dir);
     lines[target] = `${lines[target].trimEnd()} ${dir}`;
   }
   let out = lines.join('\n');
   out = out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
-  return dualGang ? insertDualStyleBlock(out) : insertStyleBlock(out);
+  return dualGang ? insertDualStyleBlock(out) : insertStyleBlock(out, SEASIDE_RE.test(raw) || SEASIDE_RE.test(out));
 }

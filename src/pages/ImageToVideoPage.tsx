@@ -7,7 +7,7 @@ import { GirlfriendSelector } from '../components/GirlfriendSelector';
 import { ParameterSlider } from '../components/ParameterSlider';
 import { ParameterSelect } from '../components/ParameterSelect';
 import { GenerateButton } from '../components/GenerateButton';
-import { VideoTaskList } from '../components/VideoTaskList';
+import { VideoTaskList, type VideoTaskListHandle } from '../components/VideoTaskList';
 import { uploadImage, WORKFLOW } from '../services/runninghub';
 import { expandVideoFromImage, streamExpandPrompt, streamRandomPrompt, extractImageDna, generateH3DnaPrompt, streamGenerateH3DnaPrompt, type ImageDnaResult } from '../services/promptApi';
 import { parseStoryboardScript, toVideoScriptPanels, type ParsedScriptPanel } from '../utils/scriptParser';
@@ -2711,16 +2711,7 @@ export function ImageToVideoPage({ apiKey, onError, onSuccess }: ImageToVideoPag
   // 同时被顶部 VideoTaskList 使用 + 被长视频 V2 / v1.1 子页面通过 props 注入的
   // sharedSubmitTask 调用，所以类型签名需要包含 workflowId（子页面要传给各自的
   // 工作流 ID）。同时 VideoTaskListHandle.submitTask 也支持 workflowId。
-  const taskListRef = useRef<{
-    submitTask: (
-      prompt: string,
-      imagePath: string,
-      imagePreview: string,
-      nodeInfoList: NodeInfo[],
-      workflowId?: string,
-    ) => void;
-    submitDaotaiTask: (prompt: string, body: Record<string, unknown>, preview?: string) => void;
-  } | null>(null);
+  const taskListRef = useRef<VideoTaskListHandle | null>(null);
 
   /**
    * 把 taskListRef.current?.submitTask 包装成稳定的函数，

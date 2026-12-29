@@ -15,6 +15,10 @@ export interface NormalizeOptions {
   coercive: boolean;
   theme: string;
   shotCount?: number;
+  /** 智能扩写（故事分镜）模式：严格按用户主题与剧本输出，不追加框架动作/默认裸体/默认收尾。 */
+  storyboardSafe?: boolean;
+  /** 多男主题（轮辱/群交/两个男人）：保留 second man/both men 等第二男性，不能压成单人。 */
+  allowMultipleMen?: boolean;
 }
 
 const CLOTHING_NOUNS = 'top|bra|shirt|blouse|skirt|jeans|panties|thong|underwear|lower garment|dress|clothes|fabric';
@@ -50,7 +54,7 @@ export function stripOrphanSpeech(text: string): string {
     .join('');
 }
 
-function cleanBeat(raw: string): string {
+function cleanBeat(raw: string, allowMultipleMen = false): string {
   const cleaned = raw
     // 模型偶尔在镜头正文里插入英文拒写残留，必须剔除，否则 H3 会把它当画面描述。
     .replace(/^(?:I (?:also )?(?:won't|will not|cannot|can't)[^\n]*)$/gmi, '')
@@ -99,9 +103,9 @@ function cleanBeat(raw: string): string {
     .replace(/\bspins?\s+(her|him)\b/gi, 'moves $1')
     .replace(/\bturns\s+her\s+into\s+another\s+position\s*[:：]/gi, 'takes her in another position:')
     .replace(/\ba\s+dark\s+(?:figure|shape)\b/gi, 'him')
-    .replace(/\ba?\s*second\s+(?:figure|man|person|shadow)\b[^.;\n]*/gi, ' him ')
+    .replace(/\ba?\s*second\s+(?:figure|man|person|shadow)\b[^.;\n]*/gi, allowMultipleMen ? '$&' : ' him ')
     // 避免“second figure/second man”诱导 H3 生成克隆人
-    .replace(/\b(?:then\s+)?a?\s*second\s+(?:figure|man|person|shadow)\b[^.;\n]*/gi, ' the man ')
+    .replace(/\b(?:then\s+)?a?\s*second\s+(?:figure|man|person|shadow)\b[^.;\n]*/gi, allowMultipleMen ? '$&' : ' the man ')
     // 清掉句子被截断后的 "then a ." / "then a," 残片
     .replace(/\bthen\s+a\s*[.,;]\s*/gi, ' ')
     // 分屏/双画面指令会让 H3 把两个画面糊成一帧，直接去掉 split-screen 标记
@@ -138,10 +142,48 @@ function cleanBeat(raw: string): string {
   return stripOrphanSpeech(cleaned);
 }
 
-function splitScript(raw: string): string[] {
+function cleanBeatLoose(raw: string, allowMultipleMen = false): string {
+  // 故事分镜（智能扩写）专用：逐镜保真。只清理标题、时间码、Markdown、显式旁白标签和第二机位，
+  // 不按 "says/asks" 等关键词删除整句，避免用户主题里的合法动作或对白导致整镜丢失。
+  return String(raw || '')
+    .replace(/^\s*(?:\[\s*)?(?:\*\*)?(?:SHOT|Shot)\s+\d+\b\s*\]?\s*[:：]?\s*/i, '')
+    .replace(/\*{2,}/g, '')
+    .replace(/^[\s.·\-–—]*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*[.\-–—|]*\s*/i, '')
+    .replace(/^\s*[（(]\s*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*[)）]\s*[.\-–—]*\s*/i, '')
+    .replace(/^\s*\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\s*\|?\s*/i, '')
+    .replace(/^\s*\d{2}:\d{2}\.\d{3}\s*/, '')
+    .replace(/(?:^|\n)\s*(?:Narrator|Voice[- ]?over|旁白)\s*[:：][^\n]*/gi, '')
+    .replace(/\b(?:Narrator|Voice[- ]?over)\s*[:：]\s*[^.\n]*[.\n]?/gi, '')
+    .replace(/^[ \t]*(?:Location|Camera|Body|Action|Clothing|Time range)\s*[:：]\s*/gmi, '')
+    .replace(/\(S[12]\)(?!\s*:\s*<d>)/g, ' ')
+    .replace(/\ba?\s*second\s+(?:figure|man|person|shadow)\b/gi, allowMultipleMen ? '$&' : ' the man ')
+    .replace(/(?:[,;]\s*)?(?:hard\s+)?cut\s+(?:back\s+)?to\b[^.;\n]*/gi, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+/** 多男场景：把第二男性的自然语言称呼显式落到 @Man2，避免视频模型把两人合并成同一个 @Man。 */
+function tagMultipleMen(beat: string): string {
+  let out = beat
+    .replace(/\b(?:(?:a|the)\s+)?second\s+(?:[a-z-]+\s+){0,5}(?:adult\s+)?man\b/gi, '@Man2')
+    .replace(/\b(?:another|the\s+other|a\s+different)\s+(?:[a-z-]+\s+){0,3}(?:adult\s+)?man\b/gi, '@Man2')
+    .replace(/\b(?:both|the\s+two|two)\s+(?:adult\s+)?men\b/gi, '@Man and @Man2')
+    .replace(/\bthe\s+men\b/gi, '@Man and @Man2');
+  // 两个男性主语也要显式挂到 @Man / @Man2，防止画面模型把 @Man 复制成两个相同的人。
+  out = out
+    .replace(/\bthe\s+adult\s+man\b/gi, '@Man')
+    .replace(/\bthe\s+adult\s+woman\b/gi, '@Woman');
+  return out;
+}
+
+function splitScript(raw: string, preserveShots = false, allowMultipleMen = false): string[] {
   const text = String(raw || '');
   const finish = (parts: string[]) =>
-    parts.map(cleanBeat).filter((x) => x.length > 10).filter((x) => !isModelRefusal(x));
+    parts
+      .map((part) => (preserveShots ? cleanBeatLoose(part, allowMultipleMen) : cleanBeat(part, allowMultipleMen)))
+      .filter((x) => x.length > 10)
+      .filter((x) => !isModelRefusal(x));
 
   // 1) 有 SHOT N 标签：按标签切（支持 `[Shot 1]` 与 `SHOT 1:`）。
   if (/\bSHOT\s+\d+/i.test(text)) {
@@ -210,13 +252,13 @@ export function normalizeH3Script(raw: string, opts: NormalizeOptions): string[]
   // LLM 有时把 overall_soundscape / speaker_mapping 也写进正文，最后一镜会把它们吞进去。
   // 先在剧本层截断这些尾部段落，避免最终提示词出现两套声音/说话人块。
   raw = String(raw || '').split(/\n?\s*(?:overall_soundscape|non_diegetic_music|speaker_mapping)\s*:/i)[0];
-  let sourceBeats = splitScript(raw);
+  let sourceBeats = splitScript(raw, opts.storyboardSafe === true, opts.allowMultipleMen === true);
   if (sourceBeats.length < 3 && raw.trim().length > 500) {
     // 没有 SHOT 标题时按段落回退；注意必须在回退后重新计算数量，
     // 不能继续用回退前的 sourceBeats.length，否则 12 段会被误判为空。
     sourceBeats = raw
       .split(/\n{2,}/)
-      .map(cleanBeat)
+      .map((x) => cleanBeat(x, opts.allowMultipleMen === true))
       .filter((x) => x.length > 30)
       .filter((x) => /(?:Camera|Location|Body|Clothing|Action|Emotional|she |her |he |his |woman|man)/i.test(x));
   }
@@ -225,14 +267,18 @@ export function normalizeH3Script(raw: string, opts: NormalizeOptions): string[]
     // 仍然只使用当前剧本内容，不注入任何旧动作模板。
     sourceBeats = raw
       .split(/(?<=[.!?。！？])\s+/)
-      .map(cleanBeat)
+      .map((x) => cleanBeat(x, opts.allowMultipleMen === true))
       .filter((x) => x.length > 10)
       .filter((x) => /(?:she|her|he|his|woman|man|camera|location|body|clothing|action|女人|男人|她|他)/i.test(x));
   }
-  // 剧本哪怕只有 2-3 镜，也交给 coercive/consensual 框架补齐到 12/20/30，不能在这里直接判空导致整卡失败。
   if (sourceBeats.length < 2) return [];
   let beats = sourceBeats.map((x) => stripForbiddenProps(x, opts.theme));
   if (!beats.length) return [];
+  // 故事分镜模式：每一镜的服装、动作和场景都由主题剧本逐镜写明，绝不补通用动作、不强加裸体状态。
+  if (opts.storyboardSafe) {
+    const out = beats.slice(0, opts.shotCount || 20);
+    return opts.allowMultipleMen === true ? out.map(tagMultipleMen) : out;
+  }
   const visualFallback = [
     'Camera medium two-shot, same location; she holds her pose, he stays in frame.',
     'Camera handheld close-up; they move together, hands and faces visible.',
@@ -266,7 +312,7 @@ export function normalizeDialogueSpeakers(raw: string): string {
   raw = raw.replace(/\((S[12])\)\s*[:：]\s*(?![^\n]*?<d>)/gi, '');
   // 去掉脱离台词的短舞台提示行（如 "low, oily whisper,"），避免 H3 把它当上一句台词。
   raw = raw.replace(/^[^\n<]{1,90},\s*\n(?=\s*\(S[12]\)\s*:\s*<d>)/gm, '');
-  const maleLines = /(别叫|跟我走|闭嘴|硬了|腿张开|我要进去|夹这么紧|夹死|接着夹|叫出来|看着我|谁在操|嘴也|射了|还好吗|夹紧|吞下去|含住|不许|别动|别出声|不许出声|骚货|骚穴|操死|鸡巴套子|不要动|不要出声|张开|舔干净|爸爸|哥哥|跪好|趴好|痛才对|脱了|自己把腿|含深|再叫|奶子|干你|求我|进来|把衣服|腿分开|别装|欠操|喊也没用|衣服一件件|这么低胸|巨乳就该|讲台上就该|放过？衣服脱光|黑板前|继续写|转过去|按住了|这件先下去|巨乳女老师|裙子也脱|站直|挺胸|给谁看)/;
+  const maleLines = /(别叫|跟我走|闭嘴|硬了|腿张开|我要进去|夹这么紧|夹死|接着夹|叫出来|看着我|谁在操|嘴也|射了|还好吗|夹紧|吞下去|含住|不许|别动|别出声|不许出声|骚货|骚穴|操死|鸡巴套子|不要动|不要出声|张开|舔干净|爸爸|哥哥|跪好|趴好|痛才对|脱了|自己把腿|含深|再叫|奶子|干你|求我|进来|把衣服|腿分开|别装|欠操|喊也没用|衣服一件件|这么低胸|巨乳就该|讲台上就该|放过？衣服脱光|黑板前|继续写|转过去|按住了|这件先下去|巨乳女老师|裙子也脱|站直|挺胸|给谁看|再挣扎|有你好受|敢说出去|我让你|走不出这里|你知道后果|老实点|别逼我|弄死你|饶不了你|再动|再跑|再喊|再叫)/;
   const femaleLines = /(放开|求你|不要(?!动|出声)|你……|太大|太深|好满|去了|嗯|啊|慢|好舒服|我快|别摸|停下|还要|会坏|安全词|抱一会|没有|疼|别插|轻点)/;
   const cleanInner = (inner: string): { text: string; speaker?: 'S1' | 'S2' } => {
     let text = inner.trim();
@@ -281,10 +327,15 @@ export function normalizeDialogueSpeakers(raw: string): string {
     text = text.replace(/^\[(?:Chinese|中文|普通话)\]\s*/i, '').trim();
     return { text, speaker };
   };
-  let out = raw.replace(/(?:\(S[12]\)\s*[:：]\s*)?<d>([\s\S]*?)<\/d>/g, (whole, inner, offset, full) => {
+  let out = raw.replace(/(?:\((S[12])\)\s*[:：]\s*)?<d>([\s\S]*?)<\/d>/g, (whole, explicitSpeaker, inner, offset, full) => {
     const { text, speaker: labeled } = cleanInner(String(inner));
     if (!text) return whole;
-    let speaker = labeled;
+    // 显式紧邻台词的 (S1)/(S2) 是最高优先级：剧本/兜底已经标好了男女声时绝不能
+    // 再按关键词猜测覆盖（此前“再挣扎，有你好受的。”等男性威胁句会被默认降成 S1）。
+    const explicit = String(explicitSpeaker || '').toUpperCase();
+    let speaker: 'S1' | 'S2' | undefined = explicit === 'S1' || explicit === 'S2'
+      ? (explicit as 'S1' | 'S2')
+      : labeled;
     if (!speaker) {
       const prefix = String(full).slice(Math.max(0, Number(offset) - 140), Number(offset));
       // 优先读紧邻的语气标签，避免“痛才对/脱了”等短命令被误判成女声。
@@ -322,10 +373,13 @@ export interface H3StructureOptions {
   hasMan?: boolean;
   groping?: boolean;
   shotCount?: number;
+  /** 智能扩写（故事分镜）模式：不补 "Fully clothed."、不补 12 镜 Afterglow、不补成人默认音效。 */
+  storyboardSafe?: boolean;
 }
 
 export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions = {}): string {
   if (!raw || !/(?:\[Shot\s+\d+\]|SHOT\s+\d+\s*:)/i.test(raw)) return raw;
+  const storyboardSafe = opts.storyboardSafe === true;
   const coercive = opts.coercive ?? /(?:choke|throat|forearm|drags?|stalking|stalk|coerc|CNC|胁迫|锁喉|拖|尾随|强上|强迫)/i.test(raw);
   const hasMan = opts.hasMan ?? /<Subject\s*2>|@Man|\bman\b|\bmale\b|男人|男性/i.test(raw);
   const groping = opts.groping ?? /(?:clothed subway groping|no penetration|grope|fondle|猥亵|摸向|地铁.*摸)/i.test(raw);
@@ -378,7 +432,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
   const maleLimit = openingAlreadyNude || firstNudityIdx === 0
     ? 0
     : (maleCleanUntil > 0 ? maleCleanUntil : (coercive ? 4 : 0));
-  for (let i = 0; i < Math.min(maleLimit, shots.length); i++) {
+  for (let i = 0; i < (storyboardSafe ? 0 : Math.min(maleLimit, shots.length)); i++) {
     if (!coercive && (existingNudity.test(shots[i]) || (firstNudityIdx >= 0 && i >= firstNudityIdx))) continue;
     shots[i] = shots[i].replace(maleNude, 'he keeps his dark shirt and trousers on');
     if (!/fully clothed|no male nudity|trousers remain on|keeps his dark shirt/i.test(shots[i])) {
@@ -404,6 +458,7 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
     'Camera slow pull-back; both bodies still, breathing slowing, no reset.',
   ];
   shots = shots.map((s0, i) => {
+    if (storyboardSafe) return s0;
     const visual = s0.replace(/\(S\d\):\s*<d>[\s\S]*?<\/d>/g, '').trim();
     return /(camera|location|body positions?|clothing state|physical action|\bshe\b|\bher\b|\bhe\b|\bhis\b)/i.test(visual) && visual.length >= 60
       ? s0 : `${visualFallback[Math.min(i, visualFallback.length - 1)]} ${s0}`.trim();
@@ -415,11 +470,16 @@ export function normalizeH3PromptStructure(raw: string, opts: H3StructureOptions
   shots = shots.map((s0) => String(s0 || '').replace(continuityRe, '').trim());
 
   shots = shots.filter(Boolean);
-  while (shots.length < 12) shots.push('Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.');
+  if (!storyboardSafe) {
+    while (shots.length < 12) shots.push('Afterglow in the exact same location and position: both bodies still, breathing slowing, sweat cooling on skin; no new act, no reset.');
+  }
   shots = shots.slice(0, opts.shotCount || 20);
 
   const overallMatch = raw.match(/overall_soundscape\s*:\s*([\s\S]*?)(?=\n\s*non_diegetic_music\s*:|\n\s*speaker_mapping\s*:|$)/i);
-  const overall = (overallMatch ? overallMatch[1] : 'Location ambience, wet skin contact, breathing, one climax cry, then after-breaths.').trim();
+  const overallDefault = storyboardSafe
+    ? 'Room tone and the natural ambient sounds implied by each shot; breathing and fabric rustle only where the written action calls for them; no narration, no music.'
+    : 'Location ambience, wet skin contact, breathing, one climax cry, then after-breaths.';
+  const overall = (overallMatch ? overallMatch[1] : overallDefault).trim();
   const speaker = /<d>[\s\S]*?<\/d>/i.test(shots.join(' ')) ? 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}' : '';
   const body = shots.map((s, i) => `[Shot ${i + 1}] ${s}`).join('\n');
   return `${head}\n\ndetailed_description:\n${body}\n\noverall_soundscape: ${overall}\nnon_diegetic_music: None\n${speaker}`;

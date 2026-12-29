@@ -63,7 +63,7 @@ export function positivePromptRewrite(input: string): string {
     // 这里绝不能套用通用“两种形态（A 阴道+肛门 / B 阴道+口交）”的大段描述，否则会把
     // “同一镜里必须有两个人两根阴茎”硬塞进开场、特写与余波镜，造成动作/机位错位。
     const dpNote = dualStage
-      ? `${DUAL_DP_NOTE_ANCHOR}: perform only the act(s), cast assignment, camera framing and penetration form explicitly written in that shot's own text — the opening shots are clothed story beats, the two-man shots show the acts, holes and shafts their text names, the pile-driver shots are single-man POV with one shaft, and the final shots are quiet aftermath with the woman alone. Each of the two real penises appears exactly where that shot's own text places it.`
+      ? `${DUAL_DP_NOTE_ANCHOR}: perform only the act(s), cast assignment, camera framing and penetration form explicitly written in that shot's own text — the opening shots are clothed story beats, the two-man shots show the acts, holes and shafts their text names, the single-man POV shots (the pile-driver creampie and the deep-throat mouth-fuck right after it) are single-man POV with one shaft only, and the final shots are quiet aftermath with the woman alone. Each of the two real penises appears exactly where that shot's own text places it.`
       : `Action continuity note — DOUBLE PENETRATION with two forms: (A) VAGINAL + ANAL — two men at once, one penis in her vagina and one penis in her anus; (B) VAGINAL + ORAL FORCED DEEP-THROAT — two men at once, one penis thrusting in her vagina while the other holds the back of her head and forces his penis deep down her throat, her nose pressed to his pelvis, her throat bulging, tears and drool running down her chin, pulled off gasping before being pushed back in. Every double-penetration shot is a strict first-person POV with her loud rhythmic moans, muffled gagging, sobbing and tearful whimpering, wet squelching and skin-slapping, heavy male groans, over natural diegetic room tone and body foley only.`;
     const soundAnchor = out.search(/\n\s*overall_soundscape\s*:/i);
     // 单独成段（不并入镜头行），避免被 POV 检测误认/破坏镜头行结构
@@ -86,14 +86,22 @@ export function positivePromptRewrite(input: string): string {
  * 4) 清理因去重留下的空说话人壳 (S1): / (S2): 行。
  * 幂等：重复调用结果不变。
  */
-export function syncH3FinalPrompt(input: string, options?: { lightSafe?: boolean }): string {
+export function syncH3FinalPrompt(input: string, options?: {
+  lightSafe?: boolean;
+  /** 故事分镜（智能扩写）模式：跳过“双插/性爱”正向补全和成人摄影升级，避免给当前主题注入未写的内容。 */
+  skipCinematography?: boolean;
+  skipPositiveRewrite?: boolean;
+}): string {
   const raw = String(input || '');
   const lightSafe = options?.lightSafe === true || raw.includes(H3_LIGHT_CINEMA_MARKER);
-  let out = lightSafe ? raw : positivePromptRewrite(raw);
+  let out = (lightSafe || options?.skipPositiveRewrite) ? raw : positivePromptRewrite(raw);
   if (!out) return out;
   // echo / reverb 类负向词（仅英文提示）
   if (/[A-Za-z]{4,}/.test(out)) {
-    out = out.replace(/\b(?:no|without|zero|never any)\s+(?:echo|echoes|echoing|reverb|reverence|reverberation|doubling|overlap(?:ping)?)\b/gi, 'clean dry single-voice sound');
+    out = out
+      .replace(/\b(?:no|without|zero|never any)\s+(?:echo|echoes|echoing|reverb|reverence|reverberation|doubling)\b/gi, 'clean dry single-voice sound')
+      // 只改音频语境下的 overlap；不能把解剖约束 "no overlapping torsos" 误改成 "clean dry single-voice sound torsos"
+      .replace(/\bno\s+overlap(?:ping)?\s+(?:of\s+)?(?:voice|voices|speech|audio|sound|dialogue|lines|tracks?)\b/gi, 'clean dry single-voice sound');
     out = out.replace(/\b(?:echoing|echoey|reverberant|reverberating)\s+(?:voice|voices|sound|audio|speech)\b/gi, 'clean dry single-voice sound');
   }
   // 重复台词去重（全提示词范围，精确到去空白小写）
@@ -110,6 +118,8 @@ export function syncH3FinalPrompt(input: string, options?: { lightSafe?: boolean
   out = out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
   // 5) H3 电影摄影升级层：旧强制主题、双插强制主题与其它 H3 提示词统一生效；
   //    upgradeH3Cinematography 幂等，并对双插/旧强制主题选择兼容的逐镜 [Camera] 与光感句。
-  out = upgradeH3Cinematography(out, { lightSafe });
+  if (!options?.skipCinematography) {
+    out = upgradeH3Cinematography(out, { lightSafe });
+  }
   return out;
 }

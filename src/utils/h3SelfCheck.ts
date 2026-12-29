@@ -38,8 +38,9 @@ export interface SelfCheckResult {
   issues: string[];
 }
 
-export function selfCheckH3Prompt(raw: string): SelfCheckResult {
+export function selfCheckH3Prompt(raw: string, options?: { storyboardSafe?: boolean }): SelfCheckResult {
   const issues: string[] = [];
+  const storyboardSafe = options?.storyboardSafe === true;
   let text = String(raw || '').trim();
   if (!text) return { prompt: '', issues: ['empty'] };
 
@@ -115,12 +116,13 @@ export function selfCheckH3Prompt(raw: string): SelfCheckResult {
         // 正文自带的多个时间戳只保留动作文本。
         .replace(/^\s*(?:\d{2}:\d{2}\.\d{3}\s*)+/i, '')
         .trim();
-      let body = stripOrphanSpeech(originalBody).trim();
+      // 故事分镜再清洗层：保留剧本逐镜原文，不按 "says/asks" 删除动作句，也不自动补写模板动作或性爱句。
+      let body = storyboardSafe ? originalBody.trim() : stripOrphanSpeech(originalBody).trim();
       // 清洗后不能变空镜：退回原始正文，保持镜头数不变。
       if (!body) body = originalBody;
       // 脱光后的镜头：若没有性行为动词，强制补一句，避免“He keeps her pinned”这类中性空镜。
       const SEX_RE = /(?:fucks?|thrusts?|drives?|enters?|pounds?|penetrat\w*|strokes?|hips|pins? her|bends her|knees?|mouth|gags?|sucks?|licks?|spanks?|slaps?|fingers?|rubs?|throat|oral|rides?|lap|creampie|finishes?|pulls? out|slams?|join)/i;
-      if (/Both are fully nude; no clothing on either body/i.test(body)
+      if (!storyboardSafe && /Both are fully nude; no clothing on either body/i.test(body)
         && !/(?:strips? the last garment|completely nude|no clothing remains)/i.test(body)) {
         const bodyNoNude = body.replace(/Both are fully nude;? no clothing on either body\.?/gi, '').trim();
         if (!SEX_RE.test(bodyNoNude)) {
@@ -134,7 +136,7 @@ export function selfCheckH3Prompt(raw: string): SelfCheckResult {
         .replace(/<d>[\s\S]*?<\/d>/g, '')
         .replace(/Both are fully nude; no clothing on either body\.?/gi, '')
         .trim();
-      if (visual.length < 15) {
+      if (!storyboardSafe && visual.length < 15) {
         const dlg = (body.match(/<d>([\s\S]*?)<\/d>/) || [])[1] || '';
         const sexCtx = /夹紧|转过来|腿抬好|自己动|含深点|张嘴|别躲|接好|又要去了|受不了|好深|轻点|不要停/.test(dlg);
         const sexFillers = [

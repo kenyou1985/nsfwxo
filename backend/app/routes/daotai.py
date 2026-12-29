@@ -972,11 +972,40 @@ async def query_task(request: Request):
             _resp['segments'] = _segs
             _resp['message'] = '%s | 兜底：已返回 %d 段分段视频（多段合成失败时仍可单独播放/下载）' % (_msg, len(_segs))
         return _resp
-    # 2026-12-26：运行中绝不因为“先落库了几段”就提前合成并返回成片。
-    # 统一由 _run_pika_chain 的 _finish_one 等待全部分段（或单段轮询到超时）后，
-    # 才一次性合成最终成片并把 job 标为 finished。查询端只需要持续返回 PROCESSING，
-    # 前端会继续轮询，直到拿到完整成片（或少量真实缺段时的最佳努力成片）。
-    return _with_ids({'status': 'PROCESSING', 'taskId': tid})
+    # 运行中：返回当前已完成的分段进度，供前端逐段实时展示。
+    # 最终成片仍由 _run_pika_chain 在所有段完成/提前收尾后合成并返回 SUCCESS。
+    _dir_prog = os.path.basename(job.run_dir) if job.run_dir else ''
+    _prog_segments = []
+    for _k, _v in sorted((snap.get('segments') or {}).items(), key=lambda kv: (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0]))):
+        if not isinstance(_v, dict):
+            continue
+        _st = _v.get('status')
+        _sf = os.path.basename(str(_v.get('file') or '')) if _v.get('file') else ''
+        _su = None
+        if _sf and job.run_dir:
+            try:
+                if os.path.exists(os.path.join(job.run_dir, _sf)) and os.path.getsize(os.path.join(job.run_dir, _sf)) > 1024:
+                    _su = _absolute_url(request, f'/api/daotai/media/{_dir_prog}/{urllib.parse.quote(_sf)}')
+            except OSError:
+                _su = None
+        _prog_segments.append({
+            'index': int(_k) if str(_k).isdigit() else _k,
+            'status': _st,
+            'url': _su,
+            'file': _sf or None,
+            'error': _v.get('error'),
+        })
+    _prog_done = sum(1 for x in _prog_segments if x.get('url'))
+    return _with_ids({
+        'status': 'PROCESSING',
+        'taskId': tid,
+        'segments': _prog_segments,
+        'segment_total': len(_prog_segments),
+        'segment_done': _prog_done,
+        'partial': bool(snap.get('partial')),
+        'missing_segments': list(snap.get('missing_segments') or []),
+        'message': ('已完成 %d/%d 段，其余生成中' % (_prog_done, len(_prog_segments))) if _prog_segments else '任务生成中',
+    })
 
 
 
@@ -1007,8 +1036,13 @@ async def cancel_video(request: Request):
     if job is None:
         return {'ok': False, 'error': '未找到运行中的任务'}
     try:
+        # 只置停止标记，不把状态改成 cancelled：_run_pika_chain 会停止等待剩余段，
+        # 用已经完成的分段尽快合成部分成片并把状态置为 finished。
         job.stop_flag = True
-        job.set_status('cancelled')
+        try:
+            job.log('[取消] 收到取消请求：停止等待剩余分段，准备用已完成分段合成成片')
+        except Exception:
+            pass
     except Exception as e:
         return {'ok': False, 'error': str(e)}
     return {'ok': True, 'jobId': getattr(job, 'id', '')}
