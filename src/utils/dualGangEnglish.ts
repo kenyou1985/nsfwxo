@@ -167,7 +167,8 @@ function cowgirlDpShot(ctx: DualCtx, spec: DualSpec): string {
   const sb = shaft((1 - spec.first) as CastIdx);
   const base = `${cap(a)} lies FLAT ON HIS BACK on ${ctx.surface}, head to the LEFT, knees bent and spread. Naked adult woman <Picture 1> kneels astride his hips facing him in cowgirl, chest to chest, hands on his chest, knees spread wide beside his ribs, her back toward ${b}; ${cap(a)}'s ${sa} rises from below straight up into her wet pink VAGINA, buried to the root, and she bounces on him. ${cap(b)} kneels upright on the floor directly behind her back, straddling ${a}'s legs, chest pressed to her shoulder blades, both hands on her waist, driving his ${sb} from behind into her tight ANUS, buried to the root, thrusting in counter-rhythm. ${a} on his back beneath her, ${b} kneeling behind her back; both shafts fill their own holes at the same instant: ${sa} in her VAGINA, ${sb} in her ANUS.`;
   if (spec.mode === 'front') {
-    return `Third-person FRONTAL medium shot, camera placed directly in front of the woman at chest height, facing her head-on in a symmetric one-point view, slow steady push-in, one continuous take; all three bodies and both penetration points clearly readable. ${cap(a)} lies FLAT ON HIS BACK on ${ctx.surface} beneath her, knees bent and spread. Naked adult woman <Picture 1> straddles his hips in FRONT-FACING cowgirl, her face, breasts and torso full-frontal to the camera at the center of frame, leaning slightly forward with both hands planted on ${a}'s chest, knees spread wide beside his ribs, bouncing up and down on him; ${cap(a)}'s ${sa} rises from below straight up into her wet pink VAGINA, buried to the root. ${cap(b)} kneels upright on the floor directly behind her back, his chest and shoulders visible behind her, both hands on her waist, driving his ${sb} from behind into her tight ANUS, buried to the root, thrusting in counter-rhythm. ${a} on his back beneath her, ${b} kneeling behind her back; both shafts fill their own holes at the same instant: ${sa} in her VAGINA, ${sb} in her ANUS, white cream foaming at both entrances.`;
+    // 低角度仰拍 POV：从下位男人（a，仰躺被骑者）的眼睛向上看女上骑乘；双插都入画。
+    return `Strict first-person POV shot from the named POV man's own eyes — ${a} lying FLAT ON HIS BACK on ${ctx.surface} beneath her — tilted upward from the surface at a low angle, one continuous take with slow steady push-in and gentle handheld sway timed to her bouncing. Naked adult woman <Picture 1> straddles his hips in FRONT-FACING cowgirl above the lens at the center of frame: her face, bouncing bare breasts and belly tower above the camera, her knees spread wide beside his torso, and she rides up and down on him. ${cap(a)}'s ${sa} rises straight up from the bottom edge of frame between her spread thighs and plunges deep into her wet pink VAGINA at the lower center, her labia stretched around its base, buried to the root. ${cap(b)} kneels upright directly behind her back, his chest and shoulders visible behind her, both hands on her waist, his ${sb} driving in from behind deep into her tight ANUS, buried to the root, thrusting in counter-rhythm to her bouncing. Both penetration points stay clearly visible in the same frame at the same time: the front VAGINA stretched around ${a}'s ${sa} rising from the bottom edge at lower center, and the rear ANUS stretched around ${b}'s ${sb} entering from behind just behind/above her hips. Exactly two penises are visible, each attached to its owner and each inside its own hole, never duplicated or swapped; white cream foams at both entrances and slides down her thighs.`;
   }
   if (spec.mode === 'close') {
     return `${cameraPrefix('close', spec.variant)} Side-view macro of her two holes at the junction, both side by side and sharp: the LOWER hole (front, facing ${a}) is her wet pink VAGINA stretched around ${a}'s ${sa} rising from below; the UPPER hole (rear, facing ${b}) is her tight ANUS stretched around ${b}'s ${sb} entering horizontally from behind. Both shafts are buried to the root at the same moment, clearly different in skin tone, white cream at both entrances and sliding down her thighs.`;
@@ -227,7 +228,7 @@ function standingLiftDpShot(ctx: DualCtx, spec: DualSpec): string {
   const sb = shaft((1 - spec.first) as CastIdx);
   const base = `STANDING CARRY: ${cap(a)} stands upright facing her; naked adult woman <Picture 1> faces ${a} chest to chest, arms wrapped around his neck, lifted off the floor and held up only by his two hands cupping her buttocks from below; her legs are spread wide in an M shape, knees bent outward beside his hips, feet dangling in the air; his ${sa} drives from below straight up into her wet pink VAGINA, buried to the root. ${cap(b)} stands upright on the floor directly behind her back, knees slightly bent so his pelvis is at her buttocks, chest pressed to her shoulder blades, both hands on her waist, driving his ${sb} horizontally forward from behind into her tight ANUS, buried to the root. Both men stand on the floor; she hangs between them, facing ${a} while ${b} is behind her back; ${a} alone holds her up. At the same instant ${sa} fills her VAGINA and ${sb} fills her ANUS, white cream at both bases.`;
   if (spec.mode === 'close') {
-    return `${cameraPrefix('close', spec.variant)} Tight macro close-up of her two stretched holes at the suspended junction, seen from a three-quarter side angle; her two round spread buttocks fill the centre of the frame. In the lower part of the frame ${cap(a)}'s ${sa} rises from below between her spread thighs and is buried deep in her wet pink VAGINA, her labia stretched around its base. Directly behind her AT HIP LEVEL — never on her back, never on her lower back and never on her waist: the only rear entrance is her small tight dark puckered ANUS in the middle of her two buttock cheeks, below the tailbone at the top of the buttock cleft. ${cap(b)}'s ${sb} thrusts horizontally forward from behind and is buried to the root inside that ANUS, her buttock cheeks squeezing around the base of the shaft, his pelvis flat against her buttocks, white cream foaming around both entrances. Her spine, lower back and waist above her buttocks are completely untouched: no shaft, no tip and no man touches her back or waist. Each shaft disappears into its own hole, sunk to the root, the two shafts clearly different in skin tone.`;
+    return `${cameraPrefix('close', spec.variant)} Tight macro close-up of the suspended junction seen from a low three-quarter side angle; her two round bare buttocks fill the centre of the frame. ${cap(a)} stands FACING her at the front and holds her up — only his lower body appears at the bottom foreground of the frame — and his ${sa} rises from the bottom edge straight up between her spread thighs into her wet pink VAGINA, buried to the root, her labia stretched around its base. ${cap(b)} stands DIRECTLY BEHIND her back at hip level — only his lower body appears behind her at the rear of the frame — and his ${sb} drives horizontally forward from behind into her tight ANUS, buried to the root, her buttock cheeks squeezing around the base of the shaft, his pelvis flat against her buttocks. The ONLY rear entrance is her small tight puckered ANUS in the middle of her two buttock cheeks, below the tailbone at the top of the buttock cleft; her spine, lower back and waist above her buttocks are completely untouched: no shaft, no tip and no man touches her back or waist. In this frame the shaft rising from BELOW at the front is the one in her VAGINA and the shaft entering from BEHIND is the one in her ANUS; the two shafts are clearly different in skin tone, each buried to the root in its own hole, never swapped and never duplicated. White cream foams around both entrances.`;
   }
   if (spec.mode === 'lowAngle') {
     return `${cameraPrefix('lowAngle', spec.variant)} ${base}`;
@@ -339,7 +340,7 @@ function pika60Specs(): DualSpec[] {
     { act: 'switchPound', mode: 'normal', first: 0, variant: 1 },
     { act: 'dpDoggy', mode: 'normal', first: 1, variant: 0 },
     { act: 'cowgirlDp', mode: 'normal', first: 0, variant: 1 },
-    { act: 'sandwichDp', mode: 'normal', first: 0, variant: 2 },
+    { act: 'sandwichDp', mode: 'normal', first: 1, variant: 2 },
     { act: 'vaginalFaceFuck', mode: 'normal', first: 1, variant: 0 },
     { act: 'vaginalFaceFuck', mode: 'close', first: 1, variant: 1 },
     { act: 'standingLiftDp', mode: 'normal', first: 0, variant: 0 },
@@ -356,13 +357,13 @@ function pika120Specs(): DualSpec[] {
     { act: 'switchPound', mode: 'normal', first: 0, variant: 1 },
     { act: 'switchPound', mode: 'close', first: 0, variant: 2 },
     { act: 'switchPound', mode: 'pov', first: 0, variant: 3 },
-    { act: 'cowgirlDp', mode: 'normal', first: 1, variant: 0 },
+    { act: 'cowgirlDp', mode: 'normal', first: 0, variant: 0 },
     { act: 'dpDoggy', mode: 'close', first: 1, variant: 1 },
-    { act: 'cowgirlDp', mode: 'front', first: 1, variant: 1 },
-    { act: 'cowgirlDp', mode: 'close', first: 1, variant: 2 },
-    { act: 'cowgirlDp', mode: 'front', first: 1, variant: 3 },
-    { act: 'sandwichDp', mode: 'lowAngle', first: 0, variant: 0 },
-    { act: 'sandwichDp', mode: 'close', first: 0, variant: 1 },
+    { act: 'cowgirlDp', mode: 'front', first: 0, variant: 1 },
+    { act: 'cowgirlDp', mode: 'close', first: 0, variant: 2 },
+    { act: 'cowgirlDp', mode: 'front', first: 0, variant: 3 },
+    { act: 'sandwichDp', mode: 'lowAngle', first: 1, variant: 0 },
+    { act: 'sandwichDp', mode: 'close', first: 1, variant: 1 },
     { act: 'vaginalFaceFuck', mode: 'normal', first: 1, variant: 1 },
     { act: 'vaginalFaceFuck', mode: 'close', first: 1, variant: 2 },
     { act: 'vaginalFaceFuck', mode: 'pov', first: 1, variant: 3 },
@@ -393,9 +394,9 @@ function pika180Specs(): DualSpec[] {
     { act: 'cowgirlDp', mode: 'normal', first: 0, variant: 1 },
     { act: 'cowgirlDp', mode: 'close', first: 0, variant: 2 },
     { act: 'cowgirlDp', mode: 'pov', first: 0, variant: 3 },
-    { act: 'sandwichDp', mode: 'normal', first: 0, variant: 0 },
-    { act: 'sandwichDp', mode: 'close', first: 0, variant: 1 },
-    { act: 'sandwichDp', mode: 'lowAngle', first: 0, variant: 2 },
+    { act: 'sandwichDp', mode: 'normal', first: 1, variant: 0 },
+    { act: 'sandwichDp', mode: 'close', first: 1, variant: 1 },
+    { act: 'sandwichDp', mode: 'lowAngle', first: 1, variant: 2 },
     { act: 'vaginalFaceFuck', mode: 'normal', first: 1, variant: 0 },
     { act: 'vaginalFaceFuck', mode: 'close', first: 1, variant: 1 },
     { act: 'vaginalFaceFuck', mode: 'pov', first: 1, variant: 2 },
@@ -426,8 +427,8 @@ function chain30Specs(): DualSpec[] {
     { act: 'dpDoggy', mode: 'close', first: 1, variant: 1 },
     { act: 'cowgirlDp', mode: 'normal', first: 0, variant: 0 },
     { act: 'cowgirlDp', mode: 'lowAngle', first: 0, variant: 1 },
-    { act: 'sandwichDp', mode: 'normal', first: 0, variant: 0 },
-    { act: 'sandwichDp', mode: 'close', first: 0, variant: 1 },
+    { act: 'sandwichDp', mode: 'normal', first: 1, variant: 0 },
+    { act: 'sandwichDp', mode: 'close', first: 1, variant: 1 },
     { act: 'vaginalFaceFuck', mode: 'normal', first: 1, variant: 0 },
     { act: 'vaginalFaceFuck', mode: 'close', first: 1, variant: 1 },
     { act: 'standingLiftDp', mode: 'normal', first: 0, variant: 0 },
