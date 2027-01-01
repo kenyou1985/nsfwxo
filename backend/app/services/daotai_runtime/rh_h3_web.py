@@ -25,15 +25,49 @@ import webbrowser
 # 找不到 Homebrew 的 ffmpeg/ffprobe 会让分段完整性校验、时长探测与合成全部失败。
 # 在模块加载时补齐常见工具目录，既修运行副本也保护单独以脚本方式启动的场景。
 def _ensure_ffmpeg_path():
-    _extra = ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/opt/local/bin']
+    """补齐 ffmpeg/ffprobe 路径，并按实测可用性择优（2027-01-02 修复）。
+
+    launchd 等守护环境可能只给最小 PATH（/usr/bin:/bin:/usr/sbin:/sbin），
+    找不到 Homebrew 的 ffmpeg/ffprobe 会让分段完整性校验、时长探测与合成全部失败。
+    另外 Homebrew 升级 x265 后旧 ffmpeg 可能动态库断链（libx265.217.dylib 缺失），
+    此时 /opt/homebrew/bin 下的 ffmpeg/ffprobe 直接 abort，_probe_mp4 拿不到时长，
+    所有分段被误判「产物无效或MP4截断（0.0s）」→ 复抢失败 → 整单 FAILED。
+    所以不能只看目录存在，必须实测 `ffmpeg -version` / `ffprobe -version`，
+    把第一个真正可用的目录放到 PATH 最前（可用时优先 ffmpeg-full）。
+    """
+    _candidates = [
+        '/opt/homebrew/opt/ffmpeg-full/bin',
+        '/opt/homebrew/opt/ffmpeg/bin',
+        '/opt/homebrew/opt/ffmpeg@9/bin',
+        '/opt/homebrew/bin',
+        '/opt/homebrew/sbin',
+        '/usr/local/bin',
+        '/opt/local/bin',
+    ]
+    _override = os.environ.get('FFMPEG_BIN_DIR', '').strip()
+    if _override:
+        _candidates.insert(0, _override)
     _parts = [p for p in os.environ.get('PATH', '').split(':') if p]
-    for _d in reversed(_extra):
-        if os.path.isdir(_d) and _d not in _parts:
-            _parts.insert(0, _d)
-    for _d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin'):
-        if _d not in _parts:
-            _parts.append(_d)
-    os.environ['PATH'] = ':'.join(_parts)
+
+    def _tool_usable(directory):
+        for name in ('ffmpeg', 'ffprobe'):
+            exe = os.path.join(directory, name)
+            if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+                return False
+            try:
+                proc = subprocess.run([exe, '-version'], capture_output=True, text=True, timeout=15)
+            except Exception:
+                return False
+            if proc.returncode != 0 or 'version' not in (proc.stdout or '').lower():
+                return False
+        return True
+
+    _working = [d for d in _candidates if os.path.isdir(d) and _tool_usable(d)]
+    _ordered = []
+    for _d in _working + _candidates + _parts + ['/usr/bin', '/bin', '/usr/sbin', '/sbin']:
+        if _d and os.path.isdir(_d) and _d not in _ordered:
+            _ordered.append(_d)
+    os.environ['PATH'] = ':'.join(_ordered)
 
 _ensure_ffmpeg_path()
 

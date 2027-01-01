@@ -644,6 +644,8 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     const handler = (e: Event) => {
       const task = (e as CustomEvent<ExternalVideoTask>).detail;
       if (!task?.id) return;
+      // 用户已手动关闭（X）的任务：迟到的外部桥事件不得把它重新塞回列表
+      if (removedTaskIdsRef.current.has(task.id)) return;
       const incoming = task as unknown as VideoTask;
       setTasks(prev => {
         const existing = prev.find(t => t.id === task.id);
@@ -1453,6 +1455,19 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     setTasks((prev) => prev.filter((t) => t.id !== id));
   }, [tasks, pollDaotaiTask]);
 
+  // 关闭终态（已完成/失败）任务：不再走后端取消，只从列表移除并清掉持久化镜像。
+  // 之前 X 对 daotai 任务一律走 cancelTask，而 cancelTask 对已失败/已完成任务
+  // 只发 cancel 并 return，卡片永远不会被移除（用户反馈“失败的任务点 X 关不掉”）。
+  const dismissTask = useCallback((id: string) => {
+    if (pollingRef.current[id]) {
+      clearTimeout(pollingRef.current[id]);
+      delete pollingRef.current[id];
+    }
+    removedTaskIdsRef.current.add(id);
+    removeExternalVideoTask(id);
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const clearCompleted = useCallback(() => {
     const active = tasks.filter((t) => t.status !== 'FINISHED' && t.status !== 'FAILED');
     for (const t of tasks) {
@@ -1590,7 +1605,10 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           <VideoTaskCard
             key={task.id}
             task={task}
-            onCancel={() => cancelTask(task.id)}
+            onCancel={() => {
+              if (task.status === 'FINISHED' || task.status === 'FAILED') dismissTask(task.id);
+              else cancelTask(task.id);
+            }}
             onRegenerate={() => {}}
             onSelectForRegenerate={() => {}}
           />

@@ -18,22 +18,46 @@ import uvicorn
 def _ensure_tool_path():
     """launchd 启动时 PATH 往往只有 /usr/bin:/bin:/usr/sbin:/sbin，
     会导致后端找不到 Homebrew 安装的 ffmpeg/ffprobe，所有媒体探测和合成静默失败。
-    这里主动补齐常见可执行目录，保证服务无论从哪里拉起都能调用 ffmpeg。"""
-    extra = [
+    这里主动补齐常见可执行目录，并按实测可用性择优：Homebrew 升级可能让旧 ffmpeg
+    动态库断链（如 libx265），失效目录里的 ffmpeg 绝不能排在 PATH 前面。
+    （2027-01-02：ffmpeg 9.0.1_1 链接 libx265.217.dylib 失效，导致所有分段被误判
+    「产物无效或MP4截断(0.0s)」，最终成片无法合成；改按 ffmpeg/ffprobe -version
+    实测结果决定目录优先级，可用目录有 /opt/homebrew/opt/ffmpeg-full/bin 等）"""
+    import subprocess
+
+    candidates = [
+        "/opt/homebrew/opt/ffmpeg-full/bin",
+        "/opt/homebrew/opt/ffmpeg/bin",
+        "/opt/homebrew/opt/ffmpeg@9/bin",
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
         "/usr/local/bin",
         "/opt/local/bin",
     ]
+    override = os.environ.get("FFMPEG_BIN_DIR", "").strip()
+    if override:
+        candidates.insert(0, override)
     parts = [p for p in os.environ.get("PATH", "").split(":") if p]
-    for directory in reversed(extra):
-        if os.path.isdir(directory) and directory not in parts:
-            parts.insert(0, directory)
-    for fallback in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
-        if fallback not in parts:
-            parts.append(fallback)
-    os.environ["PATH"] = ":".join(parts)
 
+    def _tool_usable(directory):
+        for name in ("ffmpeg", "ffprobe"):
+            exe = os.path.join(directory, name)
+            if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+                return False
+            try:
+                proc = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=15)
+            except Exception:
+                return False
+            if proc.returncode != 0 or "version" not in (proc.stdout or "").lower():
+                return False
+        return True
+
+    working = [d for d in candidates if os.path.isdir(d) and _tool_usable(d)]
+    ordered = []
+    for directory in working + candidates + parts + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]:
+        if directory and os.path.isdir(directory) and directory not in ordered:
+            ordered.append(directory)
+    os.environ["PATH"] = ":".join(ordered)
 
 _ensure_tool_path()
 
