@@ -879,7 +879,7 @@ export function EroticCreationPanel({
     (preset: SkillPreset) => {
       setDuration(preset.duration);
       setEroticCount(preset.count);
-      setEroticLevel(preset.level);
+      // 不覆盖用户已选择的情色方向（强奸/轮奸/软色情等硬选择）；预设里的 level 仅作默认值
       // 自定义主题系列：显示文本输入区，等待用户输入完整主题后点「应用主题」写回父页面
       if (preset.id === 'custom-theme') {
         setActiveSkillId(preset.id);
