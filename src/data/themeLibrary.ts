@@ -21,7 +21,10 @@ import { buildEnglishDurationSequence } from '../utils/themeDurationEnglish';
 import { positivePromptRewrite, syncH3FinalPrompt } from '../utils/positivePromptRewrite';
 import { forcedDurationForWorkflow, forcedOpeningEn, forcedPaceFromWorkflow, forcedPaceTag, forcedSettingEn, isForcedMultiMan } from '../utils/themeForcedEnglish';
 import { DUAL_GANG_THEMES, isDualGangTheme } from './dualGangThemes';
+import { DMM_THEMES } from './dmmThemes';
+import { FORCED_NEW_THEMES } from './forcedNewThemes';
 import { buildDualGangSummary } from '../utils/dualGangEnglish';
+import { THEME_SHOT_COUNTS } from '../utils/themeShotPlan';
 
 export type Intensity = 'light' | 'medium' | 'heavy';
 export type ThemeCategory =
@@ -44,6 +47,19 @@ export interface ThemeBeat {
   prompt: string;            // 该镜头对应的视频提示词
 }
 
+/** 主题来源溯源（目前用于 DMM 新作衍生的剧情主题） */
+export interface ThemeSource {
+  site: 'dmm';
+  /** DMM content id（如 yuj00082） */
+  contentId: string;
+  /** DMM 原文标题 */
+  title: string;
+  /** DMM 作品页 */
+  url: string;
+  /** 配信日（JST，YYYY-MM-DD） */
+  deliveryDate: string;
+}
+
 export interface ThemeEntry {
   id: string;
   title: string;
@@ -57,6 +73,10 @@ export interface ThemeEntry {
   beat60s: ThemeBeat[];      // 60s = 9 个镜头（节奏更慢更详细）
   /** 日式关键词标签（如日文搜索词、AV 风格标签等），为空时自动取分类默认标签 */
   japaneseKeywords?: string[];
+  /** 来源溯源（DMM 新作等，普通内置主题无此字段） */
+  source?: ThemeSource;
+  /** 加入主题库的日期（YYYY-MM-DD），用于主题库「最近新增」筛选 */
+  addedAt?: string;
 }
 
 // -----------------------------------------------------------------------------
@@ -31923,6 +31943,10 @@ export const THEME_LIBRARY: ThemeEntry[] = [
 },
 // 新增 15 个两男一女·双插为主（强制凌辱 / theme_571 ~ theme_585）
 ...DUAL_GANG_THEMES,
+  // 源自 DMM 新作的剧情主题（theme_586 ~ theme_598）
+  ...DMM_THEMES,
+  // 新增强制凌辱主题（theme_599 ~ theme_610：6 单男强奸 + 6 多男轮奸）
+  ...FORCED_NEW_THEMES,
 ];
 
 // 辅助函数
@@ -31946,14 +31970,30 @@ export function 随机抽取主题(数量: number, 分类?: ThemeCategory, 强�
 }
 
 export function 根据时长生成分镜(主题: ThemeEntry, 时长: 15 | 30 | 60 | 120 | 180): ThemeBeat[] {
-  // 镜头数规则：
-  //   15s  → 6 镜头
-  //   30s  → 9 镜头
-  //   60s  → 9 镜头
-  //   120s → 20 镜头（中等扩展）
-  //   180s → 30 镜头（深度扩展）
-  const shotCount = 时长 === 15 ? 6 : 时长 === 30 ? 9 : 时长 === 60 ? 9 : 时长 === 120 ? 20 : 30;
+  // 镜头数规则：与 themeShotPlan.ts 共享同一张表（15s=6 / 30s=9 / 60s=15 / 120s=26 / 180s=36）。
+  const shotCount = THEME_SHOT_COUNTS[时长];
   return 修正并规范分镜(主题, 获取主题镜头(主题, shotCount));
+}
+
+/**
+ * 「最近新增」筛选：以主题库里最近一批 addedAt 为基准，回看 RECENT_THEME_DAYS 天内的新增主题。
+ * 这样即使之后有更新的一批加入，旧主题会自动从「最近新增」里退出，而不是永远挂在新品位。
+ */
+export const RECENT_THEME_DAYS = 14;
+
+export function 获取最近新增主题Id集合(): Set<string> {
+  const dated = THEME_LIBRARY.filter((t) => typeof t.addedAt === 'string' && t.addedAt.length > 0);
+  if (dated.length === 0) return new Set();
+  const times = dated.map((t) => Date.parse(t.addedAt as string)).filter((n) => Number.isFinite(n));
+  if (times.length === 0) return new Set();
+  const latest = Math.max(...times);
+  const cutoff = latest - (RECENT_THEME_DAYS - 1) * 86400000;
+  return new Set(
+    dated.filter((t) => {
+      const ts = Date.parse(t.addedAt as string);
+      return Number.isFinite(ts) && ts >= cutoff && ts <= latest;
+    }).map((t) => t.id),
+  );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -34123,9 +34163,13 @@ export function 主题转视频提示词(主题: ThemeEntry, 时长: 15 | 30 | 6
           : `36 shots over twelve 15-second clips (3 shots each). Clip 1 Shots 1-3: fully dressed flee/chase/capture; threat/plea/slap; choke carry and the only undress (${nudeAll}). Clip 2 Shots 4-6: immediately after undressing 69 mutual oral in two separate strict first-person POV shots: first the man's eyes looking up as she straddles his face and grinds her wet vulva down on his lapping tongue, only her buttocks, spread thighs, wet vulva and his hands in frame (man POV); then the woman's eyes looking down past her own bare hanging breasts as her two hands guide his thick erect penis between her stretched lips and she sucks him, only her breasts, hands, mouth and his shaft in frame (woman POV); oral only, no vaginal insertion in either 69 shot; then pile-driver position (打桩机姿势) single-man strict male POV insertion shot — camera is the man's own eyes looking steeply down, his face/chest/torso/hips/legs/hands never in frame; exactly ONE thick erect penis descends from the top edge and ONLY ONE vagina is penetrated, he sinks his entire huge shaft hilt-deep into her wet vagina with slow deliberate full-depth strokes; below her raised buttocks there is only her anatomy and the surface, absolutely NO second penis/shaft/dildo/second man/double penetration; thick white viscous fluid visibly oozes and flows out of her vagina around his buried shaft. Clip 3 Shots 7-9: doggy rear entry two angles then strict POV from his eyes. Clip 4 Shots 10-12: forced blowjob normal/POV/close (hand rule). Clip 5 Shots 13-15: cowgirl normal/POV/close. Clip 6 Shots 16-18: cowgirl normal/POV/close. Clip 7 Shots 19-21: reverse cowgirl normal/POV/close. Clip 8 Shots 22-24: standing bent-over rear entry shown in strict side-on pure 90-degree profile view with the man fully behind her, side profile of penetration visible, then one leg lifted high in the same profile, normal then lifted-leg normal + POV. Clip 9 Shots 25-27: missionary normal/POV/close. Clip 10 Shots 28-30: suspended rear-entry carry from behind normal/low-angle/female POV. Clip 11 Shots 31-33: carry continues hard pounding normal/low-angle/female POV. Clip 12 Shots 34-36: final low-angle suspended rear-entry carry climax where he lowers her down, withdraws, and thick white semen visibly flows out of her vagina as she cries; then ONE continuous low-angle close-up beginning on the creamy white semen leaking from her gaping vagina and tilting up to her tear-streaked crying face, no further sex.`;
     const dualSummary = isDualGangTheme(主题 as any) ? buildDualGangSummary(shotCount, nudeAll) : '';
     void paceSummaryV9; void paceSummaryV9Single; void paceSummaryDense; void legacyPaceSummaryDense;
-    const compactSummary = dualSummary || (shotCount === 26
+    const compactSummary = dualSummary || (shotCount === 6
+      ? `6-shot forced narrative over one 15-second clip: dressed establishment and verbal threat, choke carry and undress, climax, and aftermath.`
+      : shotCount === 9
+        ? `9-shot forced narrative over two 15-second clips: dressed establishment, chase, verbal threat, pleading, slap, choke carry and undress, climax, and aftermath.`
+      : shotCount === 26
       ? `26 shots across 8 short clips. 1-3: dressed flee/chase/capture, threat/plea/slap, carry and undress. 4-6: classic 69 mutual oral in three views — side-view normal, male POV showing both bodies and both mouths clearly, female POV showing her own lips on his shaft and her bare breasts. 7: pile-driver with the camera mounted at his hips looking steeply down, only one shaft. ${forcedMulti ? '7-9: doggy rear entry — first the Black man behind her while the white man strokes himself two full steps away, then a strict first-person POV from the white man\'s own eyes. 10-12: doggy double-oral — the Black man kneeling behind her in her vagina while she blows the standing white man: normal third-person, a strict first-person POV at her face from the white man\'s own eyes, then a strict first-person standing rear POV from the Black man\'s own eyes. 13-16: cowgirl normal/close, then cowgirl plus standing blowjob normal/POV. ' : '7-9: doggy rear entry normal/POV/close. 10-12: standing blowjob normal/POV/close. 13-16: cowgirl normal/POV/close and one more cowgirl angle. '}17-19: reverse cowgirl normal/POV/close. 20-22: standing rear entry normal, lifted-leg normal/POV. 23-26: suspended rear-entry carry low-angle, female POV, climax, creampie aftermath.`
-      : `26-shot forced narrative: dressed capture and undress, 69 mutual oral, pile-driver, doggy rear entry${forcedMulti ? ' and doggy plus standing blowjob' : ''}, cowgirl${forcedMulti ? ' and cowgirl plus standing blowjob' : ''}, reverse cowgirl, standing rear entry, lifted leg, suspended carry climax and aftermath.`);
+      : `${shotCount}-shot forced narrative: dressed capture and undress, 69 mutual oral, pile-driver, doggy rear entry${forcedMulti ? ' and doggy plus standing blowjob' : ''}, cowgirl${forcedMulti ? ' and cowgirl plus standing blowjob' : ''}, reverse cowgirl, standing rear entry, lifted leg, suspended carry climax and aftermath.`);
     const summaryLines = [
       `summary: [H3_COMPACT_V5] ${paceTag} [planned_seconds:${total}]`,
       `[reference generation] ${lead}; themed as "${titleEn}". ${shotCount} distinct shots over ${total} seconds in strict forward order. ${compactSummary} Each shot is one new beat.`,

@@ -989,6 +989,8 @@ export interface ExpandSession {
   outputPrompts: string[];
   selectedOutputIdx: number;
   outputText: string;
+  /** 当前批次对应的智能扩写历史记录 ID：刷新后仍能把视频任务结果回写到该历史 */
+  activeHistoryId?: string | null;
 }
 
 export interface RandomSession {

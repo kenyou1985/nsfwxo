@@ -3592,7 +3592,9 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const [count, setCount] = useState(savedExpand?.count || 5);
   const [results, setResults] = useState<{ id: string; original: string; prompt: string; r18: boolean; fromHistory?: boolean }[]>(savedExpand?.results || []);
   /** 当前提示词列表对应的扩写历史 ID；视频状态变化时回写到它的 videos 字段 */
-  const activeExpandHistoryIdRef = useRef<string | null>(null);
+  // 与扩写会话一起持久化：页面刷新后仍能知道当前结果卡属于哪条历史，
+  // 从而把 VideoTaskList 恢复/继续轮询得到的成片 URL 回写到历史记录。
+  const [activeExpandHistoryId, setActiveExpandHistoryId] = useState<string | null>(() => savedExpand?.activeHistoryId || null);
   const expandRunIdRef = useRef(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
@@ -3763,8 +3765,18 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // 把视频任务的最新状态回写到当前扩写历史：历史记录重新打开时可直接恢复
   // 分段/最终成片预览（不依赖 VideoTaskList 的 24 小时任务缓存是否还在）。
   useEffect(() => {
-    const hid = activeExpandHistoryIdRef.current;
-    if (!hid || results.length === 0) return;
+    if (results.length === 0) return;
+    // 旧会话/热更新前提交的任务可能没有保存 activeHistoryId：
+    // 用当前结果卡 ID 反查已保存的历史记录并自动认领，刷新后也能把成片回写。
+    let hid = activeExpandHistoryId;
+    if (!hid) {
+      const allHistory = getExpandHistory();
+      const resultIds = new Set(results.map((r) => r.id));
+      const matchedHistory = allHistory.find((h) => (h.cardIds || []).some((id) => resultIds.has(id)));
+      if (!matchedHistory) return;
+      hid = matchedHistory.id;
+      setActiveExpandHistoryId(matchedHistory.id);
+    }
     const historyItem = getExpandHistory().find((h) => h.id === hid);
     if (!historyItem) return;
     const prompts = historyItem.prompts || [];
@@ -3812,7 +3824,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
       updateExpandHistory(hid, { videos: nextVideos, hiddenVideos: nextHiddenVideos });
       if (changed) setHistory(getExpandHistory());
     }
-  }, [results, cardVideoStates, hiddenVideoUrls]);
+  }, [activeExpandHistoryId, results, cardVideoStates, hiddenVideoUrls]);
   const [generatingMain, setGeneratingMain] = useState(false);
   const [girlfriendUploading, setGirlfriendUploading] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() => getFavorites());
@@ -3836,11 +3848,11 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   // Persist expand state to sessionStorage so it survives page switches
   useEffect(() => {
     if (input || results.length > 0 || outputText) {
-      saveExpandSession({ input, type, count, results, outputPrompts, selectedOutputIdx, outputText });
+      saveExpandSession({ input, type, count, results, outputPrompts, selectedOutputIdx, outputText, activeHistoryId: activeExpandHistoryId });
     } else {
       clearExpandSession();
     }
-  }, [input, type, count, results, outputPrompts, selectedOutputIdx, outputText]);
+  }, [input, type, count, results, outputPrompts, selectedOutputIdx, outputText, activeExpandHistoryId]);
 
   // 生成图落盘后同步写回随机历史，切页/刷新后仍能显示
   useEffect(() => {
@@ -3899,7 +3911,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
   const handleGenerate = async () => {
     if (!input.trim()) { onError('请输入描述内容'); return; }
     // 新一轮生成会替换当前 results；在历史保存前不要写入旧历史的 videos
-    activeExpandHistoryIdRef.current = null;
+    setActiveExpandHistoryId(null);
     setHiddenVideoUrls({});
 
     // ── "生视频" 路径：本地生成 H3 视频提示词（不走后端） ──
@@ -4009,7 +4021,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                     if (err) reject(err); else resolve(value);
                   };
                   void streamExpandPrompt(
-                    `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26 (60-100 words each), strictly following the 5-act story framework and the topic's own order. Each shot has exactly one location, one camera setup and one continuous action. ${r18Mode ? 'This is an explicit R18 adult video: keep the theme\'s clothed opening and undress beat in Shots 1-6, then follow the theme\'s own setting, restraints and cast to choose explicit penetration positions. Do NOT default to doggy/cowgirl/missionary: if she is tied to a scaffold/frame, use standing scaffold-bound positions (standing forced oral, standing bent-over rear entry against the scaffold, suspended or lifted-leg standing rear entry at the scaffold); for rape/轮奸/gangbang themes prioritize the theme-library rape/gangbang position beats (forced oral/deepthroat, alternating men, spit-roast, double blowjob, 69, standing and suspended rear entry, cowgirl with standing oral, pile-driver when it fits). Include at least four strict first-person POV shots (alternating male and female POV where both appear) plus varied director coverage: wide establishing, medium two-shot, over-the-shoulder, tracking, reaction close-up and explicit detail inserts; a POV shot never shows the camera-holder\'s face or head. Name anatomy and acts plainly in English, keep the theme\'s consent/coercion dynamic and restraints consistent, and never use filler such as "nothing new happens" or "The shot holds on this single moment".' : 'Keep wardrobe continuity, add no invented nudity or acts, and do not require POV unless the topic explicitly asks for it.'} Do not stop at 12 shots and do not return a summary.`,
+                    `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26 (60-100 words each), strictly following the 5-act story framework and the topic's own order. Each shot has exactly one location, one camera setup and one continuous action. ${r18Mode ? 'This is an explicit R18 adult video. Follow the topic\'s own cast, consent/coercion dynamic, location, wardrobe and event order. Keep everyone clothed through the theme\'s opening in Shots 1-6 and undress only at the stated beat. Build a progressive arc: Shots 1-6 are the theme prologue; Shots 7-9 are one simple supported foreplay/oral beat; Shots 10-12 hold one theme-appropriate penetration anchor (standing bent forward with both feet planted and both hands braced, kneeling spit-roast, or another gravity-supported position — if rope/scaffold restraint fits the theme, keep it only through these anchor shots); Shot 13 is a motivated transition — untie/release any rope and move to a floor, kneeling or seated position; Shots 13-19 hold one stable second position; Shots 20-24 hold one stable third position through the climax; Shots 25-26 show the themed ending. NEVER use suspended, lifted, carried, standing-carry, one-leg-standing or elevated positions; every participant stays supported by floor or both flat feet. Cast rule: exactly one adult man for single-male topics, but for themes naming two men/multiple men/轮奸/gangbang show two distinct named adult men in every explicit shot 7-24, both physically active (alternate oral/vaginal, spit-roast, double blowjob, etc.), never clone or drop one. Include at least four strict first-person POV shots alternating participants where possible, plus varied director coverage: wide establishing, medium two-shot, over-the-shoulder, tracking, reaction close-up and explicit detail inserts; a POV never shows the camera-holder\'s face or head. Name anatomy and acts plainly in English, keep the theme\'s restraints/wardrobe consistent and never use filler such as "nothing new happens" or "The shot holds on this single moment".' : 'Keep wardrobe continuity, add no invented nudity or acts, and do not require POV unless the topic explicitly asks for it.'} Do not stop at 12 shots and do not return a summary.`,
                     'script', r18Mode, 1, i, undefined, false, undefined,
                     {
                       onDelta: ({ text }) => { acc += text; },
@@ -4050,7 +4062,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                   if (err) reject(err); else resolve(value);
                 };
                 void streamExpandPrompt(
-                  `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26, each with one concrete visual action, one location, one camera setup and explicit wardrobe continuity; strictly follow the topic's own order and ${r18Mode ? 'use theme-compatible explicit positions (scaffold-bound → standing positions; rape/gangbang → theme-library positions), include at least four strict first-person POV shots and varied director coverage, never default to doggy/cowgirl/missionary' : 'do not invent nudity, acts or POV'}; no summary.`,
+                  `${expandInput}\n\nIMPORTANT: return the COMPLETE 26 numbered SHOT headings SHOT 1..SHOT 26, each with one concrete visual action, one location, one camera setup and explicit wardrobe continuity; strictly follow the topic's own order and ${r18Mode ? 'This is an explicit R18 adult video: strictly follow the topic cast (single man for single-male themes; two distinct active adult men for two-men/轮奸/gangbang themes), consent/coercion dynamic, location, wardrobe and event order. Shots 1-6 are the clothed prologue, Shots 7-9 simple supported foreplay/oral, Shots 10-12 one theme-appropriate stable penetration anchor, Shot 13 transition releases any rope and moves to a floor/kneeling/seated position, Shots 13-19 one stable second position, Shots 20-24 one stable third position to climax, Shots 25-26 themed ending. All positions must be gravity-supported (floor or both flat feet); never use suspended/lifted/carried/one-leg positions. Include at least four strict first-person POV shots and varied director coverage. Name anatomy and acts plainly; no summary.' : 'do not invent nudity, acts or POV'}}; no summary.`,
                   'script', r18Mode, 1, i, undefined, false, undefined,
                   {
                     onDelta: ({ text }) => { acc += text; },
@@ -4129,7 +4141,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             prompts: successfulPrompts,
             cardIds: successfulResults.map((s) => s.id),
           });
-          activeExpandHistoryIdRef.current = savedHistoryId;
+          setActiveExpandHistoryId(savedHistoryId);
           setHistory(getExpandHistory());
         }
 
@@ -4247,7 +4259,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                     prompts: completed,
                     cardIds: completedResults.map((r) => r.id),
                   });
-                  activeExpandHistoryIdRef.current = savedHistoryId;
+                  setActiveExpandHistoryId(savedHistoryId);
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current(`成功生成 ${pendingExpandFailed > 0 ? `${completed.length} 个（${pendingExpandFailed} 个失败）` : `${completed.length} 个`}提示词`);
@@ -4293,7 +4305,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                     prompts: completed,
                     cardIds: completedResults.map((r) => r.id),
                   });
-                  activeExpandHistoryIdRef.current = savedHistoryId;
+                  setActiveExpandHistoryId(savedHistoryId);
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current?.(`生成完成，成功 ${completed.length} 个`);
@@ -4320,7 +4332,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
                     prompts: completed,
                     cardIds: completedResults.map((r) => r.id),
                   });
-                  activeExpandHistoryIdRef.current = savedHistoryId;
+                  setActiveExpandHistoryId(savedHistoryId);
                   setHistory(getExpandHistory());
                 }
                 onSuccessRef.current(`生成完成，成功 ${successful} 个`);
@@ -4358,7 +4370,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
 
   const handleDeleteHistory = (id: string) => {
     removeExpandHistory(id);
-    if (activeExpandHistoryIdRef.current === id) activeExpandHistoryIdRef.current = null;
+    if (activeExpandHistoryId === id) setActiveExpandHistoryId(null);
     setHistory(getExpandHistory());
   };
 
@@ -4406,7 +4418,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     });
     updateExpandHistory(hid, { videos: nextVideos, hiddenVideos: nextHiddenVideos });
     setHistory(getExpandHistory());
-    if (activeExpandHistoryIdRef.current === hid) {
+    if (activeExpandHistoryId === hid) {
       const cardId = item.cardIds?.[promptIndex]
         || results.find((r) => r.prompt === item.prompts?.[promptIndex])?.id;
       if (cardId) {
@@ -4456,7 +4468,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     }));
     setInput(item.original);
     setResults(loadedResults);
-    activeExpandHistoryIdRef.current = item.id;
+    setActiveExpandHistoryId(item.id);
     // 恢复用户之前在历史记录中删除过的视频 URL，避免任务缓存里仍存在的成片/分段又冒出来
     const restoredHidden: Record<string, string[]> = {};
     loadedResults.forEach((r, i) => {
@@ -5222,7 +5234,7 @@ function ExpandMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
             {loading ? <><Loader2 size={16} className="animate-spin" /> 生成中...</> : <><Send size={16} />{r18Mode ? '生成 R18 提示词' : '开始生成'}</>}
           </button>
           {results.length > 0 && (
-            <button onClick={() => { setInput(''); setResults([]); setOutputPrompts([]); setOutputText(''); setSelectedOutputIdx(0); activeExpandHistoryIdRef.current = null; setCardVideoStates({}); setHiddenVideoUrls({}); setMainVideo({ loading: false }); clearExpandSession(); clearExpandHistory(); setHistory(getExpandHistory()); }}
+            <button onClick={() => { setInput(''); setResults([]); setOutputPrompts([]); setOutputText(''); setSelectedOutputIdx(0); setActiveExpandHistoryId(null); setCardVideoStates({}); setHiddenVideoUrls({}); setMainVideo({ loading: false }); clearExpandSession(); clearExpandHistory(); setHistory(getExpandHistory()); }}
               className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl font-medium text-sm bg-bg-elevated text-text-tertiary hover:bg-bg-hover transition-colors">
               <RotateCcw size={14} />清空
             </button>
@@ -5384,7 +5396,10 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onDeleteVideo,
         <div className="px-4 py-8 text-center"><Clock size={24} className="mx-auto text-text-tertiary/40 mb-2" /><p className="text-sm text-text-tertiary">暂无历史记录</p></div>
       ) : (
         <div className="max-h-[500px] overflow-y-auto divide-y divide-border/50">
-          {history.map((h) => (
+          {history.map((h) => {
+            const quickItems = (h.prompts || []).flatMap((_, pi) => videoItemsOf(h, pi).map((v) => ({ ...v, pi })));
+            const quickPreview = quickItems.find((v) => v.final) || quickItems[0];
+            return (
             <div key={h.id}>
               <div className="flex items-center gap-2 px-4 py-3 hover:bg-bg-hover/30 transition-colors">
                 <button onClick={() => onLoad(h)} className="flex-1 flex items-start gap-2 w-full min-w-0 text-left group">
@@ -5402,6 +5417,18 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onDeleteVideo,
                     </p>
                   </div>
                 </button>
+                {quickPreview && (
+                  <button type="button" title={`直接预览：${quickPreview.label}`}
+                    onClick={(e) => { e.stopPropagation(); setPreviewVideo({ url: quickPreview.url, label: `${h.original.slice(0, 18)} · 第${quickPreview.pi + 1}条 · ${quickPreview.label}` }); }}
+                    className="relative w-16 h-10 flex-shrink-0 rounded-md overflow-hidden bg-black border border-pink-200 hover:border-pink-400 transition-colors hidden sm:block">
+                    <video src={quickPreview.url} muted playsInline preload="metadata" className="w-full h-full object-cover pointer-events-none"
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (v.currentTime === 0 && v.duration > 0) { try { v.currentTime = Math.min(0.01, v.duration); } catch { /* ignore */ } }
+                      }} />
+                    <span className="absolute inset-0 flex items-center justify-center text-white/90 text-[11px] drop-shadow pointer-events-none">▶</span>
+                  </button>
+                )}
                 <button onClick={() => setExpandedId(expandedId === h.id ? null : h.id)}
                   className="p-1.5 rounded-lg text-text-tertiary hover:bg-bg-hover transition-all">
                   <span className={`transition-transform ${expandedId === h.id ? 'rotate-180' : ''}`}><ChevronDown size={14} /></span>
@@ -5461,7 +5488,8 @@ function ExpandHistoryPanel({ history, r18Mode, onLoad, onDelete, onDeleteVideo,
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -6144,6 +6172,18 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
     { key: '女大副货轮叛变被囚轮辱', label: '女大副货轮叛变被囚轮辱', group: '强制凌辱' },
     { key: '女摄影师荒野外拍遭雇主围捕', label: '女摄影师荒野外拍遭雇主围捕', group: '强制凌辱' },
     { key: '女登山向导暴雪木屋被劫持', label: '女登山向导暴雪木屋被劫持', group: '强制凌辱' },
+    { key: '女钟表匠闭店夜修', label: '女钟表匠闭店夜修', group: '强制凌辱' },
+    { key: '女茶艺师茶室夜关', label: '女茶艺师茶室夜关', group: '强制凌辱' },
+    { key: '女饲养员闭园饲料间', label: '女饲养员闭园饲料间', group: '强制凌辱' },
+    { key: '女气象观测员山顶夜班', label: '女气象观测员山顶夜班', group: '强制凌辱' },
+    { key: '女花匠苗圃雨夜抢修', label: '女花匠苗圃雨夜抢修', group: '强制凌辱' },
+    { key: '女陶艺师窑房夜守', label: '女陶艺师窑房夜守', group: '强制凌辱' },
+    { key: '女伴娘婚礼夜宴后', label: '女伴娘婚礼夜宴后', group: '强制凌辱' },
+    { key: '女同传译员峰会深夜', label: '女同传译员峰会深夜', group: '强制凌辱' },
+    { key: '女古筝演奏者琴房夜练', label: '女古筝演奏者琴房夜练', group: '强制凌辱' },
+    { key: '女新闻主播深夜演播厅', label: '女新闻主播深夜演播厅', group: '强制凌辱' },
+    { key: '女酿酒师酒窖夜巡', label: '女酿酒师酒窖夜巡', group: '强制凌辱' },
+    { key: '女牙医诊所闭门夜诊', label: '女牙医诊所闭门夜诊', group: '强制凌辱' },
   ];
 
   const persistCurrentMediaToHistory = () => {
@@ -6860,6 +6900,10 @@ function RandomMode({ onError, onSuccess, loading, setLoading, r18Mode, taskMana
         id: localTaskId, taskId: platId || submit.taskId, status: 'FINISHED', prompt: h3,
         imagePreview: image, images: [videoUrl], coins: null, elapsedSeconds: 0,
         error: null, startTime: Date.now(), nodeInfoList: [], engine: 'daotai',
+        segmentVideos: videoUrls.length ? videoUrls : undefined,
+        segmentTotal: videoUrls.length || undefined,
+        platformTaskIds: platformIds.length ? platformIds : undefined,
+        segmentsSynced: videoUrls.length > 0,
       });
       try {
         const records = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');

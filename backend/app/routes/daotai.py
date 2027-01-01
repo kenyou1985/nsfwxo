@@ -1317,6 +1317,112 @@ async def media(jobdir: str, filename: str):
     return FileResponse(target)
 
 
+# ═══════════════════════ 本地视频历史（直接扫描落库文件，不依赖浏览器缓存） ═══════════════
+_VIDEO_FINAL_NAME = '最终视频.mp4'
+
+
+def _local_video_record(base: str, jobdir: str, limit_prompt: int = 30000):
+    dirp = os.path.join(base, jobdir)
+    final_path = os.path.join(dirp, _VIDEO_FINAL_NAME)
+    if not os.path.isfile(final_path):
+        return None
+    try:
+        prompt = ''
+        prompt_path = os.path.join(dirp, 'prompt.txt')
+        if os.path.isfile(prompt_path):
+            with open(prompt_path, 'r', encoding='utf-8', errors='replace') as f:
+                prompt = f.read(limit_prompt)
+        task_id = None
+        ids_path = os.path.join(dirp, 'platform_task_ids.txt')
+        if os.path.isfile(ids_path):
+            with open(ids_path, 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    s = line.strip()
+                    if s:
+                        task_id = s
+                        break
+        url = '/api/daotai/media/%s/%s' % (
+            urllib.parse.quote(jobdir), urllib.parse.quote(_VIDEO_FINAL_NAME)
+        )
+        return {
+            'id': 'local-video:' + jobdir,
+            'prompt': prompt,
+            'images': [url],
+            'coins': None,
+            'taskId': task_id or jobdir,
+            'createdAt': int(os.path.getmtime(final_path) * 1000),
+            'workflowId': 'daotai-video',
+            'jobDir': jobdir,
+            'local': True,
+        }
+    except OSError:
+        return None
+
+
+@router.get('/history/videos')
+def local_video_history(limit: int = 2000):
+    """列出本地落库的已完成视频（按成片修改时间倒序）。"""
+    base = os.path.abspath(rh.VIDEOS_DIR)
+    limit = max(1, min(int(limit or 2000), 5000))
+    total = 0
+    found = []
+    try:
+        for entry in os.scandir(base):
+            if not entry.is_dir() or not _SAFE.match(entry.name):
+                continue
+            final_path = os.path.join(entry.path, _VIDEO_FINAL_NAME)
+            if not os.path.isfile(final_path):
+                continue
+            total += 1
+            found.append((os.path.getmtime(final_path), entry.name))
+    except OSError:
+        return {'records': [], 'total': 0, 'local': True}
+    found.sort(reverse=True)
+    records = []
+    for _mtime, jobdir in found[:limit]:
+        rec = _local_video_record(base, jobdir)
+        if rec:
+            records.append(rec)
+    return {'records': records, 'total': total, 'local': True}
+
+
+@router.delete('/history/videos/{jobdir}')
+def delete_local_video_history(jobdir: str):
+    """删除一条视频历史及其对应本地落库文件。"""
+    if not _SAFE.match(jobdir):
+        return JSONResponse(status_code=400, content={'error': '非法任务目录'})
+    base = os.path.abspath(rh.VIDEOS_DIR)
+    target = os.path.abspath(os.path.join(base, jobdir))
+    if os.path.dirname(target) != base or not os.path.isdir(target):
+        return JSONResponse(status_code=404, content={'error': '任务目录不存在'})
+    try:
+        shutil.rmtree(target)
+    except OSError as e:
+        return JSONResponse(status_code=500, content={'error': '删除失败: %s' % e})
+    return {'ok': True, 'deleted': jobdir}
+
+
+@router.delete('/history/videos')
+def clear_local_video_history():
+    """清除视频历史：删除所有含成片的本地任务目录（生成中的目录不动）。"""
+    base = os.path.abspath(rh.VIDEOS_DIR)
+    deleted = 0
+    try:
+        for entry in os.scandir(base):
+            if not entry.is_dir() or not _SAFE.match(entry.name):
+                continue
+            if not os.path.isfile(os.path.join(entry.path, _VIDEO_FINAL_NAME)):
+                continue
+            try:
+                shutil.rmtree(entry.path)
+                deleted += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return {'ok': True, 'deleted': deleted}
+
+
 # ═══════════════════════ 导演台 Krea2 / Krea2-muse 生图（独立复用，不依赖 8765） ═══════════════
 # 复用 rh_h3_web 的 img_submit/img_watch/IMG_WF_REGISTRY（内部直连 RunningHub 平台，
 # 自杀链免扣费机制与视频一致），8765 端口停用也能独立生成、获取图片。

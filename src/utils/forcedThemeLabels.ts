@@ -70,6 +70,13 @@ const MULTI_CAST_BY_THEME: Record<string, ForcedCastTag> = {
   theme_583: '两男一女',
   theme_584: '两男一女',
   theme_585: '两男一女',
+  // 新增 6 个多男轮奸主题（theme_605 ~ theme_610）
+  theme_605: '多男一女',
+  theme_606: '多男一女',
+  theme_607: '多男一女',
+  theme_608: '多男一女',
+  theme_609: '多男一女',
+  theme_610: '多男一女',
 };
 
 /** 同时包含单人强奸与多人轮奸两种情节的主题；其余多人主题主标注为轮奸。 */

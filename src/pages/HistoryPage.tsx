@@ -110,6 +110,9 @@ interface VideoHistoryRecord {
   taskId: string | null;
   createdAt: number;
   workflowId?: string;
+  /** 本地落库任务目录；老记录没有该字段 */
+  jobDir?: string;
+  local?: boolean;
 }
 
 /** 检查 URL 是否是视频 */
@@ -134,6 +137,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
   const [activeTab, setActiveTab] = useState<'image' | 'video' | 'favorites' | 'gpt-image-2'>('image');
   const [records, setRecords] = useState<HistoryRecord[]>([]);
   const [videoRecords, setVideoRecords] = useState<VideoHistoryRecord[]>([]);
+  const [videoTotal, setVideoTotal] = useState(0);
   const [videoFilter, setVideoFilter] = useState<'all' | 'long_video'>('all');
   // P3.4 批量选择状态：image tab 进入多选模式后，用户点击的记录 ID 会进入 selectionSet
   // 选择模式与正常浏览互斥 — 一个 tab 一个 selection 集合
@@ -373,12 +377,28 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
     });
   }, []);
 
-  const loadVideoHistory = useCallback(() => {
+  const loadVideoHistory = useCallback(async () => {
+    // 本地模式：视频历史直接来自后端落库文件（不依赖浏览器缓存，换浏览器也还在）
+    try {
+      const res = await fetch('/api/daotai/history/videos?limit=2000');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.local && Array.isArray(data.records)) {
+          setVideoRecords(data.records);
+          setVideoTotal(Number(data.total) || data.records.length);
+          return;
+        }
+      }
+    } catch {
+      // 后端不可用时回退到浏览器里保存的历史
+    }
     try {
       const videoRecs = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
       setVideoRecords(videoRecs);
+      setVideoTotal(videoRecs.length);
     } catch {
       setVideoRecords([]);
+      setVideoTotal(0);
     }
   }, []);
 
@@ -556,18 +576,46 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
     }
   }, [refreshRecords]);
 
-  const handleDeleteVideo = useCallback((id: string) => {
+  const handleDeleteVideo = useCallback(async (id: string) => {
+    const target = videoRecords.find((r) => r.id === id);
+    const jobDir = target?.jobDir || (id.startsWith('local-video:') ? id.slice('local-video:'.length) : '');
+    if (jobDir) {
+      try {
+        const res = await fetch(`/api/daotai/history/videos/${encodeURIComponent(jobDir)}`, { method: 'DELETE' });
+        if (!res.ok) {
+          onError?.('删除失败：本地视频文件未能删除');
+          return;
+        }
+      } catch {
+        onError?.('删除失败：无法连接本地后端');
+        return;
+      }
+    }
     try {
       const videoRecs = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
-      const filtered = videoRecs.filter((r: VideoHistoryRecord) => r.id !== id);
+      const filtered = videoRecs.filter((r: VideoHistoryRecord) => (
+        r.id !== id && !(jobDir && String((r as VideoHistoryRecord & { images?: string[] }).images?.[0] || '').includes(encodeURIComponent(jobDir)))
+      ));
       localStorage.setItem('nsfwxo_video_history', JSON.stringify(filtered));
-      setVideoRecords(filtered);
     } catch {
       // ignore
     }
-  }, []);
+    if (jobDir) {
+      setVideoRecords((prev) => prev.filter((r) => r.id !== id && r.jobDir !== jobDir));
+      setVideoTotal((prev) => Math.max(0, prev - 1));
+    } else {
+      try {
+        const videoRecs = JSON.parse(localStorage.getItem('nsfwxo_video_history') || '[]');
+        setVideoRecords(videoRecs);
+        setVideoTotal(videoRecs.length);
+      } catch {
+        setVideoRecords([]);
+        setVideoTotal(0);
+      }
+    }
+  }, [videoRecords, onError]);
 
-  const handleClearAll = useCallback(() => {
+  const handleClearAll = useCallback(async () => {
     if (confirm('确定清除所有历史记录？')) {
       // Drop any local-zip blobs stored in IndexedDB for history records
       records.forEach((r) => {
@@ -582,6 +630,12 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
       loadingKeysRef.current.clear();
       localStorage.removeItem('nsfwxo_video_history');
       setVideoRecords([]);
+      setVideoTotal(0);
+      try {
+        await fetch('/api/daotai/history/videos', { method: 'DELETE' });
+      } catch {
+        // 本地文件清理失败时仍保留后端可用扫描结果，下次刷新会重新出现
+      }
     }
   }, [records]);
 
@@ -836,7 +890,7 @@ export function HistoryPage({ onRegenerate, onSuccess, onError, onNavigate, refr
             }`}
           >
             <Video size={14} />
-            视频历史 ({videoRecords.length})
+            视频历史 ({activeTab === 'video' ? (videoTotal || videoRecords.length) : videoRecords.length})
           </button>
           <button
             onClick={() => setActiveTab('favorites')}

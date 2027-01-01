@@ -93,6 +93,9 @@ export function syncH3FinalPrompt(input: string, options?: {
   skipPositiveRewrite?: boolean;
 }): string {
   const raw = String(input || '');
+  // H3 DNA Unified V2：26 镜/时间戳/角色与台词已由统一框架锁定，全局正向改写、
+  // 双插注入、台词去重与摄影升级都不能再动，否则会改变分镜数、合并/删改对话或破坏强迫剧情。
+  if (/\[H3_DNA_V2\]|\[Shot\s+\d+\]\s*At\s+\d{2}:\d{2}\.\d{3}/.test(raw)) return raw;
   const lightSafe = options?.lightSafe === true || raw.includes(H3_LIGHT_CINEMA_MARKER);
   let out = (lightSafe || options?.skipPositiveRewrite) ? raw : positivePromptRewrite(raw);
   if (!out) return out;

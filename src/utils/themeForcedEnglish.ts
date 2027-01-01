@@ -19,6 +19,7 @@ import { englishThemeText } from './themeH3English';
 import { getForcedThemeTags } from './forcedThemeLabels';
 import { DUAL_GANG_VISUALS, isDualGangTheme } from '../data/dualGangThemes';
 import { buildDualGangNarrative } from './dualGangEnglish';
+import { THEME_SHOT_COUNTS } from './themeShotPlan';
 
 export type ForcedFirstFrameState = 'clothed' | 'partial' | 'nude' | 'unknown';
 export type ForcedFirstFrameAct = 'facial' | 'penetration' | 'female_oral' | 'male_oral' | 'fingering' | 'none';
@@ -29,21 +30,19 @@ export function forcedPaceFromWorkflow(workflowId?: string): ForcedPace {
   return workflowId === FORCED_CHAIN30_WORKFLOW_ID ? 'chain30' : 'pika15';
 }
 export function forcedDurationForWorkflow(duration: ThemeDuration, workflowId?: string): ThemeDuration {
+  // Chain30 固定 120s / 22 镜；其余工作流按用户选择的时长原样出片（15/30 秒也走短叙事）。
   if (forcedPaceFromWorkflow(workflowId) === 'chain30') return 120;
-  if (duration <= 60) return 60;
-  if (duration >= 180) return 180;
-  return 120;
+  return duration;
 }
 export function forcedPaceTag(pace: ForcedPace, shotCount: number): string {
   return `[H3_PACE:${pace}_${shotCount}]`;
 }
 export function forcedShotCountForWorkflow(duration: ThemeDuration, workflowId?: string): number {
   if (forcedPaceFromWorkflow(workflowId) === 'chain30') return 22;
-  const d = forcedDurationForWorkflow(duration, workflowId);
-  return d === 60 ? 15 : d === 180 ? 36 : 26;
+  return SHOT_COUNT[duration];
 }
 
-const SHOT_COUNT: Record<ThemeDuration, number> = { 15: 6, 30: 9, 60: 15, 120: 26, 180: 36 };
+const SHOT_COUNT: Record<ThemeDuration, number> = THEME_SHOT_COUNTS;
 
 const MULTI_MAN_TITLES = new Set([
   '地下车库迷药掳走', '私人会所轮奸之夜', '废弃仓库拘禁调教', '权贵酒局迷醉轮辱',
@@ -114,6 +113,19 @@ const VISUALS: Record<string, ThemeVisual> = {
   '女登山向导暴雪木屋被劫持': { opening: 'a snowy trail in a mountain storm near a cabin', final: 'the snowbound mountain cabin', surface: 'the wooden cabin bed', outfit: 'a red thermal jacket, zip-neck thermal trousers and heavy snow boots' },
   '海边礁石深夜强暴': { opening: 'the wet seaside rocks at night with crashing waves', final: 'the wet seaside rocks at night with crashing waves', surface: 'the wet rock ledge', outfit: 'a thin jacket and short skirt' },
   '地下电梯': { opening: 'a dim cramped underground elevator car of an apartment building at night', final: 'a dim cramped underground elevator car of an apartment building at night', surface: 'the elevator floor', outfit: 'a dark tailored commuter jacket over a white blouse, a fitted pencil skirt and low heels' },
+  // 新增强制凌辱主题（theme_599 ~ theme_610）
+  '女钟表匠闭店夜修': { opening: 'the narrow aisle of a closed clockmaker\'s shop at night, walls covered with ticking clocks', final: 'the closed clockmaker\'s workshop at night', surface: 'the velvet-lined oak watchmaker\'s workbench', outfit: 'a grey wool cardigan over a white shirt, a dark blue midi skirt, black tights and flat leather shoes' },
+  '女茶艺师茶室夜关': { opening: 'the bamboo-curtained corridor of a traditional tea house after closing at night', final: 'the tea room of the traditional tea house after closing at night', surface: 'the low wooden tea table', outfit: 'a pale celadon qipao, a cream knit shawl and embroidered cloth shoes' },
+  '女饲养员闭园饲料间': { opening: 'the dim service yard behind the zoo feed store after closing at night', final: 'the dim zoo feed store stacked with burlap sacks', surface: 'a thick bale of dry straw', outfit: 'an olive-green keeper\'s uniform shirt, khaki cargo trousers, tall rubber boots and canvas gloves' },
+  '女气象观测员山顶夜班': { opening: 'the narrow iron stairs of a solitary mountaintop weather station in a snowstorm at night', final: 'the cramped instrument room of the mountaintop weather station', surface: 'the narrow cot beside the instrument console', outfit: 'a navy insulated storm jacket, a grey turtleneck sweater, black thermal trousers and hiking boots' },
+  '女花匠苗圃雨夜抢修': { opening: 'the muddy path through a glass greenhouse in heavy night rain', final: 'the rain-soaked potting shed of the glass greenhouse', surface: 'the potting workbench covered with flower pots and soil', outfit: 'dark green waterproof bib overalls over a cream sweater, dark grey trousers and rubber boots' },
+  '女陶艺师窑房夜守': { opening: 'the narrow brick courtyard beside a pottery kiln shed at night, firelight on the walls', final: 'the fire-lit pottery studio beside the brick kiln', surface: 'the heavy clay-splattered worktable', outfit: 'a clay-stained canvas apron over a black tank top, loose linen trousers and ankle boots' },
+  '女伴娘婚礼夜宴后': { opening: 'the lantern-lit garden corridor of a private estate after a wedding banquet at night', final: 'the pavilion in the garden courtyard of the private estate at night', surface: 'the long stone table in the courtyard pavilion', outfit: 'a dusty-pink satin bridesmaid dress, a cream sheer shawl and silver heeled shoes' },
+  '女同传译员峰会深夜': { opening: 'the silent corridor of a convention centre after the summit at night, emergency lights only', final: 'the dark conference hall of the convention centre', surface: 'the long walnut conference table', outfit: 'a navy pantsuit, an ivory silk blouse and black low heels' },
+  '女古筝演奏者琴房夜练': { opening: 'the bamboo-shadowed courtyard of a traditional Chinese music room at night', final: 'the dim wooden music room with a guzheng lying on the floor', surface: 'the low wooden platform beside the guzheng', outfit: 'a pale lavender hanfu-style dress with sheer white sleeves and embroidered cloth shoes' },
+  '女新闻主播深夜演播厅': { opening: 'the dim backstage corridor of a television news studio after midnight', final: 'the dark television news studio lit only by the teleprompter glow', surface: 'the anchor desk of the news studio', outfit: 'a burgundy fitted dress, a cream blazer and black stiletto heels' },
+  '女酿酒师酒窖夜巡': { opening: 'the arched stone corridor of a hillside winery cellar at night', final: 'the underground oak-barrel cellar of the hillside winery', surface: 'the tasting table at the centre of the barrel cellar', outfit: 'an olive waxed barn jacket over a cream turtleneck sweater, dark work trousers and leather boots' },
+  '女牙医诊所闭门夜诊': { opening: 'the dim corridor of a closed dental clinic at night, emergency lights only', final: 'the dark treatment room of the dental clinic', surface: 'the dental treatment chair', outfit: 'a white clinical coat over navy scrubs and white clogs' },
 };
 
 function visualsFor(theme: SequenceTheme): ThemeVisual {
@@ -1355,10 +1367,8 @@ export function buildForcedNarrative(args: {
   theme: SequenceTheme; rawPrompts: string[]; duration: ThemeDuration; setting?: string; surface?: string; multiMan?: boolean; pace?: ForcedPace;
 }): string[] {
   const pace = args.pace || 'pika15';
-  const duration: ThemeDuration = pace === 'chain30'
-    ? 120
-    : args.duration <= 60 ? 60 : args.duration >= 180 ? 180 : 120;
-  const expectedTotal = pace === 'chain30' ? 22 : duration === 60 ? 15 : duration === 180 ? 36 : 26;
+  const duration: ThemeDuration = pace === 'chain30' ? 120 : args.duration;
+  const expectedTotal = pace === 'chain30' ? 22 : SHOT_COUNT[duration];
   const ctx = buildCtx(args.theme, expectedTotal, duration, args.multiMan);
   if (args.setting) ctx.setting = args.setting;
   if (args.surface) ctx.surface = args.surface;
@@ -1374,11 +1384,16 @@ export function buildForcedNarrative(args: {
           { kind: 'dressedHold', variant: 3 },
           { kind: 'undress' },
         ]
-      : [
-          { kind: 'fleeChaseCatch' },
-          { kind: 'threatBegSlap' },
-          { kind: 'chokeCarryUndress' },
-        ];
+      : expectedTotal <= 9
+        ? [
+            { kind: 'threatBegSlap' },
+            { kind: 'chokeCarryUndress' },
+          ]
+        : [
+            { kind: 'fleeChaseCatch' },
+            { kind: 'threatBegSlap' },
+            { kind: 'chokeCarryUndress' },
+          ];
     const openingSlots = openingSpecs.map((spec) => renderSpec(ctx, spec));
     return buildDualGangNarrative({
       theme: args.theme,
@@ -1390,7 +1405,8 @@ export function buildForcedNarrative(args: {
   }
   const specs = applyForcedPoseRules(ctx, pace === 'chain30'
     ? buildDenseChain20(ctx)
-    : duration === 60 ? buildDensePika12(ctx) : duration === 180 ? buildDensePika36(ctx) : buildDensePika24(ctx));
+    : expectedTotal <= 9 ? buildSpecs(ctx)
+      : duration === 60 ? buildDensePika12(ctx) : duration === 180 ? buildDensePika36(ctx) : buildDensePika24(ctx));
   const total = specs.length;
   ctx.total = total;
   const slots = specs.map((spec) => renderSpec(ctx, spec));

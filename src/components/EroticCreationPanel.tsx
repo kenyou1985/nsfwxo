@@ -4,7 +4,7 @@ import { streamGenerateH3DnaPrompt, type ImageDnaResult } from '../services/prom
 import { ImageDnaPanel } from './ImageDnaPanel';
 import { SeriesWorkbench } from './SeriesWorkbench';
 import { compressDataUrlIfNeeded, isHeicDataUrl } from '../utils/imagePreprocess';
-import { 构建首帧约束块 } from '../utils/h3FirstFrameConstraint';
+import { H3_DNA_SCENE_LOCK_ANCHOR } from '../utils/h3FirstFrameConstraint';
 import { normalizeEroticFlow } from '../utils/eroticPromptFlow';
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -68,7 +68,7 @@ export const SKILL_PRESETS: SkillPreset[] = [
     duration: 180,
     count: 1,
     level: 'normal',
-    userHint: '根据这张图生成 3 分钟成人短片：完整起承转合，开场-前戏-中段-高潮-收尾 5 阶段全部展开，主体完全暴露，所有性动作真实描写。',
+    userHint: '根据这张参考图生成 3 分钟成人短片：严格锁定参考图 DNA 场景，按主文案自动识别单人/多人、自愿/非自愿并匹配统一框架；完整起承转合与 5 阶段（开场-前戏-中段-高潮-收尾）全部展开，真实描写剧情动作与性爱，衣着随阶段推进。',
   },
   {
     id: '10-episode-series',
@@ -78,7 +78,7 @@ export const SKILL_PRESETS: SkillPreset[] = [
     duration: 60,
     count: 10,
     level: 'normal',
-    userHint: '根据这张照片设计 10 集成人短剧的大纲与每集分镜（每集 60s），每集独立成段，剧情连贯递进，集与集之间通过场景/人物关系串联。',
+    userHint: '根据这张照片设计 10 集成人短剧的大纲与每集分镜（每集 60s）；每集独立成段、剧情连贯递进，严格锁定 DNA 场景；每集按主文案自动识别单人/多人、自愿/非自愿并套用统一 H3 框架。',
   },
   {
     id: 'custom-theme',
@@ -88,7 +88,7 @@ export const SKILL_PRESETS: SkillPreset[] = [
     duration: 60,
     count: 3,
     level: 'normal',
-    userHint: '请根据下方输入的完整主题生成系列大纲与每集分镜（每集 60s），每集独立成段，剧情连贯递进，集与集之间通过场景/人物关系串联，主体符合参考图角色外观。',
+    userHint: '请根据下方输入的完整主题生成系列大纲与每集分镜（每集 60s），每集独立成段、剧情连贯递进；严格锁定参考图 DNA 场景，根据主题自动识别单人/多人、自愿/非自愿/强奸/轮奸并套用统一框架，主体符合参考图角色外观。',
   },
 ];
 
@@ -113,11 +113,11 @@ export const COUNT_OPTIONS = [
 
 /** 创作方向（与后端 Literal 同步） */
 const LEVEL_OPTIONS: { value: EroticLevel; label: string; gradient: string; hint: string }[] = [
-  { value: 'soft',   label: '纯情色', gradient: 'from-pink-400 to-rose-400',  hint: '抚摸/挑逗/脱衣/裸体，不强制插入' },
-  { value: 'normal', label: '带性爱', gradient: 'from-rose-400 to-red-400',   hint: '多体位真实插入 + 射精收尾' },
-  { value: 'sm',     label: 'SM重口味', gradient: 'from-red-400 to-orange-400', hint: 'BDSM 道具 + 肛交 + 深喉' },
-  { value: 'rape',   label: '强奸', gradient: 'from-rose-500 to-fuchsia-500', hint: '单人非自愿强制 + POV 分镜' },
-  { value: 'gangbang', label: '轮奸（两人·双插）', gradient: 'from-fuchsia-500 to-purple-500', hint: '两名男性 + 阴道与肛门同时双插' },
+  { value: 'soft',   label: '纯情色', gradient: 'from-pink-400 to-rose-400',  hint: '单人自慰/自摸/情色展示，无男性、无插入、无射精' },
+  { value: 'normal', label: '带性爱', gradient: 'from-rose-400 to-red-400',   hint: '默认一男一女自愿；按文案自动识别单人/多人/强制，真实插入+射精收尾' },
+  { value: 'sm',     label: 'SM重口味', gradient: 'from-red-400 to-orange-400', hint: '自愿 BDSM；道具与支撑仅限 DNA 场景内，按阶段推进' },
+  { value: 'rape',   label: '强奸', gradient: 'from-rose-500 to-fuchsia-500', hint: '单人非自愿强制：威胁、暴力制服、强迫脱衣/口交/插入，1男1女' },
+  { value: 'gangbang', label: '轮奸（多人强制）', gradient: 'from-fuchsia-500 to-purple-500', hint: '两名男性+一名女性（双男全程参与、一黑一白），威胁+暴力制服+轮辱' },
 ];
 
 // ─── 单条结果卡片 ───────────────────────────────────────────────────────────
@@ -138,7 +138,7 @@ export interface EroticPromptCardProps {
 
 
 // 情色创作生成的 H3 提示词缺少说话人标签与 speaker_mapping → 统一补齐，避免火星语。
-const _MALE_CMD = /(?:不要出声|不许出声|乖乖听话|乖乖含住|乖乖坐上去|夹紧|张嘴|把嘴张开|跪下|含住|含深|含到底|吞进去|别动|站好|继续含|转过来|腿抬好|别停|坐上去|抬头|看镜头|我操死你|操死你|小骚货|骚货)/;
+const _MALE_CMD = /(?:不要出声|不许出声|乖乖听话|乖乖含住|乖乖坐上去|夹紧|张嘴|把嘴张开|跪下|含住|含深|含到底|吞进去|别动|站好|继续含|转过来|腿抬好|别停|坐上去|抬头|看镜头|我操死你|操死你|小骚货|骚货|闭嘴|弄死|老实点|再叫|按住|不许叫|不准叫|欠干|欠操|操烂|别逼我|自找的|给我含|给我趴|撑好|翘起来|求我)/;
 const _FEMALE_PLEA = /(?:求求你|放过|不要|疼|轻点|停|别这样|别插|我怕|别碰)/;
 
 /** 一镜一主动作：只保留最后一个“人物+动作”句 + 状态句 + 台词句。 */
@@ -362,6 +362,15 @@ export function normalizeEroticPrompt(raw: string): string {
     const who = subjMale ? 'S2' : subjFemale ? 'S1' : isMale ? 'S2' : isFemale ? 'S1' : (existing ? existing.slice(1, -1) : 'S1');
     return `(${who}): <d>${body}</d>`;
   });
+  // H3 DNA Unified V2：分镜/时间戳/角色/阶段/台词已由后端 V2 框架严格锁定，
+  // 不能再套旧的单动作/单说话人/末镜强制射精等收敛逻辑，否则会破坏 26 镜结构与多人/强迫剧情。
+  if (/\[H3_DNA_V2\]|\[Shot\s+\d+\]\s*At\s+\d{2}:\d{2}\.\d{3}/.test(p)) {
+    p = p.replace(/speaker_mapping\s*:\s*\{[^}]*\}/, 'speaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}');
+    if (!/^speaker_mapping\s*:/m.test(p)) {
+      p = `${p.trimEnd()}\n\nspeaker_mapping: {"S1":"Chinese (Mandarin)_Adult_Female_Soft","S2":"Chinese (Mandarin)_Adult_Male_Low"}`;
+    }
+    return p;
+  }
   // 一镜一说话人：同一镜头内多句台词只保留一句（优先男命令 S2）
   p = p.replace(/(\[Shot\s+\d+\][\s\S]*?)(?=\n\[Shot\s+\d+\]|\noverall_soundscape|$)/g, (block) => {
     const ds = [...block.matchAll(/\(S[12]\):\s*<d>[\s\S]*?<\/d>/g)];
@@ -969,7 +978,7 @@ export function EroticCreationPanel({
     const hasIndividualSupplementary = supplementaryMode === 'individual' && supplementaryItems.some(s => s.trim().length > 0);
 
     const UNIFIED_SUPPLEMENTARY_REQUIREMENT = hasUnifiedSupplementary
-      ? `\n\n【用户自定义补充信息 - 必须严格遵守】\n${supplementaryRaw}\n要求：补充内容里如果包含剧情/事件（例如裙底偷拍、跟踪、威胁、偷情被发现），必须把它写成主线剧情动作，分配到 Shot 1–3 的实际动作链中，不能只当背景或一句旁白；姿势/道具/场景元素也必须明确出现并实际执行，不允许忽略或替换。`
+      ? `\n\n【用户自定义补充信息 - 必须严格遵守】\n${supplementaryRaw}\n要求：补充内容里如果包含剧情/事件（例如裙底偷拍、跟踪、威胁、偷情被发现），必须按主题自动识别它的阶段，分配到对应分镜的实际动作链中，不能只当背景或一句旁白；补充里提到的姿势/道具/事件必须实际执行并可见。但不得改变 DNA 场景与演员锁、不得引入 DNA 场景外的新房间/新家具/新场景、不得自行增加或减少男性人数、不得改变自动判定的自愿/强制方向。`
       : '';
 
     const INDIVIDUAL_SUPPLEMENTARY_REQUIREMENT = hasIndividualSupplementary
@@ -978,28 +987,20 @@ export function EroticCreationPanel({
             .map((item, idx) => item.trim().length > 0 ? `  - 提示词 #${idx + 1}：${item.trim()}` : null)
             .filter(Boolean)
             .join('\n');
-          return `\n\n【逐条自定义补充信息 - 必须严格遵守】\n${lines}\n要求：每一项必须出现在对应编号的提示词中；若该项是剧情/事件（如裙底偷拍、偷情被发现），必须作为该条的主线动作推进，不能只当背景；姿势/道具/场景必须实际执行，不允许忽略或替换。`;
+          return `\n\n【逐条自定义补充信息 - 必须严格遵守】\n${lines}\n要求：每一项必须出现在对应编号的提示词中；若该项是剧情/事件（如裙底偷拍、偷情被发现），必须按主题自动识别其阶段并作为对应分镜的实际动作推进，不能只当背景；补充里提到的姿势/道具必须实际执行并可见。不得改变 DNA 场景与演员锁、不得引入场景外的新房间/新家具/新场景、不得增减男性人数或改变自动判定的自愿/强制方向。`;
         })()
       : '';
 
     // ── 多样性约束（仅 count ≥ 2 时启用，避免单条空约束）──────────────────
     const DIVERSITY_CONSTRAINT = eroticCount >= 2
       ? `\n\n【多样性约束 - 必须严格执行】
-1. 姿势多样性：每条提示词必须从不同角度/不同姿势切入，禁止所有镜头都围绕同一道具。
-2. 5种射精方式轮换：必须在 5 种射精方式中至少出现 3 种 —— (a) 口爆 (b) 内射 creampie (c) 后入射臀部 (d) 射胸部 (e) 颜射 facial。每条提示词随机抽取一种作为唯一射精，5 种之间均匀分布。
-3. 最后一个镜头统一为射精收尾：最后一个 [Shot N] 必须是射精瞬间 + 女性高潮反应的合并镜头。严禁单独出现「事后展示/衣衫不整/精液残留/半裸靠椅背/餍足表情」这种收尾镜头。
-4. 分镜结构：倒数第二个镜头是持续抽插/高潮前奏，最后一个镜头立即转入射精收尾（高潮 → 射精 → 精液溢出/覆盖）。`
+1. 每条提示词必须保留同一 DNA 场景、同一演员阵容和同一自动判定的创作方向；只在允许阶段与主题库稳定体位集合内，变化机位角度、动作节奏、威胁/哀求台词的措辞与强度，不可更换场景/人数/肤色组合。
+2. 高潮规则严格按自动分级：纯情色 soft 全程无男性、无插入、无射精；带性爱 normal（单男或多人自愿）与 SM 在末 1–2 镜收尾（单男一次射精、多人自愿双方均射精）；强制 rape/gangbang 以男性/多名男性射精与女性抗拒哭泣收尾，禁止写成女性享受或自愿高潮；女同主题无男性、以双方高潮收尾。
+3. 参与者人数/性别组合与自愿/强制性质均由主文案自动识别并套用对应框架，不得自行增加/减少分镜、合并镜头、转场或新增角色。`
       : '';
 
-    // ── 首帧约束（统一口径：参考图只锚定外观，绝不作为开场画面）──────────────────────────
-    // 【2026-10-22 修复】原先默认注入的是正向「首帧锚点」（"[Shot 1] 必须以参考图作为首帧
-    // 视觉起点 / 场景默认沿用参考图"），LLM 会照抄成 "以参考图为首帧、场景沿用参考图"，
-    // 于是视频开头退化成参考图静止贴图 / 参考图场景动画，剧情迟迟不进入。
-    //
-    // 现在与 470 主题库（themeLibrary.ts）、后端 det16 兜底注入完全同口径：
-    //   参考图只锚定外观（面部/发型/发色）→ 成片第 1 帧直接呈现 [Shot 1] 剧情场景。
-    // 只有用户显式说"以参考图为首帧 / 沿用参考图场景"时才回到正向锚点。
-    const anchorBlock = 构建首帧约束块(userHintRaw, supplementaryRaw, supplementaryItems);
+    // ── H3 DNA 统一框架：参考图即 DNA 首帧与场景锁，全程不得转场/漂移 ─────────────────────
+    const anchorBlock = H3_DNA_SCENE_LOCK_ANCHOR;
     const anchorSep = anchorBlock ? '\n\n' : '';
     let userHint: string | undefined;
     if (userHintRaw) {
@@ -1013,6 +1014,12 @@ export function EroticCreationPanel({
     }
 
     const count = eroticCount;
+    // 交给后端的纯用户主题文本：只含主文案+用户补充，不含框架指令锚点（避免“强奸/轮奸/多人”教学词造成误判）
+    const themeTextForClassify = [
+      userHintRaw,
+      hasUnifiedSupplementary ? supplementaryRaw : '',
+      hasIndividualSupplementary ? supplementaryItems.join('\n') : '',
+    ].filter((s): s is string => !!s && s.trim().length > 0).join('\n').trim() || undefined;
     setEroticPrompts(Array(count).fill(''));
 
     const accumulated: Record<number, string> = {};
@@ -1028,6 +1035,7 @@ export function EroticCreationPanel({
         eroticLevel,
         duration: duration as 15 | 30 | 60 | 120 | 180 | 240,
         userHint,
+        themeText: themeTextForClassify,
         count,
       },
       {

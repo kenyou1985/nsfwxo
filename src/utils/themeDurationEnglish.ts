@@ -2,7 +2,7 @@
  * Duration-aware English shot builder for theme H3 prompts.
  *
  * Duration is the source of truth for the shot count:
- *   15s → 6 shots, 30s → 9, 60s → 9, 120s → 20, 180s → 30.
+ *   15s → 6 shots, 30s → 9, 60s → 15, 120s → 26, 180s → 36 (shared table in themeShotPlan.ts).
  *
  * For themes that feature a man and a woman, every penetration shot is rebuilt
  * from an explicit position program so that a 9-shot prompt never repeats the
@@ -22,6 +22,7 @@
  */
 import { normalizeEnglishBeat } from './themeH3English';
 import { buildForcedNarrative, forcedDurationForWorkflow, forcedPaceFromWorkflow, isForcedTheme } from './themeForcedEnglish';
+import { THEME_SHOT_COUNTS } from './themeShotPlan';
 
 export type ThemeDuration = 15 | 30 | 60 | 120 | 180;
 
@@ -43,7 +44,7 @@ interface Position {
   outdoor: boolean;
 }
 
-const SHOT_COUNT: Record<ThemeDuration, number> = { 15: 6, 30: 9, 60: 9, 120: 20, 180: 30 };
+const SHOT_COUNT: Record<ThemeDuration, number> = THEME_SHOT_COUNTS;
 
 /** 30 distinct insertion positions. 28 are plausible outdoors. */
 const PARTNER_POSITIONS: Position[] = [

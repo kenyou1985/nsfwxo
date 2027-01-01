@@ -992,6 +992,8 @@ export interface GenerateH3DnaParams {
   count?: number;
   /** 系列生成模式: parallel=并行（逻辑承接）; sequential=硬承接（后一集真实引用前一集结尾） */
   mode?: 'parallel' | 'sequential';
+  /** 用户原始主题/主文案/补充（不含框架指令），后端用于关键词自动识别单人/多人、自愿/强制 */
+  themeText?: string;
 }
 
 export interface GenerateH3DnaResult {
@@ -1104,6 +1106,7 @@ export async function streamGenerateH3DnaPrompt(
       erotic_level: params.eroticLevel,
       duration: params.duration,
       user_hint: params.userHint || null,
+      theme_text: params.themeText || null,
       count: params.count ?? 1,
       mode: params.mode ?? 'parallel',
     },

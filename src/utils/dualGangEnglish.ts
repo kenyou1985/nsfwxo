@@ -343,6 +343,16 @@ function dualShot(ctx: DualCtx, spec: DualSpec): string {
 /* 四档分镜计划                                                              */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * 15s / 30s 短叙事专用（两张男一女双插主题）：2 个开场镜 + 动作镜 + 收尾镜。
+ * 15s → 6 镜（3 个动作）；30s → 9 镜（6 个动作）。
+ */
+export function shortDualGangSpecs(total: number): DualSpec[] {
+  const all60 = pika60Specs();
+  const pick = total <= 6 ? [3, 2, 9, 11] : [1, 2, 3, 5, 7, 9, 11];
+  return pick.map((i) => all60[i]);
+}
+
 function pika60Specs(): DualSpec[] {
   return [
     { act: 'introMissionaryOral', mode: 'normal', first: 0, variant: 0 },
@@ -503,30 +513,39 @@ function describeDualSpec(spec: DualSpec): string {
  */
 export function buildDualGangSummary(shotCount: number, nudeAll: string): string {
   const pace: 'chain30' | 'pika15' = shotCount === 22 ? 'chain30' : 'pika15';
+  const isShort = pace === 'pika15' && shotCount <= 9;
   const actionSpecs = shotCount === 22
     ? chain30Specs()
-    : shotCount <= 15 ? pika60Specs() : shotCount <= 26 ? pika120Specs() : pika180Specs();
+    : isShort ? shortDualGangSpecs(shotCount)
+      : shotCount <= 15 ? pika60Specs() : shotCount <= 26 ? pika120Specs() : pika180Specs();
   const opening: string[] = pace === 'chain30'
     ? [
         'one unbroken fully-dressed opening take',
         'quiet fully-dressed hold', 'quiet fully-dressed hold', 'quiet fully-dressed hold', 'quiet fully-dressed hold',
         `the only undress (${nudeAll})`,
       ]
-    : [
-        'fully dressed flee, chase and capture',
-        'verbal threat, kneeling plea and one hard cheek slap',
-        `choke carry through the doorway, laid on the surface, and the only undress (${nudeAll})`,
-      ];
+    : isShort
+      ? [
+          'verbal threat, kneeling plea and one hard cheek slap',
+          `choke carry through the doorway, laid on the surface, and the only undress (${nudeAll})`,
+        ]
+      : [
+          'fully dressed flee, chase and capture',
+          'verbal threat, kneeling plea and one hard cheek slap',
+          `choke carry through the doorway, laid on the surface, and the only undress (${nudeAll})`,
+        ];
   const all = [...opening, ...actionSpecs.map(describeDualSpec)];
   const groupSizes = shotCount === 22
     ? [5, 8, 4, 5]
-    : shotCount <= 15
-      ? [3, 5, 3, 4]
-      : shotCount <= 26
-        ? [3, 3, 3, 3, 4, 3, 3, 4]
-        : Array(12).fill(3) as number[];
-  const totalSeconds = shotCount === 22 ? 120 : shotCount <= 15 ? 60 : shotCount <= 26 ? 120 : 180;
-  const clipWord = shotCount === 22 ? 'four 30-second clips (5/8/4/5)' : shotCount <= 15 ? 'four 15-second clips (3/5/3/4)' : shotCount <= 26 ? 'eight 15-second clips (3/3/3/3/4/3/3/4)' : 'twelve 15-second clips (3 shots each)';
+    : isShort
+      ? shotCount <= 6 ? [6] : [5, 4]
+      : shotCount <= 15
+        ? [3, 5, 3, 4]
+        : shotCount <= 26
+          ? [3, 3, 3, 3, 4, 3, 3, 4]
+          : Array(12).fill(3) as number[];
+  const totalSeconds = shotCount === 22 ? 120 : shotCount <= 6 ? 15 : shotCount <= 9 ? 30 : shotCount <= 15 ? 60 : shotCount <= 26 ? 120 : 180;
+  const clipWord = shotCount === 22 ? 'four 30-second clips (5/8/4/5)' : isShort ? (shotCount <= 6 ? 'one 15-second clip (6 shots)' : 'two 15-second clips (5/4)') : shotCount <= 15 ? 'four 15-second clips (3/5/3/4)' : shotCount <= 26 ? 'eight 15-second clips (3/3/3/3/4/3/3/4)' : 'twelve 15-second clips (3 shots each)';
   const parts: string[] = [];
   let cursor = 0;
   for (let c = 0; c < groupSizes.length; c++) {
@@ -562,6 +581,10 @@ function addDialogue(ctx: DualCtx, slots: string[], specs: DualSpec[], openingCo
   };
   // 开场威胁 / 求饶
   if (pace === 'chain30') {
+    append(0, 'S2', ctx.threatZh, 'cold low adult male voice, slow and menacing');
+    append(0, 'S1', ctx.begZh, 'trembling tearful adult female voice, sobbing and pleading');
+  } else if (openingCount <= 2) {
+    // 15s / 30s 短叙事：开场只有「威胁求饶 + 制服脱衣」两镜，台词跟镜走。
     append(0, 'S2', ctx.threatZh, 'cold low adult male voice, slow and menacing');
     append(0, 'S1', ctx.begZh, 'trembling tearful adult female voice, sobbing and pleading');
   } else {
@@ -600,7 +623,8 @@ export function buildDualGangNarrative(args: {
   };
   const actionSpecs = args.pace === 'chain30'
     ? chain30Specs()
-    : args.total <= 15 ? pika60Specs() : args.total <= 26 ? pika120Specs() : pika180Specs();
+    : args.total <= 9 ? shortDualGangSpecs(args.total)
+      : args.total <= 15 ? pika60Specs() : args.total <= 26 ? pika120Specs() : pika180Specs();
   const slots = [...args.openingSlots];
   if (slots.length > 0) slots[0] = `${DUAL_GANG_STAGE_MARKER} ${slots[0]}`;
   for (const spec of actionSpecs) slots.push(dualShot(ctx, spec));

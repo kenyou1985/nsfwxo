@@ -258,6 +258,8 @@ class GenerateH3DnaRequest(BaseModel):
     duration: Literal[15, 30, 60, 120, 180, 240] = Field(default=15, description="视频时长（秒）: 15/30/60/2分钟(120)/3分钟(180)/4分钟(240)")
     # 用户可选补充描述
     user_hint: Optional[str] = Field(default=None, description="用户补充的动作/镜头描述（可选）")
+    # 仅用户输入的主题/主文案/补充（不含框架指令锚点），用于关键词自动识别单人/多人、自愿/强制
+    theme_text: Optional[str] = Field(default=None, description="用户原始主题/主文案，用于自动分级识别")
     # 批量生成条数（1-30），每条都是全新的不重复提示词
     count: int = Field(default=1, ge=1, le=30, description="生成条数（1-30 条），每条不重复")
     # 系列生成模式: parallel=并行（逻辑承接，速度快）; sequential=硬承接（串行，后一集真实引用前一集结尾文本）

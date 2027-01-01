@@ -10,10 +10,13 @@ import {
   type ThemeBeat,
   type ThemeCategory,
   type Intensity,
+  获取最近新增主题Id集合,
+  RECENT_THEME_DAYS,
 } from '../data/themeLibrary';
 import { Shuffle, ChevronDown, ChevronLeft, ChevronRight, Check, X, Zap, Clock, Search, Layers, Loader2, Play, Trash2, Video } from 'lucide-react';
 import { FORCED_RELATION_FILTERS, getForcedThemeTags, forcedThemeTagClass, matchForcedRelationFilter, type ForcedRelationFilter } from '../utils/forcedThemeLabels';
 import { forcedShotCountForWorkflow, isForcedTheme } from '../utils/themeForcedEnglish';
+import { themeShotCount } from '../utils/themeShotPlan';
 import {
   getThemeVideos,
   removeThemeVideo,
@@ -40,14 +43,14 @@ interface ThemeLibraryPanelProps {
 const 时长选项 = [
   { label: '15秒',  value: 15  as 15 | 30 | 60 | 120 | 180, shots: 6,  color: 'bg-emerald-100 text-emerald-700' },
   { label: '30秒',  value: 30  as 15 | 30 | 60 | 120 | 180, shots: 9,  color: 'bg-blue-100 text-blue-700' },
-  { label: '60秒',  value: 60  as 15 | 30 | 60 | 120 | 180, shots: 9,  color: 'bg-violet-100 text-violet-700' },
-  { label: '120秒', value: 120 as 15 | 30 | 60 | 120 | 180, shots: 20, color: 'bg-amber-100 text-amber-700' },
-  { label: '180秒', value: 180 as 15 | 30 | 60 | 120 | 180, shots: 30, color: 'bg-rose-100 text-rose-700' },
+  { label: '60秒',  value: 60  as 15 | 30 | 60 | 120 | 180, shots: 15, color: 'bg-violet-100 text-violet-700' },
+  { label: '120秒', value: 120 as 15 | 30 | 60 | 120 | 180, shots: 26, color: 'bg-amber-100 text-amber-700' },
+  { label: '180秒', value: 180 as 15 | 30 | 60 | 120 | 180, shots: 36, color: 'bg-rose-100 text-rose-700' },
 ];
 
-/** 时长档位对应的 H3 镜头数（与 themeDurationEnglish 的 SHOT_COUNT 保持一致）。 */
+/** 时长档位对应的 H3 镜头数（与 themeDurationEnglish 的 SHOT_COUNT 保持一致：6/9/15/26/36）。 */
 function 时长镜头数(时长: 15 | 30 | 60 | 120 | 180): number {
-  return 时长 === 15 ? 6 : 时长 === 30 ? 9 : 时长 === 60 ? 9 : 时长 === 120 ? 20 : 30;
+  return themeShotCount(时长);
 }
 
 /**
@@ -95,6 +98,7 @@ export default function ThemeLibraryPanel({
   const [随机抽取数量, set随机抽取数量] = useState(5);
   const [已选主题列表, set已选主题列表] = useState<ThemeEntry[]>(externalSelected ?? []);
   const [搜索词, set搜索词] = useState('');
+  const [只看最近新增, set只看最近新增] = useState(false);
   const [批量生成中, set批量生成中] = useState(false);
   const [批量进度, set批量进度] = useState(0);
   const [展开预览, set展开预览] = useState<Set<string>>(new Set());
@@ -167,6 +171,10 @@ export default function ThemeLibraryPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
+  // 最近新增主题（以主题库内最新 addedAt 为基准，最近 RECENT_THEME_DAYS 天）
+  const 最近新增Ids = useMemo(() => 获取最近新增主题Id集合(), []);
+  const 最近新增数量 = useMemo(() => THEME_LIBRARY.filter((t) => 最近新增Ids.has(t.id)).length, [最近新增Ids]);
+
   // 搜索结果时使用搜索词；否则按“分类 + 强度 + 强制凌辱关系/人数”筛选。
   const 筛选后的主题 = useMemo(() => {
     let pool = [...THEME_LIBRARY];
@@ -186,14 +194,15 @@ export default function ThemeLibraryPanel({
         pool = pool.filter((t) => matchForcedRelationFilter(getForcedThemeTags(t.id, t.category), 关系筛选));
       }
     }
+    if (只看最近新增) pool = pool.filter((t) => 最近新增Ids.has(t.id));
     return pool;
-  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode]);
+  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode, 只看最近新增, 最近新增Ids]);
 
   // 筛选条件/时长变化时回到第一屏
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode, 时长]);
+  }, [选中分类, 关系筛选, 选中强度, 搜索词, multiRefMode, 时长, 只看最近新增]);
 
   // 触底增量渲染
   useEffect(() => {
@@ -218,13 +227,23 @@ export default function ThemeLibraryPanel({
   }, []);
 
   const 随机抽取 = useCallback(() => {
+    if (只看最近新增) {
+      // 最近新增视图下从当前筛选池（含最近新增限制）中随机抽取
+      const pool = [...筛选后的主题];
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      set已选主题列表(pool.slice(0, 随机抽取数量));
+      return;
+    }
     const 结果 = 随机抽取主题(
       随机抽取数量,
       选中分类 === '全部' ? undefined : 选中分类 as ThemeCategory,
       选中强度 === '全部' ? undefined : 选中强度 as Intensity
     );
     set已选主题列表(结果);
-  }, [随机抽取数量, 选中分类, 选中强度]);
+  }, [随机抽取数量, 选中分类, 选中强度, 只看最近新增, 筛选后的主题]);
 
   const 切换主题选中 = useCallback((theme: ThemeEntry) => {
     set已选主题列表((prev) => {
@@ -269,6 +288,12 @@ export default function ThemeLibraryPanel({
   }, [已选主题列表, 时长, on批量生成, 应用全部已选]);
 
   const 时长Info = 时长选项.find((o) => o.value === 时长)!;
+  /** 单主题镜头数：强制凌辱按工作流节奏档位（Chain 30s / Pika 15s），其余按通用时长表。 */
+  const 主题镜头数 = useCallback((theme: ThemeEntry): number => {
+    return isForcedTheme(theme, theme.beat60s.map((b) => b.prompt))
+      ? forcedShotCountForWorkflow(时长, workflowId)
+      : 时长镜头数(时长);
+  }, [时长, workflowId]);
 
   return (
     <div className="space-y-3">
@@ -315,7 +340,7 @@ export default function ThemeLibraryPanel({
 
         {/* 主题总数 */}
         <div className="ml-auto text-xs text-text-tertiary">
-          {搜索词.trim() ? `搜索到 ${筛选后的主题.length} 个` : 选中分类 !== '全部' ? `共 ${筛选后的主题.length} 个主题` : `共 ${分类统计.全部} 个主题`}
+          {只看最近新增 ? `最近新增 ${筛选后的主题.length} 个主题` : 搜索词.trim() ? `搜索到 ${筛选后的主题.length} 个` : 选中分类 !== '全部' ? `共 ${筛选后的主题.length} 个主题` : `共 ${分类统计.全部} 个主题`}
         </div>
       </div>
 
@@ -325,7 +350,7 @@ export default function ThemeLibraryPanel({
         <input
           type="text"
           value={搜索词}
-          onChange={(e) => { set搜索词(e.target.value); set选中分类('全部'); set关系筛选('全部'); }}
+          onChange={(e) => { set搜索词(e.target.value); set选中分类('全部'); set关系筛选('全部'); set只看最近新增(false); }}
           placeholder="搜索主题名称、描述、场景..."
           className="w-full pl-9 pr-4 py-2 rounded-xl bg-bg-elevated border border-border text-sm text-text-primary placeholder:text-text-tertiary focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
         />
@@ -342,16 +367,23 @@ export default function ThemeLibraryPanel({
       {/* ── 分类标签行 ── */}
       <div className="flex items-center gap-1.5 flex-wrap">
         <button
-          onClick={() => { set选中分类('全部'); set关系筛选('全部'); set搜索词(''); }}
-          className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === '全部' ? 'bg-primary text-white border-primary' : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
+          onClick={() => { set选中分类('全部'); set关系筛选('全部'); set搜索词(''); set只看最近新增(false); }}
+          className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === '全部' && !只看最近新增 ? 'bg-primary text-white border-primary' : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
         >
           全部 ({分类统计.全部})
+        </button>
+        <button
+          onClick={() => { set只看最近新增((v) => !v); set选中分类('全部'); set关系筛选('全部'); set搜索词(''); }}
+          title={`最近 ${RECENT_THEME_DAYS} 天入库的新主题`}
+          className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${只看最近新增 ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:border-emerald-500'}`}
+        >
+          最近新增 ({最近新增数量})
         </button>
         {THEME_CATEGORIES.map((cat) => (
           <button
             key={cat.key}
-            onClick={() => { set选中分类(cat.key); set关系筛选('全部'); set搜索词(''); }}
-            className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === cat.key ? `bg-primary text-white border-primary` : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
+            onClick={() => { set选中分类(cat.key); set关系筛选('全部'); set搜索词(''); set只看最近新增(false); }}
+            className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-all ${选中分类 === cat.key && !只看最近新增 ? `bg-primary text-white border-primary` : 'bg-bg-elevated text-text-secondary border-border hover:border-primary'}`}
           >
             {cat.label} ({分类统计[cat.key] || 0})
           </button>
@@ -412,7 +444,7 @@ export default function ThemeLibraryPanel({
             {opt.label}
           </button>
         ))}
-        <span className="ml-2 text-xs text-text-tertiary">| {时长Info.shots} 镜头</span>
+        <span className="ml-2 text-xs text-text-tertiary">| {时长Info.shots} 镜头（按主题自适应）</span>
       </div>
 
       {/* ── 已选主题操作栏（选中时固定显示） ── */}
@@ -425,7 +457,7 @@ export default function ThemeLibraryPanel({
                 <span className="text-xs font-semibold text-amber-700">已选 {已选主题列表.length} 个主题</span>
               </div>
               <div className="h-3 w-px bg-amber-200" />
-              <span className="text-[11px] text-amber-600">{时长Info.label} · 预计 {已选主题列表.length * 时长Info.shots} 个镜头</span>
+              <span className="text-[11px] text-amber-600">{时长Info.label} · 预计 {已选主题列表.reduce((sum, t) => sum + 主题镜头数(t), 0)} 个镜头</span>
             </div>
             <div className="flex items-center gap-2">
               {/* 批量生成 */}
@@ -506,9 +538,7 @@ export default function ThemeLibraryPanel({
         ) : (
           筛选后的主题.slice(0, visibleCount).map((theme) => {
             const 已选 = 已选主题列表.some((t) => t.id === theme.id);
-            const 镜头数 = isForcedTheme(theme, theme.beat60s.map((b) => b.prompt))
-              ? forcedShotCountForWorkflow(时长, workflowId)
-              : 时长镜头数(时长);
+            const 镜头数 = 主题镜头数(theme);
             const beats = 展开预览.has(theme.id) ? 提取H3分镜(theme, 时长, workflowId) : [];
             const intensityColor = INTENSITY_LABELS[theme.intensity];
             const catDef = THEME_CATEGORIES.find((c) => c.key === theme.category);
@@ -550,6 +580,12 @@ export default function ThemeLibraryPanel({
                   <span className="text-[9px] text-text-tertiary">{镜头数} 镜头 · {时长}秒</span>
                   {theme.multiRef && (
                     <span className="text-[9px] px-1 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">多参考图</span>
+                  )}
+                  {theme.source && (
+                    <span className="text-[9px] px-1 py-0.5 rounded-full bg-rose-100 text-rose-700 font-bold" title={`DMM ${theme.source.contentId} · 配信日 ${theme.source.deliveryDate}`}>DMM新作</span>
+                  )}
+                  {最近新增Ids.has(theme.id) && (
+                    <span className="text-[9px] px-1 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold" title={theme.addedAt ? `入库日期 ${theme.addedAt}` : undefined}>最近新增</span>
                   )}
                 </div>
 

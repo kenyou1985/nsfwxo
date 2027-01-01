@@ -33,7 +33,7 @@ export interface H3ClassificationOptions {
 }
 
 /** 需要明确出现“男”字或男性角色词才算强男性线索（不吃“他/其/别人”这类代词误判） */
-const MALE_ACTOR_RE = /(?:^|[^女])男|男(?:人|性|子|生|友|朋友|主角|主|伴|演员|模特|老师|教师|教授|同学|同事|上司|下属|教练|医生|护士|老板|保安|司机|厨师|客人|顾客|室友|邻居|网友|神|孩|宝宝|性朋友)|男人|男性|男子|男生|男孩|男模|男优|男公关|男的|学长|男朋友|男友|老公|丈夫|未婚夫|前夫|父亲|爸爸|老爸|干爹|叔叔|伯伯|舅舅|表哥|表弟|兄弟|弟弟|哥哥|少爷|公子|总裁|大叔|大爷|老头|老汉|师傅|师父|师兄|师弟|师兄|情夫|奸夫|嫖客|男伴|男宠|男奴|\b(?:he|his|him|man|men|male|males|boy|boys|guy|guys|boyfriend|husband|groom|father|brother|uncle|male|sir|mister)\b/i;
+const MALE_ACTOR_RE = /(?:^|[^女])男|男(?:人|性|子|生|友|朋友|主角|主|伴|演员|模特|老师|教师|教授|同学|同事|上司|下属|教练|医生|护士|老板|保安|司机|厨师|客人|顾客|室友|邻居|网友|神|孩|宝宝|性朋友)|男人|男性|男子|男生|男孩|男模|男优|男公关|男的|学长|男朋友|男友|老公|丈夫|未婚夫|前夫|父亲|爸爸|老爸|干爹|叔叔|伯伯|舅舅|表哥|表弟|兄弟|弟弟|哥哥|少爷|公子|总裁|大叔|大爷|老头|老汉|师傅|师父|师兄|师弟|师兄|情夫|奸夫|嫖客|男伴|男宠|男奴|警员|警察|警官|警探|刑警|武警|军人|士兵|匪徒|歹徒|流氓|混混|\b(?:he|his|him|man|men|male|males|boy|boys|guy|guys|boyfriend|husband|groom|father|brother|uncle|male|sir|mister)\b/i;
 
 /** 同样强男性线索，但把泛称 “男” 单列出来用于量词搭配（两男、双男、2男） */
 /** 女性单独出现时的识别：没有强男线索就按女性角色处理 */
@@ -54,11 +54,11 @@ const WOMEN_COUNT_RE = /(?:两|二|2|三|3|四|4|多|几|数|双)(?:个|名|位)
 /** 主题里“女性 + 女性”的关联线索 */
 const FEMALE_PAIR_HINT_RE = /(?:女学生|女生|她|女孩|闺蜜|学姐|学妹|女人|女子)[^。；]{0,40}(?:爱上|喜欢|爱|恋上|暗恋|吻|亲|拥抱|做爱|性爱|在一起|约会|缠绵)[^。；]{0,40}(?:女老师|女教师|女教授|女生|女孩|闺蜜|学姐|学妹|她|女人|女子)|女老师[^。；]{0,20}女学生|女教师[^。；]{0,20}女学生/i;
 
-const ZH_QUANT_RE = /(?:两|二|2|三|3|四|4|五|5|六|6|7|八|8|九|9|十|10|多|几|数|双)(?:个|名|位|人)?([^，。；,!?]{0,10})?(?:男人|男性|男子|男生|男孩|男的|学长|男朋友|男友|老公|丈夫|男模|男伴|男宠|男奴|大叔|老头|保安|司机|教练|医生|老板|同事|同学|朋友|室友|邻居|兄弟|表哥|表弟|男)/gi;
+const ZH_QUANT_RE = /(?:两|二|2|三|3|四|4|五|5|六|6|7|八|8|九|9|十|10|多|几|数|双)(?:个|名|位|人)?([^，。；,!?]{0,10})?(?:男人|男性|男子|男生|男孩|男的|学长|男朋友|男友|老公|丈夫|男模|男伴|男宠|男奴|大叔|老头|保安|司机|教练|医生|老板|同事|同学|朋友|室友|邻居|兄弟|表哥|表弟|警员|警察|警官|警探|刑警|武警|军人|士兵|匪徒|歹徒|流氓|混混|男)/gi;
 const EN_QUANT_RE = /\b(?:two|three|four|five|six|seven|eight|nine|ten|several|multiple|many|both|a\s+couple\s+of|couple\s+of)\s+(?:adult\s+)?(?:men|males|guys|boys|male\s+(?:friends?|partners?|strangers?|attackers?|abductors?|colleagues?|neighbors?|colleagues?|classmates?))\b/gi;
-const MULTI_MAN_DIRECT_RE = /轮奸|轮辱|轮暴|轮著?奸|轮上|轮流(?:上|操|干|肏|搞|弄|玩|奸|侮辱|凌辱)|群交|群p|群P|群奸|群轮|群辱|聚众淫乱|轮流发生性关系|多人性爱|多人运动|多人做爱|群体性爱|集体轮奸|三男|四男|多男|五男|数男|众多男|几个男|一群男|多个男|多名男|多P|多p|3P|3p|群玩|轮流玩|轮流上她|一起上她|一起操她|一起干她|一起玩弄她|双插|两穴同时|沙威玛|三明治性爱|gang\s*ban(?:g)?|gangbang|group\s+sex|threesome|four[-\s]?some|\bMMF\b|\bMMM\b|\bMMMF\b|spit\s*roast(?:ed|ing)?|tag\s*team(?:ed|ing)?|double\s+(?:vaginal|anal|penetration|team)|run\s+a\s+train|train(?:ed)?\s+on\s+her|multiple\s+(?:men|males|guys|partners)|several\s+(?:men|males|guys|partners)/i;
+const MULTI_MAN_DIRECT_RE = /轮奸|轮辱|轮暴|轮著?奸|轮上|轮流(?:强奸|强暴|强操|强干|上|操|干|肏|搞|弄|玩|奸|侮辱|凌辱)|轮番(?:强奸|强暴|操|干|上她|玩弄她)|群交|群p|群P|群奸|群轮|群辱|聚众淫乱|轮流发生性关系|多人性爱|多人运动|多人做爱|群体性爱|集体轮奸|三男|四男|多男|五男|数男|众多男|几个男|一群男|多个男|多名男|多P|多p|3P|3p|群玩|轮流玩|轮流上她|一起上她|一起操她|一起干她|一起玩弄她|双插|两穴同时|沙威玛|三明治性爱|gang\s*ban(?:g)?|gangbang|group\s+sex|threesome|four[-\s]?some|\bMMF\b|\bMMM\b|\bMMMF\b|spit\s*roast(?:ed|ing)?|tag\s*team(?:ed|ing)?|double\s+(?:vaginal|anal|penetration|team)|run\s+a\s+train|train(?:ed)?\s+on\s+her|multiple\s+(?:men|males|guys|partners)|several\s+(?:men|males|guys|partners)/i;
 
-const GROUP_ACT_RE = /轮奸|轮辱|轮暴|轮上|轮流(?:上|操|干|肏|搞|弄|玩|奸|侮辱|凌辱)|群交|群p|群P|群奸|群轮|群辱|多人性爱|多人运动|多人做爱|群体性爱|集体轮奸|3P|3p|多P|多p|一起上她|一起操她|一起干她|一起玩弄她|双插|两穴同时|沙威玛|三明治性爱|gang\s*ban(?:g)?|gangbang|group\s+sex|threesome|four[-\s]?some|spit\s*roast(?:ed|ing)?|tag\s*team(?:ed|ing)?|multiple\s+(?:men|males|guys|partners)|several\s+(?:men|males|guys|partners)|double\s+(?:vaginal|anal|penetration|team)/i;
+const GROUP_ACT_RE = /轮奸|轮辱|轮暴|轮上|轮流(?:强奸|强暴|强操|强干|上|操|干|肏|搞|弄|玩|奸|侮辱|凌辱)|轮番(?:强奸|强暴|操|干|上她|玩弄她)|群交|群p|群P|群奸|群轮|群辱|多人性爱|多人运动|多人做爱|群体性爱|集体轮奸|3P|3p|多P|多p|一起上她|一起操她|一起干她|一起玩弄她|双插|两穴同时|沙威玛|三明治性爱|gang\s*ban(?:g)?|gangbang|group\s+sex|threesome|four[-\s]?some|spit\s*roast(?:ed|ing)?|tag\s*team(?:ed|ing)?|multiple\s+(?:men|males|guys|partners)|several\s+(?:men|males|guys|partners)|double\s+(?:vaginal|anal|penetration|team)/i;
 
 const MALE_SCRIPT_RE = /\b(?:he|his|him|himself|man|men|male|males|boyfriend|husband|guy|guys|gentleman|father|brother|cock|penis|shaft)\b|(?:^|[^其])他|男人|男性|男子|男生|男孩|男的|老公|丈夫|男友|男朋友|学长|学长|男模|男伴|男奴|父亲|爸爸|叔叔|哥哥|弟弟|兄弟|少爷|公子|总裁|大叔|保安|司机|教练|医生|老板|情夫|奸夫/i;
 

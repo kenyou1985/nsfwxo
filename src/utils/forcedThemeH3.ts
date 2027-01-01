@@ -62,6 +62,19 @@ export const FORCED_THEME_LABELS = [
   '女大副货轮叛变被囚轮辱',
   '女摄影师荒野外拍遭雇主围捕',
   '女登山向导暴雪木屋被劫持',
+  // ── 2027-01-01 新增 12 个强制凌辱主题（随机抽卡数据库）──
+  "女钟表匠闭店夜修",
+  "女茶艺师茶室夜关",
+  "女饲养员闭园饲料间",
+  "女气象观测员山顶夜班",
+  "女花匠苗圃雨夜抢修",
+  "女陶艺师窑房夜守",
+  "女伴娘婚礼夜宴后",
+  "女同传译员峰会深夜",
+  "女古筝演奏者琴房夜练",
+  "女新闻主播深夜演播厅",
+  "女酿酒师酒窖夜巡",
+  "女牙医诊所闭门夜诊",
 ] as const;
 
 const PROFILES: ForcedThemeH3Profile[] = [
@@ -276,6 +289,91 @@ const PROFILES: ForcedThemeH3Profile[] = [
     surface: "the wooden cabin bed",
     props: "her climbing rope and carabiner, backpack, thermal blanket and handcuffs",
   },
+  // ── 2027-01-01 新增 12 个强制凌辱主题（随机抽卡数据库）──
+  {
+    label: "女钟表匠闭店夜修",
+    multiMan: false,
+    loc: "the closed clockmaker's atelier at night",
+    surface: "the oak repair table",
+    props: "the pocket watch and tweezers, the glass counter, the wooden stool and the locked shop door",
+  },
+  {
+    label: "女茶艺师茶室夜关",
+    multiMan: false,
+    loc: "the quiet tea room at closing time",
+    surface: "the low wooden tea table",
+    props: "the tea set and teapot, the photo prints used for blackmail, the bamboo chair and the locked tea-room door",
+  },
+  {
+    label: "女饲养员闭园饲料间",
+    multiMan: false,
+    loc: "the zoo feed room after closing",
+    surface: "the low wooden bench beside the hay stack",
+    props: "the feed cart and feed sacks, the iron ring of keys, the hay stack and the feed-room door",
+  },
+  {
+    label: "女气象观测员山顶夜班",
+    multiMan: false,
+    loc: "the isolated mountaintop weather station room at night",
+    surface: "the narrow metal cot",
+    props: "the pressure gauges and weather log, the brass knuckles, the kerosene lamp and the frost-covered door",
+  },
+  {
+    label: "女花匠苗圃雨夜抢修",
+    multiMan: false,
+    loc: "the muddy nursery greenhouse on a rainy night",
+    surface: "the wooden potting table",
+    props: "the pruning shears on the table, the broken greenhouse frame, the flower crates and the rain-streaked glass wall",
+  },
+  {
+    label: "女陶艺师窑房夜守",
+    multiMan: false,
+    loc: "the warm pottery kiln room at night",
+    surface: "the stone kiln bench",
+    props: "the trimming knife, the clay-dusted table, the teapot the visitor came back for and the glowing kiln door",
+  },
+  {
+    label: "女伴娘婚礼夜宴后",
+    multiMan: true,
+    loc: "the lantern-lit garden pavilion of the private estate at night",
+    surface: "the long stone table in the pavilion",
+    props: "the gift boxes on the stone table, the wine glasses, the discarded bouquet and the lantern-lit corridor",
+  },
+  {
+    label: "女同传译员峰会深夜",
+    multiMan: true,
+    loc: "the empty summit venue lounge at night",
+    surface: "the long conference table",
+    props: "the headset and glossary, the meeting pamphlets, the reception desk and the locked lounge door",
+  },
+  {
+    label: "女古筝演奏者琴房夜练",
+    multiMan: true,
+    loc: "the quiet guzheng practice room at night",
+    surface: "the music bench",
+    props: "the guzheng on its stand, the sheet music, the desk lamp and the practice-room door",
+  },
+  {
+    label: "女新闻主播深夜演播厅",
+    multiMan: true,
+    loc: "the dark television news studio after midnight",
+    surface: "the anchor desk",
+    props: "the script papers, the teleprompter, the studio lights and the lock on the control-room door",
+  },
+  {
+    label: "女酿酒师酒窖夜巡",
+    multiMan: true,
+    loc: "the underground wine cellar at night",
+    surface: "the heavy tasting table",
+    props: "the fermentation log, the oak casks, the crate of empty bottles and the cellar stairs",
+  },
+  {
+    label: "女牙医诊所闭门夜诊",
+    multiMan: true,
+    loc: "the dental treatment room after closing",
+    surface: "the dental chair",
+    props: "the dental instruments, the treatment lamp, the shutter key and the lowered rolling shutter",
+  },
 ];
 
 const PROFILE_MAP = new Map(PROFILES.map((p) => [p.label, p]));
@@ -369,6 +467,30 @@ export function forcedThemeMaleRoster(themeHint: string): string[] | null {
       return ['the adult male fake employer in a dark field jacket', 'the adult male second captor in a black hoodie'];
     case '女登山向导暴雪木屋被劫持':
       return ['the adult male lead poacher in a dark winter parka', 'the adult male second poacher in a black winter jacket'];
+    case "女钟表匠闭店夜修":
+      return ["the adult male customer in a dark coat holding a pocket watch"];
+    case "女茶艺师茶室夜关":
+      return ["the adult male guest in a dark jacket holding a phone with the blackmail photos"];
+    case "女饲养员闭园饲料间":
+      return ["the adult male temporary keeper in olive work clothes"];
+    case "女气象观测员山顶夜班":
+      return ["the adult male stranger in a wet hiking jacket with brass knuckles"];
+    case "女花匠苗圃雨夜抢修":
+      return ["the adult male drunk helper in mud-stained overalls holding pruning shears"];
+    case "女陶艺师窑房夜守":
+      return ["the adult male customer in a dark jacket holding the teapot and trimming knife"];
+    case "女伴娘婚礼夜宴后":
+      return ["the first adult male wedding guest in a wrinkled dark suit", "the second adult male wedding guest in a loose white shirt"];
+    case "女同传译员峰会深夜":
+      return ["the adult male security staff member in a dark uniform", "the second adult male night-shift staff member in a black shirt"];
+    case "女古筝演奏者琴房夜练":
+      return ["the first adult male drunken intruder in a dark jacket", "the second adult male drunken intruder in a grey hoodie"];
+    case "女新闻主播深夜演播厅":
+      return ["the adult male stagehand in a dark work shirt", "the second adult male stagehand in a grey jumpsuit"];
+    case "女酿酒师酒窖夜巡":
+      return ["the first adult male vineyard hand in a canvas jacket", "the second adult male vineyard hand in dark overalls"];
+    case "女牙医诊所闭门夜诊":
+      return ["the adult male patient in a dark jacket", "the second adult male patient in a grey hoodie"];
     default:
       return p.multiMan
         ? ['the primary adult man', 'the second adult man']

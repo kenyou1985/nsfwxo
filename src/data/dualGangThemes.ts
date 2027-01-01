@@ -369,6 +369,7 @@ export const DUAL_GANG_THEMES = DUAL_GANG_SEEDS.map((s) => {
     beat15s: beats.map((b) => ({ ...b })),
     beat30s: beats.map((b, i) => ({ ...b, shotNumber: i + 1 })),
     beat60s: beats.map((b) => ({ ...b })),
+    addedAt: '2026-12-28',
     japaneseKeywords: s.japaneseKeywords,
   };
 });

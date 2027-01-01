@@ -3,7 +3,14 @@ import { X, Download, Clock, Coins, CheckCircle, XCircle, Loader2, ZoomIn, Chevr
 import type { NodeInfo } from '../types';
 import { runTask, getTaskStatus, getTaskResults, extractImagesFromZipAsDataUrls } from '../services/runninghub';
 import { getBackendUrl, getEffectiveRhApiTier } from '../services/storage';
-import { getExternalVideoTasks, type ExternalVideoTask } from '../services/videoTaskBridge';
+import {
+  getExternalVideoTasks,
+  loadExternalVideoTasks,
+  removeExternalVideoTask,
+  syncExternalVideoTasks,
+  type ExternalVideoTask,
+} from '../services/videoTaskBridge';
+import { persistVideoTasksToIDB, loadVideoTasksFromIDB } from '../services/videoTaskStorage';
 import { cacheVideo, prefetchVideos } from '../services/videoCache';
 import { CachedVideo } from './CachedVideo';
 import { TaskLogPanel } from './TaskLogPanel';
@@ -66,6 +73,62 @@ function stripHeavyMedia(task: VideoTask): StrippedVideoTask {
     // imagePreview 是上传时给的缩略图 (blob: URL)，刷新后必然失效，留空即可
     imagePreview: '',
   };
+}
+
+const VIDEO_TASK_TTL_MS = 24 * 60 * 60 * 1000;
+
+function isRestorableVideoTask(t: VideoTask): boolean {
+  if (!t || !t.id) return false;
+  if (t.status === 'FAILED') return false;
+  if (t.status === 'FINISHED') return t.startTime > Date.now() - VIDEO_TASK_TTL_MS;
+  return true;
+}
+
+/** 同一个任务在 localStorage/IndexedDB 可能有不同阶段的快照，保留进度更完整的一份。 */
+function videoTaskFreshness(t: VideoTask): number {
+  const statusRank = t.status === 'FINISHED' || t.status === 'FAILED'
+    ? 2
+    : t.status === 'RUNNING' ? 1 : 0;
+  const mediaCount = (t.images?.length || 0) * 10
+    + (t.segmentVideos?.length || 0) * 10
+    + (t.segmentProgress?.length || 0);
+  return statusRank * 1_000_000 + mediaCount * 10_000 + Math.min(9999, t.elapsedSeconds || 0);
+}
+
+function mergeVideoTaskLists(primary: VideoTask[], secondary: VideoTask[]): VideoTask[] {
+  const map = new Map<string, VideoTask>();
+  for (const list of [primary, secondary]) {
+    for (const t of list) {
+      if (!t?.id) continue;
+      const prev = map.get(t.id);
+      if (!prev || videoTaskFreshness(t) >= videoTaskFreshness(prev)) map.set(t.id, t);
+    }
+  }
+  return [...map.values()].sort((a, b) => b.startTime - a.startTime);
+}
+
+function isQuotaError(e: unknown): boolean {
+  return /quota/i.test(e instanceof Error ? e.message : String(e))
+    || (e instanceof DOMException && e.name === 'QuotaExceededError');
+}
+
+/**
+ * localStorage 仅作为同步恢复镜像：配额不足时绝不能删除任务 key。
+ * 真正的任务数据保存在 IndexedDB 中。
+ */
+function writeVideoTaskLocalMirror(tasks: StrippedVideoTask[]): boolean {
+  for (const cap of [30, 10, 5]) {
+    try {
+      localStorage.setItem('nsfwxo_video_tasks_v4', JSON.stringify({
+        v: 2,
+        tasks: tasks.slice(0, cap),
+      }));
+      return true;
+    } catch (e) {
+      if (!isQuotaError(e)) return false;
+    }
+  }
+  return false;
 }
 
 /**
@@ -311,6 +374,9 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
   // 右侧小窗展示媒体：有多段视频时显示「第一段…第N段 + 合成成片」，否则退回普通结果图/视频
   const segmentVideos = (task.segmentVideos || []).filter(Boolean);
   const mediaItems = buildTaskMediaItems(task);
+  const doneSegmentCount = (task.segmentProgress || []).filter((s) => !!s.url).length;
+  const isMerging = task.status === 'RUNNING' && !!task.segmentTotal
+    && doneSegmentCount >= task.segmentTotal;
 
   const openPreview = (index: number) => {
     setPreviewIndex(index);
@@ -342,7 +408,7 @@ function VideoTaskCard({ task, onCancel, onRegenerate, onSelectForRegenerate }: 
           <div className="flex items-center gap-2 min-w-0">
             {getStatusIcon(task.status)}
             <span className="text-xs font-medium text-text-primary">
-              {getStatusText(task.status)}
+              {isMerging ? '合成中' : getStatusText(task.status)}
             </span>
             {task.status === 'RUNNING' && (
               <div className="flex-1 h-1 bg-blue-500/30 rounded-full overflow-hidden">
@@ -552,20 +618,15 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       const parsed: VideoTask[] = Array.isArray(raw)
         ? (raw as VideoTask[])
         : (raw && Array.isArray(raw.tasks) ? (raw.tasks as VideoTask[]) : []);
-      const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-      const filtered = parsed.filter((t) => {
-        // 失败任务不在刷新后恢复；只保留运行中/排队中，以及最近 24 小时成功
-        if (t.status === 'FAILED') return false;
-        if (t.status === 'FINISHED') return t.startTime > Date.now() - ONE_DAY_MS;
-        return true;
-      });
+      // 失败任务不在刷新后恢复；只保留运行中/排队中，以及最近 24 小时成功
+      const filtered = parsed.filter(isRestorableVideoTask);
       const ONE_DAY = 24 * 60 * 60 * 1000;
       // 外部任务只恢复：运行中/排队中，或最近 24 小时成功的；失败任务不再回填
       const external = (getExternalVideoTasks() as unknown as VideoTask[]).filter(e =>
         e.status === 'RUNNING' || e.status === 'QUEUEING' ||
         (e.status === 'FINISHED' && e.startTime > Date.now() - ONE_DAY)
       );
-      const merged = [...external.filter(e => !filtered.some(t => t.id === e.id)), ...filtered];
+      const merged = mergeVideoTaskLists(external, filtered);
       console.log(`[VideoTaskList] Restored ${merged.length} tasks (${external.length} external) from localStorage`);
       return merged.map(normalizeTaskMedia);
     } catch {
@@ -573,14 +634,79 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     }
     return [];
   });
+  // localStorage 在 Safari / 历史数据很多时经常满额；IndexedDB 才是任务主存储。
+  // 首次渲染先用同步镜像尽快显示，随后异步合并 IndexedDB 里的完整快照。
+  const [storageHydrated, setStorageHydrated] = useState(false);
+  const removedTaskIdsRef = useRef<Set<string>>(new Set());
+  const localQuotaBlockedUntilRef = useRef(0);
+
   useEffect(() => {
     const handler = (e: Event) => {
       const task = (e as CustomEvent<ExternalVideoTask>).detail;
-      if (!task?.id || task.status === 'FAILED') return;
-      setTasks(prev => [task as unknown as VideoTask, ...prev.filter(t => t.id !== task.id)]);
+      if (!task?.id) return;
+      const incoming = task as unknown as VideoTask;
+      setTasks(prev => {
+        const existing = prev.find(t => t.id === task.id);
+        if (!existing) return [incoming, ...prev];
+        // 外部发布者（智能扩写/随机抽卡/九宫格）可能只带最终成片；不能覆盖
+        // 任务列表轮询已经拿到的分段、平台任务 ID 与进度。已完成/失败状态也不回退。
+        const keepFinished = existing.status === 'FINISHED'
+          && (incoming.status === 'RUNNING' || incoming.status === 'QUEUEING');
+        const status = keepFinished ? existing.status : incoming.status;
+        const segmentVideos = incoming.segmentVideos?.length
+          ? incoming.segmentVideos : existing.segmentVideos;
+        const merged: VideoTask = {
+          ...existing,
+          ...incoming,
+          status,
+          taskId: incoming.taskId || existing.taskId,
+          engine: incoming.engine || existing.engine,
+          images: incoming.images?.length ? incoming.images : existing.images,
+          platformTaskIds: incoming.platformTaskIds?.length
+            ? incoming.platformTaskIds : existing.platformTaskIds,
+          segmentVideos,
+          segmentProgress: incoming.segmentProgress?.length
+            ? incoming.segmentProgress : existing.segmentProgress,
+          segmentTotal: incoming.segmentTotal ?? existing.segmentTotal,
+          segmentsSynced: incoming.segmentsSynced ?? existing.segmentsSynced
+            ?? ((segmentVideos?.length || 0) > 0),
+        };
+        return [merged, ...prev.filter(t => t.id !== task.id)];
+      });
     };
     window.addEventListener('nsfwxo:external-video-task', handler);
     return () => window.removeEventListener('nsfwxo:external-video-task', handler);
+  }, []);
+
+  // 异步恢复 IndexedDB 中的任务（以及外部任务桥的 IndexedDB 备份）。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [idbTasks, idbExternal] = await Promise.all([
+        loadVideoTasksFromIDB<VideoTask>(),
+        loadExternalVideoTasks(),
+      ]);
+      if (cancelled) return;
+      const validIdb = idbTasks
+        .filter(isRestorableVideoTask)
+        .filter(t => !removedTaskIdsRef.current.has(t.id))
+        .map(normalizeTaskMedia);
+      const validExternal = (idbExternal as unknown as VideoTask[])
+        .filter(isRestorableVideoTask)
+        .filter(t => !removedTaskIdsRef.current.has(t.id))
+        .map(normalizeTaskMedia);
+      const recovered = mergeVideoTaskLists(validIdb, validExternal);
+      setTasks(prev => {
+        const kept = prev.filter(t => !removedTaskIdsRef.current.has(t.id));
+        const merged = mergeVideoTaskLists(kept, recovered);
+        // 无新增时保持原数组引用，避免无意义的重渲染。
+        const unchanged = merged.length === prev.length
+          && merged.every((t, i) => t === prev[i]);
+        return unchanged ? prev : merged;
+      });
+      setStorageHydrated(true);
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
@@ -598,6 +724,8 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   const imagesExtractedRef = useRef<Record<string, boolean>>(
     Object.fromEntries(tasks.filter((t) => t.status === 'FINISHED').map((t) => [t.id, true]))
   );
+  // 已完成但缺媒体的恢复流程只启动一次，避免任务列表每次刷新 elapsed 时重复建轮询。
+  const mediaRecoveryStartedRef = useRef<Set<string>>(new Set());
   const saveToHistoryRef = useRef<(task: VideoTask) => void>(() => {});
 
   useEffect(() => {
@@ -625,37 +753,25 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       localStorage.removeItem('nsfwxo_video_tasks');
       localStorage.removeItem('nsfwxo_external_video_tasks');
       localStorage.removeItem('nsfwxo_video_tasks_v3');
-      localStorage.removeItem('nsfwxo_external_video_tasks_v3');
+      // 注意：nsfwxo_external_video_tasks_v3 仍是当前外部任务桥的 localStorage 镜像，不能删除。
     } catch {}
   }, []);
 
   useEffect(() => {
-    // 持久化任务到 localStorage。
-    //
-    // localStorage 默认配额只有 ~5MB；不收敛的话：
-    //   - images[] 里的 data: URL（ZIP 解压产物）单帧可达几 MB；
-    //   - 多条已完成任务叠加后 setItem 直接 QuotaExceeded，
-    //     React useEffect 会把组件抛进 commit error，把整个页面卡住。
-    //
-    // 因此这里做了三层收紧：
-    //   1. 序列化前用 stripHeavyMedia 剥掉 data URL；
-    //   2. 用 tryPersistWithFallback 按 cap 阶梯 (30 → 10 → 5) 尝试；
-    //   3. 全部失败就清掉这个 key，下一轮重新累积，避免持续抛 quota 阻塞 commit。
-    tryPersistWithFallback(
-      'nsfwxo_video_tasks_v4',
-      (cap) => ({
-        v: 2, // schema 版本号，跟读取端配套
-        tasks: tasks.slice(0, cap).map(stripHeavyMedia),
-      }),
-      [30, 10, 5],
-      (label) => {
-        console.debug(
-          `[VideoTaskList] Persisted ${Math.min(tasks.length, 30)} tasks (${label}) to localStorage`,
-          tasks.slice(0, Math.min(tasks.length, 30)).map((t) => ({ id: t.id, status: t.status })),
-        );
-      },
-    );
-  }, [tasks]);
+    // 必须以 IndexedDB 为主存储：localStorage 配额满时写失败不能删 key/丢任务。
+    // 初次挂载在异步恢复完成前不写入，避免空状态覆盖 IndexedDB 中已有快照。
+    if (!storageHydrated) return;
+    const stripped = tasks.slice(0, 30).map(stripHeavyMedia);
+    void persistVideoTasksToIDB(stripped).catch((err) => {
+      console.warn('[VideoTaskList] IndexedDB persist failed:', err);
+    });
+    // localStorage 只做同步恢复镜像；配额满时进入冷却，不反复抛错也不删除旧值。
+    if (Date.now() < localQuotaBlockedUntilRef.current) return;
+    if (!writeVideoTaskLocalMirror(stripped)) {
+      localQuotaBlockedUntilRef.current = Date.now() + 30000;
+      console.warn('[VideoTaskList] localStorage task mirror quota exceeded; tasks kept in IndexedDB');
+    }
+  }, [tasks, storageHydrated]);
 
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
   useEffect(() => { onSuccessRef.current = onSuccess; }, [onSuccess]);
@@ -699,51 +815,19 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
   // Timer effect - update elapsed time every second
   useEffect(() => {
     const timer = setInterval(() => {
-      setTasks((prev) =>
-        prev.map((t) => {
+      setTasks((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
           if (t.status === 'QUEUEING' || t.status === 'RUNNING') {
+            changed = true;
             return { ...t, elapsedSeconds: Math.floor((Date.now() - t.startTime) / 1000) };
           }
           return t;
-        })
-      );
+        });
+        return changed ? next : prev;
+      });
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
-
-  // Resume polling for active tasks restored from localStorage, and re-extract images
-  // for completed tasks that were restored without their result images.
-  useEffect(() => {
-    tasks.forEach((t) => {
-      if ((t.status === 'QUEUEING' || t.status === 'RUNNING') && t.taskId && !pollingRef.current[t.id]) {
-        console.log('[VideoTaskList] Resuming poll for task:', t.id);
-        pollTask(t);
-      }
-      // If a FINISHED task was restored from localStorage but has no images, try to
-      // extract them from the task result (blob URLs expire after page refresh).
-      // daotai 任务每 30 秒重试一次：后台可能还在写盘，直到拿到视频为止。
-      if (t.status === 'FINISHED' && t.taskId) {
-        const missingMedia = t.images.length === 0;
-        const missingSegments = t.engine === 'daotai' && !t.segmentsSynced;
-        if (missingMedia || missingSegments) {
-          console.log('[VideoTaskList] Restoring media for completed task:', t.id);
-          if (missingMedia) imagesExtractedRef.current[t.id] = false;
-          if (t.engine === 'daotai') {
-            if (missingMedia) {
-              const timer = setInterval(() => {
-                if (imagesExtractedRef.current[t.id]) { clearInterval(timer); return; }
-                extractImagesForTask(t).catch(() => {});
-              }, 30000);
-              setTimeout(() => clearInterval(timer), 180000);
-            }
-            extractImagesForTask(t).catch(() => {});
-          } else if (missingMedia) {
-            extractImagesForTask(t).catch(() => {});
-          }
-        }
-      }
-    });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const extractImagesForTask = useCallback(async (task: VideoTask) => {
@@ -761,7 +845,8 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         const data = await resp.json().catch(() => ({}));
         const { finalUrl, segmentVideos, segmentProgress, segmentTotal } = parseDaotaiVideoPayload(data);
         const url = finalUrl || segmentVideos[0] || '';
-        const isSuccessPayload = String((data as Record<string, unknown>).status || '').toUpperCase() === 'SUCCESS';
+        const rawStatus = String((data as Record<string, unknown>).status || '').toUpperCase();
+        const isSuccessPayload = ['SUCCESS', 'FINISHED', 'COMPLETED', 'DONE'].includes(rawStatus);
         if (isSuccessPayload && (url || segmentVideos.length > 0)) {
           setTasks((prev) => prev.map((t) => t.id === task.id ? {
             ...t,
@@ -878,7 +963,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
         try {
           resp = await fetch(`${getBackendUrl().replace(/\/$/, '')}/api/daotai/query`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
             body: JSON.stringify({ taskId: task.taskId }),
             signal: ctl.signal,
           });
@@ -900,7 +985,8 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
           task = { ...task, taskId: platId || task.taskId, platformTaskIds: mergedPids };
         }
         const { finalUrl, segmentVideos, segmentProgress, segmentTotal } = parseDaotaiVideoPayload(data);
-        if (data.status === 'SUCCESS') {
+        const pollStatus = String(data.status || '').toUpperCase();
+        if (['SUCCESS', 'FINISHED', 'COMPLETED', 'DONE'].includes(pollStatus)) {
           delete pollingRef.current[task.id];
           const videoUrl = finalUrl || segmentVideos[0] || '';
           const updatedTask: VideoTask = {
@@ -946,7 +1032,7 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
             }));
           }
           onTaskComplete?.({ task: updatedTask, results: [] });
-        } else if (data.status === 'FAILED') {
+        } else if (['FAILED', 'FAIL', 'ERROR', 'CANCELLED'].includes(pollStatus)) {
           delete pollingRef.current[task.id];
           const msg = data.message || '生成失败';
           setTasks((prev) =>
@@ -1139,6 +1225,42 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
     pollingRef.current[task.id] = setTimeout(poll, 5000);
   }, [apiKey]);
 
+  // 恢复任务轮询/媒体：不只首次挂载时执行。
+  // IndexedDB 异步合并、外部任务桥推送都可能在本组件挂载后才带来 RUNNING/FINISHED 任务；
+  // 旧实现 deps=[] 只跑一次，导致这些任务永远停在“生成中”且没有预览。
+  useEffect(() => {
+    if (!storageHydrated) return;
+    tasks.forEach((t) => {
+      if ((t.status === 'QUEUEING' || t.status === 'RUNNING') && t.taskId) {
+        if (!pollingRef.current[t.id]) {
+          console.log('[VideoTaskList] Resuming poll for task:', t.id);
+          pollTask(t);
+        }
+        return;
+      }
+      if (t.status !== 'FINISHED' || !t.taskId) return;
+      const missingMedia = t.images.length === 0;
+      const missingSegments = t.engine === 'daotai' && !t.segmentsSynced;
+      if (!missingMedia && !missingSegments) return;
+      if (mediaRecoveryStartedRef.current.has(t.id)) return;
+      mediaRecoveryStartedRef.current.add(t.id);
+      console.log('[VideoTaskList] Restoring media for completed task:', t.id);
+      if (missingMedia) imagesExtractedRef.current[t.id] = false;
+      if (t.engine === 'daotai') {
+        if (missingMedia) {
+          const timer = setInterval(() => {
+            if (imagesExtractedRef.current[t.id]) { clearInterval(timer); return; }
+            extractImagesForTask(t).catch(() => {});
+          }, 30000);
+          setTimeout(() => clearInterval(timer), 180000);
+        }
+        extractImagesForTask(t).catch(() => {});
+      } else if (missingMedia) {
+        extractImagesForTask(t).catch(() => {});
+      }
+    });
+  }, [storageHydrated, tasks, pollTask, extractImagesForTask]);
+
   const handleSubmit = useCallback(async (
     prompt: string,
     imagePath: string,
@@ -1326,23 +1448,21 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
       clearTimeout(pollingRef.current[id]);
       delete pollingRef.current[id];
     }
+    removedTaskIdsRef.current.add(id);
+    removeExternalVideoTask(id);
     setTasks((prev) => prev.filter((t) => t.id !== id));
   }, [tasks, pollDaotaiTask]);
 
   const clearCompleted = useCallback(() => {
     const active = tasks.filter((t) => t.status !== 'FINISHED' && t.status !== 'FAILED');
-    setTasks(active);
-    // 同步写回 localStorage：只留运行中/排队中的任务，防止刷新后已完成任务又回来
-    try {
-      const payload = { v: 2, tasks: active.map(stripHeavyMedia).slice(0, 30) };
-      localStorage.setItem('nsfwxo_video_tasks_v4', JSON.stringify(payload));
-    } catch {
-      try { localStorage.removeItem('nsfwxo_video_tasks_v4'); } catch {}
+    for (const t of tasks) {
+      if (t.status === 'FINISHED' || t.status === 'FAILED') removedTaskIdsRef.current.add(t.id);
     }
-    try {
-      const ext = getExternalVideoTasks().filter(t => t.status !== 'FINISHED' && t.status !== 'FAILED');
-      localStorage.setItem('nsfwxo_external_video_tasks_v3', JSON.stringify(ext));
-    } catch {}
+    setTasks(active);
+    // 只保留运行中/排队中任务：外部任务桥的镜像和 IndexedDB 一起清理，防止刷新后又回来。
+    const ext = getExternalVideoTasks().filter(t => t.status !== 'FINISHED' && t.status !== 'FAILED');
+    syncExternalVideoTasks(ext);
+    // 任务主存储（IndexedDB + localStorage）由持久化 effect 统一写回 active。
   }, [tasks]);
 
   useImperativeHandle(ref, () => ({
@@ -1413,12 +1533,11 @@ export const VideoTaskList = forwardRef<VideoTaskListHandle, VideoTaskListProps>
 
   const hasCompleted = tasks.some((t) => t.status === 'FINISHED' || t.status === 'FAILED');
   // 顶部视频预览：按任务展开为「第一段…第N段 + 合成成片」，每个可播放/可返回查看
+  // 后台分段已完成（8/8）时即展示分段预览，不要求任务已经合成完成。
   const previewItems = tasks.flatMap((t) => (
-    t.status === 'FINISHED'
-      ? buildTaskMediaItems(t)
-        .filter((item) => isVideoUrl(item.url))
-        .map((item, idx) => ({ ...item, key: `${t.id}-${idx}-${item.url}` }))
-      : []
+    buildTaskMediaItems(t)
+      .filter((item) => isVideoUrl(item.url))
+      .map((item, idx) => ({ ...item, key: `${t.id}-${idx}-${item.url}` }))
   ));
 
   return (
